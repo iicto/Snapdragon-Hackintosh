@@ -537,8 +537,8 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
         routed++;
     }
 
-    // Global TLB invalidate after SMR/S2CR updates (ARM SMMUv2 GR0: 0x78=TLBIALLNSNH, 0x70=TLBGSYNC, 0x74=TLBGSTATUS)
-    mmioWrite32(smmu, 0x78u, 0xFFFFFFFFu); // TLBIALLNSNH
+    // Global TLB invalidate after SMR/S2CR updates (ARM SMMUv2 GR0: 0x68=TLBIALLNSNH, 0x70=TLBGSYNC, 0x74=TLBGSTATUS)
+    mmioWrite32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
     mmioWrite32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
     for (int i = 0; i < 1000 && (mmioRead32(smmu, 0x74u) & 1u); i++)
         IODelay(1);
@@ -801,6 +801,8 @@ static bool displayTouchPublished(void *, void *, IOService *service, IONotifier
     return true;
 }
 
+#include "X1EHubResume.hpp"
+
 class X1EUsbTouchDevice : public IOUSBHostDevice {
     OSDeclareDefaultStructors(X1EUsbTouchDevice)
 
@@ -857,6 +859,10 @@ public:
     {
         auto *shared = x1ePlatformShared();
         const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
+        if (client == this && buffer && request.bmRequestType == 0x80 &&
+            request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
+            (request.wLength == 8 || request.wLength == 18) && !isInactive() &&
+            !getProperty("idVendor")) X1EHubResume::wake(getProvider());
         if (mode && client == this && buffer && request.bmRequestType == 0x80 &&
             request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
             request.wLength == 8 && isMonitorPort()) {
@@ -1159,13 +1165,17 @@ public:
     {
         const auto *shared = x1ePlatformShared();
         const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
-        if (speed == 1 && mode && hasDisplayHub()) {
+        if (speed == 1 && mode && hasRootHub()) {
+            if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
+        }
+        // A nonzero flags argument requires the original controller factory.
+        if (!flags && speed >= 1u && speed <= 4u && hasRootHub(true)) {
             if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
         }
         return AppleUSBXHCI::opaque299_226219(speed, address, flags);
     }
 
-    bool hasDisplayHub()
+    bool hasRootHub(bool downstream = false)
     {
         OSIterator *children = getChildIterator(gIOServicePlane);
         if (!children) return false;
@@ -1174,7 +1184,8 @@ public:
             OSIterator *devices = port->getChildIterator(gIOServicePlane);
             if (!devices) continue;
             while (auto *device = OSDynamicCast(IOService, devices->getNextObject())) {
-                if (displayHub(device)) { found = true; break; }
+                if (downstream ? (usbProperty(device, "bDeviceClass") == 9u && !displayHub(device))
+                               : displayHub(device)) { found = true; break; }
             }
             devices->release();
             if (found) break;
