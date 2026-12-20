@@ -48,6 +48,8 @@
 #include "X1EFastRpcStd.h"
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
+#include "X1EBoardPower.h"
+#include "X1EEdpLink.h"
 #include "X1EIomfbSwapCompat.h"
 #include "../native-audio/X1EAudioEngine.h"
 #include "../native-video/X1EVpu33Engine.h"
@@ -400,6 +402,7 @@ public:
     IOReturn set_parameter(IOMFBParameterName, const unsigned long long *, unsigned int) override;
     IOReturn set_brightness_gated(int) override;
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3, void *param4) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
 
 private:
     XnuDisplay *fExternalHead = nullptr;
@@ -1414,6 +1417,172 @@ int x1eEdpSetRaw(uint16_t raw, bool saveForWake)
     display->setProperty("X1EOledBrightness", buf);
     IOLog("XnuDisplay: G6-2 OLED brightness %s\n", buf);
     return wr.rc == 0 ? 0 : EIO;
+}
+
+static uint32_t gX1EEdpD3Enable = 1u;
+// Campaign B3: 3K OLED eDP D3 + 0x0AEA0000 Link Retrain 灰度开关（实机验收全绿，默认 2=睡眠启用，boot-arg x1e-edp-d3=0 可一键回退）
+static volatile uint32_t gX1EEdpD3Mode = 2u;
+static volatile uint64_t gX1EEdpD3Count = 0ULL;
+static volatile uint64_t gX1EEdpRetrainOk = 0ULL;
+static volatile uint64_t gX1EEdpRetrainFail = 0ULL;
+static x1e_edp_link::EdpSnapshot gX1EEdpSnap = {};
+static x1e_edp_link::EdpTrainReport gX1EEdpLastRep = {};
+
+struct X1EEdpHwCtx {
+    volatile uint8_t *dp;
+    volatile uint8_t *phy;
+};
+
+static uint32_t x1eEdpDpRd32(void *ctx, uint32_t off)
+{
+    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
+    return x1e_edp_aux::rd32(c->dp, off);
+}
+static void x1eEdpDpWr32(void *ctx, uint32_t off, uint32_t val)
+{
+    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
+    x1e_edp_aux::wr32(c->dp, off, val);
+}
+static uint32_t x1eEdpPhyRd32(void *ctx, uint32_t off)
+{
+    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
+    return c->phy ? x1e_edp_aux::rd32(c->phy, off) : 0u;
+}
+static void x1eEdpPhyWr32(void *ctx, uint32_t off, uint32_t val)
+{
+    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
+    if (c->phy) x1e_edp_aux::wr32(c->phy, off, val);
+}
+static int x1eEdpDpcdRd(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len)
+{
+    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
+    return x1e_edp_aux::dpcdRead(c->dp, addr, buf, len, x1eAuxDelayUs).rc;
+}
+static int x1eEdpDpcdWr(void *ctx, uint32_t addr, const uint8_t *buf, uint32_t len)
+{
+    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
+    return x1e_edp_aux::dpcdWrite(c->dp, addr, buf, len, x1eAuxDelayUs).rc;
+}
+static void x1eEdpDelayUsCtx(void *, uint32_t us) { IODelay(us); }
+
+static bool x1eEdpMapPair(IOMemoryMap **dpMapOut, IOMemoryMap **phyMapOut, X1EEdpHwCtx &ctx)
+{
+    *dpMapOut = nullptr;
+    *phyMapOut = nullptr;
+    ctx.dp = nullptr;
+    ctx.phy = nullptr;
+    IODeviceMemory *dpMem = IODeviceMemory::withRange(x1e_edp_link::kEdpCtrlPhysBase, x1e_edp_link::kEdpCtrlPhysSize);
+    if (!dpMem) return false;
+    *dpMapOut = dpMem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    dpMem->release();
+    if (!*dpMapOut) return false;
+    ctx.dp = reinterpret_cast<volatile uint8_t *>((*dpMapOut)->getVirtualAddress());
+
+    if (IODeviceMemory *phyMem = IODeviceMemory::withRange(x1e_edp_link::kEdpPhyPhysBase, x1e_edp_link::kEdpPhyPhysSize)) {
+        *phyMapOut = phyMem->map(kIOMapAnywhere | kIOMapInhibitCache);
+        phyMem->release();
+        if (*phyMapOut)
+            ctx.phy = reinterpret_cast<volatile uint8_t *>((*phyMapOut)->getVirtualAddress());
+    }
+    return true;
+}
+
+/* Campaign B3: 息屏 DPCD D3 断链 + 亮屏 DPCD D0 与 0x0AEA0000/0x0AEC5000 完整 Link Retrain（默认 mode=0 禁用） */
+static int x1eEdpSetPanelPower(bool on)
+{
+    const uint32_t mode = __atomic_load_n(&gX1EEdpD3Mode, __ATOMIC_ACQUIRE);
+    if (mode < 2u && !gX1EEdpD3Enable)
+        return 0;
+    if (!gX1EEdpAuxLock)
+        gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock)
+        IOLockLock(gX1EEdpAuxLock);
+
+    int rc = ENOMEM;
+    IOMemoryMap *dpMap = nullptr, *phyMap = nullptr;
+    X1EEdpHwCtx ctx = {};
+    if (x1eEdpMapPair(&dpMap, &phyMap, ctx)) {
+        x1e_edp_link::EdpOps ops = {
+            &ctx, x1eEdpDpRd32, x1eEdpDpWr32, x1eEdpPhyRd32, x1eEdpPhyWr32,
+            x1eEdpDpcdRd, x1eEdpDpcdWr, x1eEdpDelayUsCtx
+        };
+        if (!on) {
+            if (x1e_edp_link::captureSnapshot(ops, gX1EEdpSnap)) {
+                int d3Rc = x1e_edp_link::enterD3(ops);
+                if (d3Rc == 0)
+                    __atomic_add_fetch(&gX1EEdpD3Count, 1ULL, __ATOMIC_RELAXED);
+                rc = (d3Rc == 0) ? 0 : EIO;
+                IOLog("XnuDisplay: eDP D3 enter rc=%d (bw=%#x %uMbps x%u ml=%#x st=%#x)\n",
+                      d3Rc, gX1EEdpSnap.bwCode, gX1EEdpSnap.mbps, gX1EEdpSnap.lanes,
+                      gX1EEdpSnap.origMainlinkCtrl, gX1EEdpSnap.origStateCtrl);
+            } else {
+                rc = EIO;
+                IOLog("XnuDisplay: eDP D3 skipped (snapshot failed)\n");
+            }
+        } else {
+            if (gX1EEdpSnap.valid) {
+                gX1EEdpLastRep = x1e_edp_link::exitD0AndRetrain(ops, gX1EEdpSnap);
+                if (gX1EEdpLastRep.rc == 0)
+                    __atomic_add_fetch(&gX1EEdpRetrainOk, 1ULL, __ATOMIC_RELAXED);
+                else
+                    __atomic_add_fetch(&gX1EEdpRetrainFail, 1ULL, __ATOMIC_RELAXED);
+                rc = (gX1EEdpLastRep.rc == 0) ? 0 : EIO;
+                IOLog("XnuDisplay: eDP D0+Retrain rc=%d stg=%u cr=%u eq=%u tps=%u v=%u p=%u ls=%02x.%02x.%02x rdy=%#x\n",
+                      gX1EEdpLastRep.rc, gX1EEdpLastRep.stage, gX1EEdpLastRep.crLoops,
+                      gX1EEdpLastRep.eqLoops, gX1EEdpLastRep.tpsUsed, gX1EEdpLastRep.swing,
+                      gX1EEdpLastRep.preEmp, gX1EEdpLastRep.status[0], gX1EEdpLastRep.status[1],
+                      gX1EEdpLastRep.status[2], gX1EEdpLastRep.mainlinkReady);
+            } else {
+                uint8_t d0 = 0x01u;
+                rc = (x1eEdpDpcdWr(&ctx, 0x0600u, &d0, 1u) == 0) ? 0 : EIO;
+            }
+        }
+        if (phyMap) phyMap->release();
+        if (dpMap) dpMap->release();
+    }
+    if (gX1EEdpAuxLock)
+        IOLockUnlock(gX1EEdpAuxLock);
+    return rc;
+}
+
+static int x1eEdpRunSelfTest()
+{
+    if (!gX1EEdpAuxLock)
+        gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock)
+        IOLockLock(gX1EEdpAuxLock);
+
+    int rc = ENOMEM;
+    IOMemoryMap *dpMap = nullptr, *phyMap = nullptr;
+    X1EEdpHwCtx ctx = {};
+    if (x1eEdpMapPair(&dpMap, &phyMap, ctx)) {
+        x1e_edp_link::EdpOps ops = {
+            &ctx, x1eEdpDpRd32, x1eEdpDpWr32, x1eEdpPhyRd32, x1eEdpPhyWr32,
+            x1eEdpDpcdRd, x1eEdpDpcdWr, x1eEdpDelayUsCtx
+        };
+        if (x1e_edp_link::captureSnapshot(ops, gX1EEdpSnap)) {
+            int d3Rc = x1e_edp_link::enterD3(ops);
+            IOSleep(100);
+            gX1EEdpLastRep = x1e_edp_link::exitD0AndRetrain(ops, gX1EEdpSnap);
+            if (d3Rc == 0 && gX1EEdpLastRep.rc == 0)
+                __atomic_add_fetch(&gX1EEdpRetrainOk, 1ULL, __ATOMIC_RELAXED);
+            else
+                __atomic_add_fetch(&gX1EEdpRetrainFail, 1ULL, __ATOMIC_RELAXED);
+            rc = (d3Rc == 0 && gX1EEdpLastRep.rc == 0) ? 0 : EIO;
+            IOLog("XnuDisplay: eDP self-test d3=%d retrain_rc=%d stg=%u cr=%u eq=%u tps=%u ls=%02x.%02x.%02x rdy=%#x\n",
+                  d3Rc, gX1EEdpLastRep.rc, gX1EEdpLastRep.stage, gX1EEdpLastRep.crLoops,
+                  gX1EEdpLastRep.eqLoops, gX1EEdpLastRep.tpsUsed,
+                  gX1EEdpLastRep.status[0], gX1EEdpLastRep.status[1], gX1EEdpLastRep.status[2],
+                  gX1EEdpLastRep.mainlinkReady);
+        } else {
+            rc = EIO;
+        }
+        if (phyMap) phyMap->release();
+        if (dpMap) dpMap->release();
+    }
+    if (gX1EEdpAuxLock)
+        IOLockUnlock(gX1EEdpAuxLock);
+    return rc;
 }
 
 #include "X1EBacklight.h"
@@ -2476,6 +2645,110 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_fan, CTLTYPE_INT | CTLFLAG_RD | CTLFL
             nullptr, 0, x1eEcFanSysctl, "I",
             "X1E Yoga Slim 7x EC Fan RPM via I2C5 0x76 (negative = error)");
 
+static int gX1EEcTempC = -1;
+static int x1eEcTempSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
+    if (gX1EEcLock) IOLockLock(gX1EEcLock);
+
+    x1e_yoga_ec::EcTempsResult tr = { -1, {}, 0 };
+    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
+    if (m) {
+        IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+        m->release();
+        if (mm) {
+            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+            tr = x1e_yoga_ec::readAllTemps(base, x1eAuxDelayUs);
+            mm->release();
+        }
+    }
+    if (tr.rc == 0)
+        gX1EEcTempC = (int)tr.temps[0];
+    else
+        gX1EEcTempC = tr.rc;
+
+    if (gX1EEcLock) IOLockUnlock(gX1EEcLock);
+
+    if (gX1EDisplay) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "rc=%d ec0=%u ec1=%u ec2=%u ec3=%u ec4=%u ec5=%u fw=0x%08x",
+                 tr.rc, tr.temps[0], tr.temps[1], tr.temps[2], tr.temps[3], tr.temps[4], tr.temps[5], tr.fwRev);
+        gX1EDisplay->setProperty("X1EYogaEcTemps", buf);
+    }
+    int val = gX1EEcTempC;
+    return sysctl_handle_int(oidp, &val, 0, req);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_temp, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eEcTempSysctl, "I",
+            "X1E Yoga Slim 7x EC thermistor ec0 degC via I2C5 0x76 (negative = error)");
+
+static int gX1EEcMode = -1;
+static int x1eEcModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
+
+    if (!req->newptr) {
+        if (gX1EEcLock) IOLockLock(gX1EEcLock);
+        x1e_yoga_ec::EcByteResult br = { -1, 0, 0, 0 };
+        IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
+        if (m) {
+            IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+            m->release();
+            if (mm) {
+                volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+                br = x1e_yoga_ec::readByteReg(base, x1e_yoga_ec::kRegSmartFanMode, x1eAuxDelayUs);
+                mm->release();
+            }
+        }
+        gX1EEcMode = (br.rc == 0) ? (int)br.val : br.rc;
+        if (gX1EEcLock) IOLockUnlock(gX1EEcLock);
+
+        if (gX1EDisplay) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "op=read rc=%d mode=0x%02x fw=0x%08x irq=0x%08x",
+                     br.rc, br.val, br.fwRev, br.irqSt);
+            gX1EDisplay->setProperty("X1EYogaEcMode", buf);
+        }
+        int val = gX1EEcMode;
+        return sysctl_handle_int(oidp, &val, 0, req);
+    }
+
+    int target = 0;
+    int err = sysctl_handle_int(oidp, &target, 0, req);
+    if (err) return err;
+    if (target < 0 || target > 0xFF || !x1e_yoga_ec::isValidSmartFanMode((uint8_t)target)) {
+        return EINVAL; // 严格限定 0x11(17) / 0x13(19) / 0x15(21)
+    }
+
+    if (gX1EEcLock) IOLockLock(gX1EEcLock);
+    x1e_yoga_ec::EcByteResult wr = { -1, 0, 0, 0 };
+    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
+    if (m) {
+        IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+        m->release();
+        if (mm) {
+            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+            wr = x1e_yoga_ec::writeSmartFanMode(base, (uint8_t)target, x1eAuxDelayUs);
+            mm->release();
+        }
+    }
+    if (wr.rc == 0) gX1EEcMode = (int)wr.val;
+    if (gX1EEcLock) IOLockUnlock(gX1EEcLock);
+
+    if (gX1EDisplay) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "op=write target=0x%02x rc=%d mode=0x%02x fw=0x%08x irq=0x%08x",
+                 (unsigned)target, wr.rc, wr.val, wr.fwRev, wr.irqSt);
+        gX1EDisplay->setProperty("X1EYogaEcMode", buf);
+    }
+    return wr.rc == 0 ? 0 : EIO;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eEcModeSysctl, "I",
+            "X1E Yoga Slim 7x EC smart fan mode 0x82: 17(0x11=quiet)/19(0x13=balanced)/21(0x15=perf)");
+
 static int gX1ESmemState = 0;
 static int x1eSmemProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2900,49 +3173,79 @@ static void x1eBattPublishServicesLocked()
 {
     if (!gX1EBattSnap.infoValid || !gX1EBattSnap.statusValid || !gX1EDisplay)
         return;
+
+    bool newBatt = false;
     if (!gX1ESmartBattery) {
-        gX1ESmartBattery = OSTypeAlloc(AppleSmartBattery);
-        if (gX1ESmartBattery) {
-            if (gX1ESmartBattery->init() && gX1ESmartBattery->attach(gX1EDisplay)) {
-                gX1ESmartBattery->registerService();
-                IOLog("X1EBattery: published AppleSmartBattery (IOPMPowerSource)\n");
+        AppleSmartBattery *b = OSTypeAlloc(AppleSmartBattery);
+        if (b) {
+            if (b->init() && b->attach(gX1EDisplay)) {
+                gX1ESmartBattery = b;
+                newBatt = true;
             } else {
-                gX1ESmartBattery->release();
-                gX1ESmartBattery = nullptr;
+                b->release();
             }
         }
     }
     if (!gX1ESmartBattery) return;
 
+    // 先完整写入所有电池与适配器属性，再按顺序原子对外发布服务，防 powerd 首次早读竞态
     gX1ESmartBattery->publishSnapshot(gX1EBattSnap);
-    if (__atomic_load_n(&gX1EBattPackEnabled, __ATOMIC_ACQUIRE) != 0 && !gX1ESmartBatteryPack) {
-        gX1ESmartBatteryPack = OSTypeAlloc(AppleSmartBatteryPack);
-        if (gX1ESmartBatteryPack) {
-            if (gX1ESmartBatteryPack->init() && gX1ESmartBatteryPack->attach(gX1ESmartBattery)) {
-                gX1ESmartBatteryPack->registerService();
-                IOLog("X1EBattery: published AppleSmartBatteryPack ID=0\n");
+
+    const uint32_t mvNow = (gX1EBattSnap.voltageMv >= 5000u) ? gX1EBattSnap.voltageMv :
+                           (gX1EBattSnap.designMv >= 5000u ? gX1EBattSnap.designMv : x1e_batt::kNominalVoltageMv);
+    const uint32_t divMv = (gX1EBattSnap.designMv >= 5000u) ? gX1EBattSnap.designMv : mvNow;
+    const uint32_t rawCurMah = x1e_batt::capacityMah(gX1EBattSnap.curCap, gX1EBattSnap.powerUnit, divMv);
+    const uint32_t rawFullMah = x1e_batt::capacityMah(gX1EBattSnap.fullCap, gX1EBattSnap.powerUnit, divMv);
+    const uint32_t rawDesMah = x1e_batt::capacityMah(gX1EBattSnap.designCap, gX1EBattSnap.powerUnit, divMv);
+    const bool packReady = gX1EBattSnap.cycleCount < 0xFFFFu &&
+        rawDesMah > 0u && rawDesMah <= 25000u &&
+        rawFullMah >= 1000u && rawFullMah <= 25000u &&
+        static_cast<uint64_t>(rawFullMah) * 100ULL <= static_cast<uint64_t>(rawDesMah) * 150ULL &&
+        rawCurMah <= rawFullMah + (rawFullMah / 10u);
+
+    bool newPack = false;
+    if (__atomic_load_n(&gX1EBattPackEnabled, __ATOMIC_ACQUIRE) != 0 && packReady && !gX1ESmartBatteryPack) {
+        AppleSmartBatteryPack *pack = OSTypeAlloc(AppleSmartBatteryPack);
+        if (pack) {
+            if (pack->init() && pack->attach(gX1ESmartBattery)) {
+                gX1ESmartBatteryPack = pack;
+                newPack = true;
             } else {
-                gX1ESmartBatteryPack->release();
-                gX1ESmartBatteryPack = nullptr;
+                pack->release();
             }
         }
     }
     if (gX1ESmartBatteryPack) {
         gX1ESmartBatteryPack->publishSnapshot(gX1EBattSnap);
+        bool newBank = false;
         if (!gX1ESmartBatteryBank) {
-            gX1ESmartBatteryBank = OSTypeAlloc(AppleSmartBatteryBank);
-            if (gX1ESmartBatteryBank) {
-                if (gX1ESmartBatteryBank->init() && gX1ESmartBatteryBank->attach(gX1ESmartBatteryPack)) {
-                    gX1ESmartBatteryBank->registerService();
-                    IOLog("X1EBattery: published AppleSmartBatteryBank[0]\n");
+            AppleSmartBatteryBank *bank = OSTypeAlloc(AppleSmartBatteryBank);
+            if (bank) {
+                if (bank->init() && bank->attach(gX1ESmartBatteryPack)) {
+                    gX1ESmartBatteryBank = bank;
+                    newBank = true;
                 } else {
-                    gX1ESmartBatteryBank->release();
-                    gX1ESmartBatteryBank = nullptr;
+                    bank->release();
                 }
             }
         }
-        if (gX1ESmartBatteryBank)
+        if (gX1ESmartBatteryBank) {
             gX1ESmartBatteryBank->publishSnapshot(gX1EBattSnap);
+            if (newBank) {
+                gX1ESmartBatteryBank->registerService();
+                IOLog("X1EBattery: published AppleSmartBatteryBank[0]\n");
+            }
+        }
+        if (newPack) {
+            gX1ESmartBatteryPack->registerService();
+            IOLog("X1EBattery: published AppleSmartBatteryPack ID=0 (FeatureFlags=0x%llx, des=%u, full=%u)\n",
+                  x1e_batt::kPackNominalHealthMetric, rawDesMah, rawFullMah);
+        }
+    }
+    if (newBatt) {
+        gX1ESmartBattery->registerService();
+        IOLog("X1EBattery: published AppleSmartBattery (IOPMPowerSource, pack=%d)\n",
+              gX1ESmartBatteryPack ? 1 : 0);
     }
 }
 
@@ -3161,11 +3464,13 @@ static void x1eBattPublishIoreg()
     if (!gX1EDisplay) return;
     char buf[768];
     snprintf(buf, sizeof(buf),
-        "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u ser=%s "
+        "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d t=%u pack=%d cap=%u/%u(des=%u,u=%u) cyc=%u ser=%s "
         "tte/ttf=%u/%u notif=%u/%u badInfo=%u lim=%u/%u ack=%u pending=%d held=%d "
         "src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u,t=%u)",
         gX1EPmicUp ? 1 : 0, gX1EBattSnap.percent, gX1EBattSnap.external ? 1 : 0, gX1EBattSnap.charging ? 1 : 0,
-        gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
+        gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.tempDeciK,
+        gX1ESmartBatteryPack ? 1 : 0,
+        gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
         gX1EBattSnap.designCap, gX1EBattSnap.powerUnit, gX1EBattSnap.cycleCount,
         gX1EBattSnap.stableSerial[0] ? gX1EBattSnap.stableSerial : "-",
         gX1EBattSnap.timeToEmptyValid ? gX1EBattSnap.timeToEmptySec : x1e_batt::kUnknownTime,
@@ -3874,6 +4179,12 @@ static void x1eSnsAlsSampleCb(void *ctx, uint32_t luxCentis, uint16_t cctKelvin,
                               uint16_t chromX10k, uint16_t chromY10k)
 {
     (void)ctx;
+    // M2: 熄屏或系统睡眠期间屏蔽 ALS HID 投递，避免唤醒 WindowServer/corebrightnessd
+    if (X1EPlatformShared *shared = x1ePlatformShared()) {
+        if (__atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u)
+            return;
+    }
     if (gX1EAlsDev) {
         (void)gX1EAlsDev->deliverSample(luxCentis, cctKelvin, chromX10k, chromY10k, 1u);
     }
@@ -3957,6 +4268,257 @@ static int x1eAudioCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAudioCtrlSysctl, "I",
             "X1E AudioReach (1=tone, 2=mic, 4=stop, 60=30s DOUT trial, 61=restore)");
+
+static volatile uint32_t gX1EDpuSleepMode = 1u; /* M3: 默认 0 保亮屏，可热切 1 实测停 DPU INTF_5 扫描 */
+static volatile uint32_t gX1EDpuIntfPaused = 0u;
+static volatile uint64_t gX1EDpuPauseOk = 0u;
+static volatile uint64_t gX1EDpuResumeOk = 0u;
+
+static int x1eAudioSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&x1e_audio::gEng.sleepMode, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    __atomic_store_n(&x1e_audio::gEng.sleepMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_sleep_mode,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eAudioSleepModeSysctl, "I",
+                  "X1E M3: Audio sleep mode (0=off, 1=park+release LDO rails)");
+
+static int x1eAudioSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    char buf[256] = {};
+    x1e_audio::formatSleepStats(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_sleep_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eAudioSleepStatsSysctl, "A",
+                  "X1E M3: Audio sleep LDO & worker telemetry");
+
+static int x1eDpuSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&gX1EDpuSleepMode, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    __atomic_store_n(&gX1EDpuSleepMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_sleep_mode,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eDpuSleepModeSysctl, "I",
+                  "X1E M3: DPU INTF timing engine pause in display sleep (0=safe off, 1=pause scanout)");
+
+static int x1eDpuSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    char buf[160] = {};
+    snprintf(buf, sizeof(buf), "mode=%u paused=%u pause_ok=%llu resume_ok=%llu edp_d3=%u",
+             __atomic_load_n(&gX1EDpuSleepMode, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gX1EDpuIntfPaused, __ATOMIC_ACQUIRE),
+             static_cast<unsigned long long>(__atomic_load_n(&gX1EDpuPauseOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gX1EDpuResumeOk, __ATOMIC_RELAXED)),
+             gX1EEdpD3Enable);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_sleep_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eDpuSleepStatsSysctl, "A",
+                  "X1E M3: DPU scanout pause telemetry");
+
+static int x1eSleepQuiesceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    X1EPlatformShared *shared = x1ePlatformShared();
+    uint32_t mask = shared ? __atomic_load_n(&shared->sleepQuiesceMask, __ATOMIC_ACQUIRE) : 0u;
+    uint32_t sleeping = shared ? __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) : 0u;
+    char buf[192] = {};
+    snprintf(buf, sizeof(buf),
+             "sleeping=%u mask=0x%02x (disp=%u gpu=%u wifi=%u bt=%u usb=%u nvme=%u audio=%u hid=%u)",
+             sleeping, mask,
+             (mask >> 0) & 1u, (mask >> 1) & 1u, (mask >> 2) & 1u, (mask >> 3) & 1u,
+             (mask >> 4) & 1u, (mask >> 5) & 1u, (mask >> 6) & 1u, (mask >> 7) & 1u);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sleep_quiesce,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eSleepQuiesceSysctl, "A",
+                  "X1E M3: unified peripheral sleep quiesce bitmask");
+
+// Campaign B1: Qualcomm X1E80100 GCC (0x00100000) 空闲 GDSC 分级门控与实时遥测
+static volatile uint32_t gX1EBoardGdscMode = 3u; // 默认 3 (已实机验证 UFS+USB 12路 GDSC 全收放 0 超时)，可 boot-arg/sysctl 热退回 0..2
+static volatile uint64_t gX1EBoardGdscSleepCnt = 0ULL;
+static x1e_board_pwr::GdscSleepState gX1EBoardGdscLast = {};
+
+static uint32_t x1eGccRd32(void *ctx, uint32_t off)
+{
+    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(ctx);
+    uint32_t v = base[off / 4u];
+    __asm__ volatile("dsb sy" ::: "memory");
+    return v;
+}
+
+static void x1eGccWr32(void *ctx, uint32_t off, uint32_t val)
+{
+    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(ctx);
+    base[off / 4u] = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void x1eGccDelayUs(void *, uint32_t us) { IODelay(us); }
+
+static void x1eBoardGdscEnterSleep()
+{
+    const uint32_t mode = __atomic_load_n(&gX1EBoardGdscMode, __ATOMIC_ACQUIRE);
+    IODeviceMemory *mem = IODeviceMemory::withRange(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize);
+    if (!mem) return;
+    IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    mem->release();
+    if (!map) return;
+    void *base = reinterpret_cast<void *>(map->getVirtualAddress());
+    x1e_board_pwr::MmioBus gcc = { base, x1eGccRd32, x1eGccWr32, x1eGccDelayUs };
+    x1e_board_pwr::gdscEnterSleep(gcc, mode, gX1EBoardGdscLast);
+    map->release();
+    __atomic_add_fetch(&gX1EBoardGdscSleepCnt, 1ULL, __ATOMIC_RELAXED);
+    IOLog("[x1e-gdsc] PreSleep(mode=%u) active_before=%#x collapsed=%#x already_off=%#x to=%#x\n",
+          mode, gX1EBoardGdscLast.activeMaskBefore, gX1EBoardGdscLast.collapsedMask,
+          gX1EBoardGdscLast.alreadyOffMask, gX1EBoardGdscLast.timeoutMask);
+}
+
+static void x1eBoardGdscExitSleep()
+{
+    if (gX1EBoardGdscLast.collapsedMask == 0u)
+        return;
+    IODeviceMemory *mem = IODeviceMemory::withRange(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize);
+    if (!mem) return;
+    IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    mem->release();
+    if (!map) return;
+    void *base = reinterpret_cast<void *>(map->getVirtualAddress());
+    x1e_board_pwr::MmioBus gcc = { base, x1eGccRd32, x1eGccWr32, x1eGccDelayUs };
+    x1e_board_pwr::gdscExitSleep(gcc, gX1EBoardGdscLast);
+    map->release();
+    IOLog("[x1e-gdsc] PostWake restored=%#x to=%#x\n",
+          gX1EBoardGdscLast.restoredMask, gX1EBoardGdscLast.timeoutMask);
+}
+
+static int x1eBoardGdscModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gX1EBoardGdscMode, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3) return EINVAL;
+    __atomic_store_n(&gX1EBoardGdscMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    IOLog("[x1e-gdsc] debug.x1e_board_gdsc_mode -> %d\n", val);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_board_gdsc_mode,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eBoardGdscModeSysctl, "I",
+                  "X1E Campaign B1: GCC GDSC sleep gate (0=probe, 1=UFS+USB4, 2=+Tunnel, 3=+USB_RET)");
+
+static int x1eBoardGdscStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    uint32_t liveMask = 0u;
+    if (IODeviceMemory *mem = IODeviceMemory::withRange(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize)) {
+        if (IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapInhibitCache)) {
+            void *base = reinterpret_cast<void *>(map->getVirtualAddress());
+            x1e_board_pwr::MmioBus gcc = { base, x1eGccRd32, x1eGccWr32, x1eGccDelayUs };
+            liveMask = x1e_board_pwr::gdscProbeActiveMask(gcc);
+            map->release();
+        }
+        mem->release();
+    }
+    char buf[512] = {};
+    int p = snprintf(buf, sizeof(buf),
+                     "mode=%u sleeps=%llu live=%#x last(before=%#x coll=%#x rest=%#x to=%#x) on:",
+                     __atomic_load_n(&gX1EBoardGdscMode, __ATOMIC_ACQUIRE),
+                     static_cast<unsigned long long>(__atomic_load_n(&gX1EBoardGdscSleepCnt, __ATOMIC_RELAXED)),
+                     liveMask, gX1EBoardGdscLast.activeMaskBefore, gX1EBoardGdscLast.collapsedMask,
+                     gX1EBoardGdscLast.restoredMask, gX1EBoardGdscLast.timeoutMask);
+    if (p < 0) p = 0;
+    for (uint32_t i = 0u; i < x1e_board_pwr::kX1EGdscCount && static_cast<size_t>(p) + 24u < sizeof(buf); ++i) {
+        if (liveMask & (1u << i)) {
+            int n = snprintf(buf + p, sizeof(buf) - static_cast<size_t>(p), " %s", x1e_board_pwr::kX1EGdscs[i].name);
+            if (n > 0) p += n;
+        }
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_board_gdsc_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eBoardGdscStatsSysctl, "A",
+                  "X1E Campaign B1: GCC 18-GDSC live power status and sleep gating telemetry");
+
+static int x1eEdpD3ModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gX1EEdpD3Mode, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3) return EINVAL;
+    if (val == 3) {
+        (void)x1eEdpRunSelfTest();
+        __atomic_store_n(&gX1EEdpD3Mode, 1u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&gX1EEdpD3Mode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    gX1EEdpD3Enable = (val >= 2) ? 1u : 0u;
+    IOLog("XnuDisplay: debug.x1e_edp_d3_mode -> %d\n", val);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_d3_mode,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eEdpD3ModeSysctl, "I",
+                  "X1E Campaign B3: eDP D3+Retrain (0=off, 1=probe, 2=sleep D3+retrain, 3=awake self-test)");
+
+static int x1eEdpD3StatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    x1e_edp_link::EdpSnapshot live = {};
+    uint8_t ls[6] = {};
+    if (!gX1EEdpAuxLock) gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock) IOLockLock(gX1EEdpAuxLock);
+    IOMemoryMap *dpMap = nullptr, *phyMap = nullptr;
+    X1EEdpHwCtx ctx = {};
+    if (x1eEdpMapPair(&dpMap, &phyMap, ctx)) {
+        x1e_edp_link::EdpOps ops = {
+            &ctx, x1eEdpDpRd32, x1eEdpDpWr32, x1eEdpPhyRd32, x1eEdpPhyWr32,
+            x1eEdpDpcdRd, x1eEdpDpcdWr, x1eEdpDelayUsCtx
+        };
+        (void)x1e_edp_link::captureSnapshot(ops, live);
+        (void)x1eEdpDpcdRd(&ctx, 0x202u, ls, 6u);
+        if (phyMap) phyMap->release();
+        if (dpMap) dpMap->release();
+    }
+    if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock);
+
+    char buf[384] = {};
+    snprintf(buf, sizeof(buf),
+             "mode=%u d3=%llu ok=%llu fail=%llu live(ok=%d bw=%#x/%uM x%u cap=%02x.%02x.%02x.%02x ml=%#x st=%#x cfg=%#x ls=%02x.%02x.%02x tx0=%#x/%#x/%#x) last(rc=%d stg=%u cr=%u eq=%u tps=%u rdy=%#x)",
+             __atomic_load_n(&gX1EEdpD3Mode, __ATOMIC_ACQUIRE),
+             static_cast<unsigned long long>(__atomic_load_n(&gX1EEdpD3Count, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gX1EEdpRetrainOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gX1EEdpRetrainFail, __ATOMIC_RELAXED)),
+             live.valid ? 1 : 0, live.bwCode, live.mbps, live.lanes,
+             live.caps[0], live.caps[1], live.caps[2], live.caps[3],
+             live.origMainlinkCtrl, live.origStateCtrl, live.origConfigCtrl,
+             ls[0], ls[1], ls[2], live.origTx0Drv, live.origTx0Emp, live.origTx0Ldo,
+             gX1EEdpLastRep.rc, gX1EEdpLastRep.stage, gX1EEdpLastRep.crLoops,
+             gX1EEdpLastRep.eqLoops, gX1EEdpLastRep.tpsUsed, gX1EEdpLastRep.mainlinkReady);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_d3_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eEdpD3StatsSysctl, "A",
+                  "X1E Campaign B3: 3K OLED eDP D3 & Link Retrain live probe and telemetry");
 
 static int x1eAlsInjectSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4426,9 +4988,18 @@ static thread_call_t gX1ECursorSysctlCall = nullptr;
 // CTLFLAG_PERMANENT, __security_const_late oid with a startup entry, and sysctl_register_oid() panics on it
 // ("Use sysctl_register_oid_early to register permanent nodes", 4.23 R1 boots 1 and 2, 2026-12-03). Registered from a
 // thread call some seconds after start() so that a failure here cannot keep the framebuffer from coming up.
-static constexpr uint64_t kX1ELidGpioPhys = 0x0F15C000ULL; // TLMM GPIO 92 (active-low: 1=open, 0=closed)
+// Yoga Slim 7x 上 GPIO 71 与 GPIO 92 物理桥接；默认 GPIO 71 为 output-high 锁死 GPIO 92，须禁用输出并上拉释放
+static constexpr uint64_t kX1ELidPullGpioPhys = 0x0F147000ULL; // TLMM GPIO 71
+static constexpr uint64_t kX1ELidGpioPhys     = 0x0F15C000ULL; // TLMM GPIO 92 (active-low: 1=open, 0=closed)
+static constexpr uint32_t kX1ETlmmPullMask    = 0x3u;
+static constexpr uint32_t kX1ETlmmPullUp      = 0x3u;
+static constexpr uint32_t kX1ETlmmFuncMask    = (0xFu << 2);
+static constexpr uint32_t kX1ETlmmGpioOe      = (1u << 9);
+static IOMemoryMap *gX1ELidPullMap = nullptr;
+static volatile uint32_t *gX1ELidPullReg = nullptr;
 static IOMemoryMap *gX1ELidMap = nullptr;
 static volatile uint32_t *gX1ELidReg = nullptr;
+static bool gX1ELidGpioLogged = false;
 static thread_call_t gX1ELidPollCall = nullptr;
 static IONotifier *gX1ESleepNotifier = nullptr;
 static volatile int32_t gX1ELidOpenCached = 1;
@@ -4438,8 +5009,16 @@ static int32_t gX1ELidCandState = -1;
 static uint32_t gX1ELidCandStreak = 0u;
 static bool gX1ELidSysctlRegistered = false;
 
-static int x1eReadLidOpenRaw()
+static void x1eEnsureLidGpiosConfigured()
 {
+    if (!gX1ELidPullReg) {
+        if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidPullGpioPhys, 0x1000ULL)) {
+            gX1ELidPullMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+            m->release();
+            if (gX1ELidPullMap)
+                gX1ELidPullReg = reinterpret_cast<volatile uint32_t *>(gX1ELidPullMap->getVirtualAddress());
+        }
+    }
     if (!gX1ELidReg) {
         if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidGpioPhys, 0x1000ULL)) {
             gX1ELidMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
@@ -4448,8 +5027,46 @@ static int x1eReadLidOpenRaw()
                 gX1ELidReg = reinterpret_cast<volatile uint32_t *>(gX1ELidMap->getVirtualAddress());
         }
     }
+
+    bool changed = false;
+    const uint32_t old71 = gX1ELidPullReg ? gX1ELidPullReg[0] : 0u;
+    const uint32_t old92 = gX1ELidReg ? gX1ELidReg[0] : 0u;
+
+    if (gX1ELidPullReg) {
+        const uint32_t want71 = (old71 & ~(kX1ETlmmPullMask | kX1ETlmmFuncMask | kX1ETlmmGpioOe)) | kX1ETlmmPullUp;
+        if (want71 != old71) {
+            gX1ELidPullReg[0] = want71;
+            changed = true;
+        }
+    }
+    if (gX1ELidReg) {
+        const uint32_t want92 = old92 & ~(kX1ETlmmPullMask | kX1ETlmmFuncMask | kX1ETlmmGpioOe);
+        if (want92 != old92) {
+            gX1ELidReg[0] = want92;
+            changed = true;
+        }
+    }
+    if (changed) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        IODelay(100);
+    }
+    if (!gX1ELidGpioLogged && gX1ELidPullReg && gX1ELidReg) {
+        gX1ELidGpioLogged = true;
+        IOLog("[x1e-sleep] Lid GPIO init: gpio71 ctl=%#x->%#x io=%#x gpio92 ctl=%#x->%#x io=%#x\n",
+              old71, gX1ELidPullReg[0], gX1ELidPullReg[1],
+              old92, gX1ELidReg[0], gX1ELidReg[1]);
+    } else if (changed) {
+        IOLog("[x1e-sleep] Lid GPIO reconfigured: gpio71 ctl=%#x->%#x gpio92 ctl=%#x->%#x\n",
+              old71, gX1ELidPullReg ? gX1ELidPullReg[0] : 0u,
+              old92, gX1ELidReg ? gX1ELidReg[0] : 0u);
+    }
+}
+
+static int x1eReadLidOpenRaw()
+{
+    x1eEnsureLidGpiosConfigured();
     if (!gX1ELidReg)
-        return 1; // fail-open if mapping unavailable
+        return 1; // 映射失败时按开盖兜底
     return (gX1ELidReg[1] & 1u) != 0u ? 1 : 0;
 }
 
@@ -4513,6 +5130,16 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
     }
 }
 
+static bool gX1EMemlatSleepStopped = false;
+
+static inline uint64_t x1eSleepCoordNowMs()
+{
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ULL;
+}
+
 static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
                                           void *messageArgument, vm_size_t)
 {
@@ -4523,33 +5150,96 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;
     case kIOMessageSystemWillSleep: {
+        const uint64_t tStart = x1eSleepCoordNowMs();
+        uint64_t hidMs = 0, gpuMs = 0, cpuMs = 0;
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
-            if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))
+            __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 0, __ATOMIC_RELEASE);
+            if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE)) {
+                const uint64_t t0 = x1eSleepCoordNowMs();
                 hidFn();
-            if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
+                hidMs = x1eSleepCoordNowMs() - t0;
+            }
+            if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE)) {
+                const uint64_t t0 = x1eSleepCoordNowMs();
                 gpuFn();
+                gpuMs = x1eSleepCoordNowMs() - t0;
+            }
+            if (auto usbFn = __atomic_load_n(&shared->usbPreSleepFn, __ATOMIC_ACQUIRE)) {
+                usbFn();
+            }
         }
+        x1eBoardGdscEnterSleep();
+        x1e_audio::prepareForSystemSleep();
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
-        if (gX1ECpuFreqReady)
+        if (gX1ECpuGovCall)
+            thread_call_cancel(gX1ECpuGovCall);
+        if (gX1ECpuFreqReady) {
+            const uint64_t t0 = x1eSleepCoordNowMs();
             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
+            cpuMs = x1eSleepCoordNowMs() - t0;
+        }
+        int memlatStopped = 0;
+        if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+        if (gX1EMemlatState.running && x1eCpuFreqEnsureMappedLocked()) {
+            (void)x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                                 x1e_memlat::kHwDdr, 4u, 200000u,
+                                                 gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+            if (x1e_memlat::stopHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                      gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState) == 0) {
+                gX1EMemlatSleepStopped = true;
+                memlatStopped = 1;
+            }
+        }
+        if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+        IOLog("[x1e-sleep] Driver PreSleep coordinator done (total=%llu ms hid=%llu gpu=%llu cpu=%llu memlat_stop=%d)\n",
+              x1eSleepCoordNowMs() - tStart, hidMs, gpuMs, cpuMs, memlatStopped);
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;
     }
     case kIOMessageSystemWillPowerOn: {
+        const uint64_t tStart = x1eSleepCoordNowMs();
+        uint64_t cpuMs = 0, gpuMs = 0, hidMs = 0;
         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&gX1ECpuGovSleeping, 0, __ATOMIC_RELEASE);
+        if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+        if (gX1EMemlatSleepStopped && x1eCpuFreqEnsureMappedLocked()) {
+            if (x1e_memlat::startHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                       gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState) == 0 &&
+                gX1EMemlatDdrMinKhz > 200000u) {
+                (void)x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                                     x1e_memlat::kHwDdr, 4u, gX1EMemlatDdrMinKhz,
+                                                     gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+            }
+            gX1EMemlatSleepStopped = false;
+        }
+        if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
         const int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
-        if (gX1ECpuFreqReady && gov >= 1)
+        if (gX1ECpuFreqReady && gov >= 1) {
+            const uint64_t t0 = x1eSleepCoordNowMs();
             (void)x1eCpuFreqSetAllClustersKhz(gov == 2 ? gX1ECpuMaxKhz : 2515200u);
+            cpuMs = x1eSleepCoordNowMs() - t0;
+        }
         if (shared) {
-            if (auto gpuFn = __atomic_load_n(&shared->gpuPostWakeFn, __ATOMIC_ACQUIRE))
+            x1eBoardGdscExitSleep();
+            if (auto usbFn = __atomic_load_n(&shared->usbPostWakeFn, __ATOMIC_ACQUIRE)) {
+                usbFn();
+            }
+            if (auto gpuFn = __atomic_load_n(&shared->gpuPostWakeFn, __ATOMIC_ACQUIRE)) {
+                const uint64_t t0 = x1eSleepCoordNowMs();
                 gpuFn();
-            if (auto hidFn = __atomic_load_n(&shared->hidPostWakeFn, __ATOMIC_ACQUIRE))
+                gpuMs = x1eSleepCoordNowMs() - t0;
+            }
+            if (auto hidFn = __atomic_load_n(&shared->hidPostWakeFn, __ATOMIC_ACQUIRE)) {
+                const uint64_t t0 = x1eSleepCoordNowMs();
                 hidFn();
+                hidMs = x1eSleepCoordNowMs() - t0;
+            }
+            x1e_audio::resumeFromSystemSleep();
+            __atomic_fetch_and(&shared->sleepQuiesceMask, ~(1u << 0), __ATOMIC_RELEASE);
             __atomic_store_n(&shared->systemSleeping, 0u, __ATOMIC_RELEASE);
         }
         if (gov >= 1 && gX1ECpuGovCall) {
@@ -4557,6 +5247,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             clock_interval_to_deadline(20u, kMillisecondScale, &dl);
             thread_call_enter_delayed(gX1ECpuGovCall, dl);
         }
+        IOLog("[x1e-sleep] Driver PostWake coordinator done (total=%llu ms cpu=%llu gpu=%llu hid=%llu)\n",
+              x1eSleepCoordNowMs() - tStart, cpuMs, gpuMs, hidMs);
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;
@@ -4566,16 +5258,31 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
         if (shared)
             __atomic_store_n(&shared->lidOpen, lidOpen ? 1u : 0u, __ATOMIC_RELEASE);
-        if (x1e_sleep_enabled() && lidOpen) {
+        if (x1e_sleep_enabled()) {
             if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
-                gX1ELidReportedState = 1;
-                gX1ELidCandState = 1;
-                gX1ELidCandStreak = 0u;
-                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened);
+                if (lidOpen) {
+                    gX1ELidReportedState = 1;
+                    gX1ELidCandState = 1;
+                    gX1ELidCandStreak = 0u;
+                    /* M1: 补齐 kIOPMSetValue，确保开盖唤醒后 IOPMrootDomain 内部自动调 reportUserInput 并同步刷新锁屏 */
+                    rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
+                } else {
+                    // 唤醒时若盖子仍闭合，同步通知 IOPMrootDomain 评估合盖睡眠策略
+                    gX1ELidReportedState = 0;
+                    gX1ELidCandState = 0;
+                    gX1ELidCandStreak = 0u;
+                    rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
+                }
             }
         }
         return kIOReturnSuccess;
     }
+    case kIOMessageCanSystemPowerOff:
+    case kIOMessageSystemWillPowerOff:
+    case kIOMessageSystemWillRestart:
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
     default:
         return kIOReturnSuccess;
     }
@@ -4624,6 +5331,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
+    sysctl_register_oid(&sysctl__debug_x1e_ec_temp);
+    sysctl_register_oid(&sysctl__debug_x1e_ec_mode);
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);
     sysctl_register_oid(&sysctl__debug_x1e_batt_limit);
@@ -4640,6 +5349,28 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_sleep_mode);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_sleep_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_dpu_sleep_mode);
+    sysctl_register_oid(&sysctl__debug_x1e_dpu_sleep_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_sleep_quiesce);
+    sysctl_register_oid(&sysctl__debug_x1e_board_gdsc_mode);
+    sysctl_register_oid(&sysctl__debug_x1e_board_gdsc_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_edp_d3_mode);
+    sysctl_register_oid(&sysctl__debug_x1e_edp_d3_stats);
+    {
+        uint32_t dpuSleepArg = 1u;
+        if (PE_parse_boot_argn("x1e-dpu-sleep-mode", &dpuSleepArg, sizeof(dpuSleepArg)) && dpuSleepArg <= 1u)
+            __atomic_store_n(&gX1EDpuSleepMode, dpuSleepArg, __ATOMIC_RELEASE);
+        uint32_t gdscArg = 0u;
+        if (PE_parse_boot_argn("x1e-board-gdsc", &gdscArg, sizeof(gdscArg)) && gdscArg <= 3u)
+            __atomic_store_n(&gX1EBoardGdscMode, gdscArg, __ATOMIC_RELEASE);
+        uint32_t edpD3Arg = 2u;
+        if (PE_parse_boot_argn("x1e-edp-d3", &edpD3Arg, sizeof(edpD3Arg)) && edpD3Arg <= 2u) {
+            __atomic_store_n(&gX1EEdpD3Mode, edpD3Arg, __ATOMIC_RELEASE);
+            gX1EEdpD3Enable = (edpD3Arg >= 2u) ? 1u : 0u;
+        }
+    }
     x1e_audio::startIfEnabled();
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_enable);
@@ -5081,6 +5812,10 @@ void XnuDisplay::stop(IOService *provider)
             thread_call_free(gX1ELidPollCall);
             gX1ELidPollCall = nullptr;
         }
+        gX1ELidPullReg = nullptr;
+        OSSafeReleaseNULL(gX1ELidPullMap);
+        gX1ELidReg = nullptr;
+        OSSafeReleaseNULL(gX1ELidMap);
         if (gX1ESleepNotifier) {
             gX1ESleepNotifier->remove();
             gX1ESleepNotifier = nullptr;
@@ -6001,7 +6736,27 @@ IOReturn XnuDisplay::do_power_state_change_gated()
         }
         if (fVBL) fVBL->cancelTimeout();
         (void)x1eEdpSetRaw(0u, false);
+        if (__atomic_load_n(&gX1EDpuSleepMode, __ATOMIC_ACQUIRE) >= 1u && fDpuMdp && fDpuIntfOff != 0u &&
+            __atomic_load_n(&gX1EDpuIntfPaused, __ATOMIC_ACQUIRE) == 0u) {
+            /* M3 灰度：先关闭 DPU INTF_5 Timing Engine 停止帧缓冲扫描，再视灰度开关进 eDP D3 */
+            fDpuMdp[fDpuIntfOff / 4u] = 0u;
+            __asm__ volatile("dsb sy" ::: "memory");
+            __atomic_store_n(&gX1EDpuIntfPaused, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gX1EDpuPauseOk, 1ULL, __ATOMIC_RELAXED);
+            IOLog("XnuDisplay: DPU INTF@%#x timing engine paused for sleep\n", fDpuIntfOff);
+        }
+        (void)x1eEdpSetPanelPower(false);
     } else {
+        /* Campaign B3 修复：必须先拉起 DPU INTF_5 提供帧同步时序再跑 eDP D0+Retrain（否则 TPS1 Ready 超时 rdy=0x8001） */
+        if (__atomic_load_n(&gX1EDpuIntfPaused, __ATOMIC_ACQUIRE) != 0u && fDpuMdp && fDpuIntfOff != 0u) {
+            fDpuMdp[fDpuIntfOff / 4u] = 1u;
+            __asm__ volatile("dsb sy" ::: "memory");
+            __atomic_store_n(&gX1EDpuIntfPaused, 0u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gX1EDpuResumeOk, 1ULL, __ATOMIC_RELAXED);
+            IOLog("XnuDisplay: DPU INTF@%#x timing engine resumed\n", fDpuIntfOff);
+            IODelay(1000u);
+        }
+        (void)x1eEdpSetPanelPower(true);
         fPrevVblTs = 0;
         fVBLDue = 0;
         fLastVSyncStamp = 0;
@@ -6046,6 +6801,16 @@ IOReturn XnuDisplay::callPlatformFunction(const OSSymbol *functionName, bool wai
         }
     }
     return IOMobileFramebufferLegacy::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
+void XnuDisplay::systemWillShutdown(IOOptionBits specifier)
+{
+    // 防止经 0050 补丁触发未适配的 IOMobileFramebufferLegacy::systemWillShutdown 导致 PMHaltWorker 阻塞，并顺带释放任何残留 FastRPC VFS 句柄
+    IOLog("[x1e-display] XnuDisplay::systemWillShutdown(0x%x)\n", static_cast<unsigned>(specifier));
+    x1e_frpc::closeAllOpenVfsHandles();
+    if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+        rd->acknowledgeSystemWillShutdown(this);
+    }
 }
 
 // AppleParavirtDisplay's private parameter -1 carries timestamp, x, y and visibility in four uint64_t words.

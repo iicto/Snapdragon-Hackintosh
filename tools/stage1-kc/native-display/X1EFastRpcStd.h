@@ -62,8 +62,9 @@ struct RamFile {
 
 struct OpenFd {
     bool     used;
-    uint8_t  kind;     // 1=vfs_ro, 2=const_mem, 3=ram_rw
+    uint8_t  kind;     // 1=vfs_ro, 2=const_mem, 3=ram_rw, 4=ro_mem_cached
     void    *vfsHandle;
+    uint8_t *roMem;
     uint64_t size;
     uint64_t pos;
     const uint8_t *constPtr;
@@ -501,11 +502,26 @@ static int opsOpenFile(void *, const char *path, const char *mode)
     }
 
     // 3. Read-only VFS mapped to /private/var/firmware/.../sensors/
+    // <=4MiB 只读文件立即预读到内存并关闭 vnode，防止关机卸载 /System/Volumes/Data 时被长持句柄卡住
     char hostPath[256];
     if (!wantWrite && mapSensorRoPath(path, hostPath, sizeof(hostPath))) {
         void *vh = nullptr;
         uint64_t sz = 0;
         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+            if (sz > 0u && sz <= 4u * 1024u * 1024u) {
+                uint8_t *buf = static_cast<uint8_t *>(IOMallocZero(static_cast<vm_size_t>(sz)));
+                if (buf && x1e_adsp_fw_read(vh, 0u, buf, static_cast<size_t>(sz)) == 0) {
+                    x1e_adsp_fw_close(vh);
+                    int fd = allocFdSlot();
+                    if (fd < 0) { IOFree(buf, static_cast<vm_size_t>(sz)); return -1; }
+                    gFrpc.fds[fd].kind = 4u;
+                    gFrpc.fds[fd].roMem = buf;
+                    gFrpc.fds[fd].size = sz;
+                    gFrpc.opensOk++;
+                    return fd;
+                }
+                if (buf) IOFree(buf, static_cast<vm_size_t>(sz));
+            }
             int fd = allocFdSlot();
             if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
             gFrpc.fds[fd].kind = 1u;
@@ -526,9 +542,24 @@ static int opsCloseFile(void *, int fd)
     if (fd <= 0 || fd >= static_cast<int>(kMaxFds) || !gFrpc.fds[fd].used) return -1;
     if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].vfsHandle) {
         x1e_adsp_fw_close(gFrpc.fds[fd].vfsHandle);
+    } else if (gFrpc.fds[fd].kind == 4u && gFrpc.fds[fd].roMem) {
+        IOFree(gFrpc.fds[fd].roMem, static_cast<vm_size_t>(gFrpc.fds[fd].size));
     }
     bzero(&gFrpc.fds[fd], sizeof(gFrpc.fds[fd]));
     return 0;
+}
+
+static inline void closeAllOpenVfsHandles()
+{
+    if (!gFrpc.fds) return;
+    if (gFrpc.lock) IOLockLock(gFrpc.lock);
+    for (uint32_t fd = 1u; fd < kMaxFds; ++fd) {
+        if (gFrpc.fds[fd].used && gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].vfsHandle) {
+            x1e_adsp_fw_close(gFrpc.fds[fd].vfsHandle);
+            bzero(&gFrpc.fds[fd], sizeof(gFrpc.fds[fd]));
+        }
+    }
+    if (gFrpc.lock) IOLockUnlock(gFrpc.lock);
 }
 
 static int opsReadFile(void *, int fd, uint8_t *dst, uint32_t cap, uint32_t *outRead, int *outEof)
@@ -548,6 +579,8 @@ static int opsReadFile(void *, int fd, uint8_t *dst, uint32_t cap, uint32_t *out
             if (x1e_adsp_fw_read(f.vfsHandle, f.pos, dst, want) != 0) return -1;
         } else if (f.kind == 2u) {
             memcpy(dst, f.constPtr + f.pos, want);
+        } else if (f.kind == 4u) {
+            memcpy(dst, f.roMem + f.pos, want);
         } else if (f.kind == 3u) {
             memcpy(dst, gFrpc.ramFiles[f.ramIdx].data + f.pos, want);
         }

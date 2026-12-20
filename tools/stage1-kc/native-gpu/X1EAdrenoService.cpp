@@ -1881,6 +1881,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_stats,
                   nullptr, 0,
                   x1eGpuSlumberStatsSysctl, "A",
                   "X1E G-2a: GMU Slumber statistics and live GX power state");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_sleep_clk,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  const_cast<int32_t *>(&gX1EGpuSleepClkGate), (0 << 16) | 1,
+                  x1eGpuDcvsSysctl, "I",
+                  "X1E M3: gate GPU non-retained & DDR/MEMNOC clocks in system sleep (0=off, 1=on)");
 
 static int x1eGpuTlbBatchSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -1993,6 +1998,7 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_llcc_probe);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_sleep_clk);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_batch);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_contig2m_alloc);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_oc_max_opp);
