@@ -332,7 +332,7 @@ static int setupSmmuAndDma()
         slots[s] = slot;
     }
 
-    mmioWr32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
+    mmioWr32(smmu, 0x78u, 0xFFFFFFFFu); // 回退至 0x78u，避免 Yoga Slim 7x 共享 APPS SMMU 影响 ADSP 音频
     mmioWr32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
     for (int i = 0; i < 1000 && (mmioRd32(smmu, 0x74u) & 1u); ++i) IODelay(1);
 

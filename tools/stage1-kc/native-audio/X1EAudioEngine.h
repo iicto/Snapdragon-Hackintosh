@@ -317,6 +317,11 @@ struct EngineState {
     volatile uint32_t lastGprSt = 0;
     volatile uint32_t halClients = 0;
     volatile uint32_t halWant = 0; // bit0=out, bit1=in
+    volatile uint32_t halOut4Ch = 0; // 1=用户态 HAL 已握手开启 4 通道直传 [LW, LT, RW, RT]
+    volatile uint32_t paGainReg = 0x0Cu;        // 兼容字段：跟踪低音 WSA8845 DRE_CTL_1 增益码
+    volatile uint32_t paGainWooferReg = 0x0Cu;  // 低音(dev2) 反相增益码：默认 0x0C=+3.0 dB，安全区间 0x08(+9dB)..0x18(-15dB)
+    volatile uint32_t paGainTweeterReg = 0x0Eu; // 高音(dev1) 反相增益码：默认 0x0E= 0.0 dB，安全区间 0x0C(+3dB)..0x18(-15dB)
+    volatile uint32_t paGainDirty = 0;          // 1=待音频工作线程刷新 4 颗功放增益寄存器
     volatile uint32_t ctrlReq = 0; // bit0=play tone, bit1=mic probe, bit2=mute/stop
     volatile uint32_t stepReq = 0; // >=10: staged bring-up command
 
@@ -825,7 +830,7 @@ static int setupSmmuAndDma()
         wr32(smmu, 0x800u + 4u * slot, 0x80000000u | (static_cast<uint32_t>(kStreams[s].mask) << 16) | kStreams[s].sid);
         smMask |= (1u << s);
     }
-    wr32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
+    wr32(smmu, 0x78u, 0xFFFFFFFFu); // 回退至 0x78u（TLBIALLH），避免 Yoga Slim 7x 上 0x68u 触发 WSA8845 卡在 0x20 无声
     wr32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
     for (int i = 0; i < 1000 && (rd32(smmu, 0x74u) & 1u); ++i) IODelay(1);
 
@@ -1030,25 +1035,143 @@ static void enableSpeakersHardware()
     setSwrPortsForPlayback(gEng.swr2, true);
     IOSleep(5); // let 2.4 MHz PDM stream settle before enabling PDM watchdog & PA FSM
 
-    // 2. WSA884x post_pmu -> PDM_WD_EN -> conservative static PA gain -> PA_FSM_EN
+    // 2. WSA884x post_pmu -> PDM_WD_EN -> 高低音独立静态 PA 增益 -> PA_FSM_EN
+    //    实机标定物理布局：dev1=高音(LT/RT)，dev2=低音(LW/RW)；DRE_CTL_1 为反相编码（0x0E=0dB, 每减1=+1.5dB）
+    const uint8_t wGainCode = static_cast<uint8_t>(__atomic_load_n(&gEng.paGainWooferReg, __ATOMIC_ACQUIRE));
+    const uint8_t tGainCode = static_cast<uint8_t>(__atomic_load_n(&gEng.paGainTweeterReg, __ATOMIC_ACQUIRE));
     for (unsigned master = 0; master < 2; ++master) {
         SwrMaster &swr = master ? gEng.swr2 : gEng.swr0;
         if (!swr.mmio.va) continue;
         for (uint8_t dev = 1; dev <= 2; ++dev) {
             if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+            const uint8_t gainCode = (dev == 1u) ? tGainCode : wGainCode;
             swr.updateReg(dev, 0x341Au, 0x02u, 0x00u); // Speaker RXD mode
             swr.updateReg(dev, 0x34B0u, 0xF0u, 0xF0u); // DRE_CTL_0 PROG_DELAY = 0xF
             // CURRENT_LIMIT: OVRD_EN=1 + limit=0x15 (0xD4) guarantees Boost current limit even if PBR is idle
             swr.updateReg(dev, 0x3091u, 0xFCu, 0xD4u);
             swr.updateReg(dev, 0x348Bu, 0x01u, 0x01u); // PDM_WD_CTL: enable watchdog after PDM is live
-            // DRE_CTL_1: static PA gain 0x12 (-6.0 dB safe audible level, matches UCM2 PA Volume=12) + CSR_GAIN_EN
-            swr.writeReg(dev, 0x34B1u, (uint8_t)((0x12u << 1) | 0x01u));
+            // DRE_CTL_1: 受控独立静态 PA 增益（默认低音 0x0C=+3.0dB, 高音 0x0E=0.0dB）+ CSR_GAIN_EN
+            swr.writeReg(dev, 0x34B1u, static_cast<uint8_t>((gainCode << 1) | 0x01u));
             swr.updateReg(dev, 0x3430u, 0x01u, 0x01u); // PA_FSM_EN: global PA enable (last!)
         }
     }
     IOSleep(5);
     gEng.speakersActive = true;
     sampleAmplifiers();
+
+    // 若个别 WSA8845 首次上电卡在非 0x2F 状态，仅对该单颗执行一次温和重试自愈
+    bool retried = false;
+    for (unsigned master = 0; master < 2; ++master) {
+        SwrMaster &swr = master ? gEng.swr2 : gEng.swr0;
+        if (!swr.mmio.va) continue;
+        for (uint8_t dev = 1; dev <= 2; ++dev) {
+            if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+            const unsigned idx = 2u * master + (dev - 1u);
+            const uint32_t st = __atomic_load_n(&gEng.ampState[idx], __ATOMIC_ACQUIRE);
+            if (st != 0u && ((st >> 16) & 0xFFu) != 0x2Fu) {
+                const uint8_t gainCode = (dev == 1u) ? tGainCode : wGainCode;
+                swr.updateReg(dev, 0x3430u, 0x01u, 0x00u); // PA_FSM_EN = 0
+                swr.updateReg(dev, 0x348Bu, 0x01u, 0x00u); // PDM_WD_CTL = 0
+                IOSleep(2);
+                swr.updateReg(dev, 0x348Bu, 0x01u, 0x01u); // PDM_WD_CTL = 1
+                swr.writeReg(dev, 0x34B1u, static_cast<uint8_t>((gainCode << 1) | 0x01u));
+                swr.updateReg(dev, 0x3430u, 0x01u, 0x01u); // PA_FSM_EN = 1
+                retried = true;
+            }
+        }
+    }
+    if (retried) {
+        IOSleep(5);
+        sampleAmplifiers();
+    }
+}
+
+// WSA8845 DRE_CTL_1 反相增益换算（0x0E=0.0dB, 每减 1 码增加 +1.5dB）
+static inline int32_t wsaGainCodeToDeciDb(uint32_t code)
+{
+    return (14 - static_cast<int32_t>(code)) * 15;
+}
+
+static inline bool wsaDeciDbToGainCode(int32_t deciDb, uint32_t minCode, uint32_t maxCode, uint32_t &outCode)
+{
+    const int32_t minDb = wsaGainCodeToDeciDb(maxCode);
+    const int32_t maxDb = wsaGainCodeToDeciDb(minCode);
+    if (deciDb < minDb || deciDb > maxDb) return false;
+    const int32_t steps = (deciDb >= 0) ? ((deciDb + 7) / 15) : ((deciDb - 7) / 15);
+    int32_t code = 14 - steps;
+    if (code < static_cast<int32_t>(minCode)) code = static_cast<int32_t>(minCode);
+    if (code > static_cast<int32_t>(maxCode)) code = static_cast<int32_t>(maxCode);
+    outCode = static_cast<uint32_t>(code);
+    return true;
+}
+
+static inline void notifyPaGainDirty()
+{
+    __atomic_store_n(&gEng.paGainDirty, 1u, __ATOMIC_RELEASE);
+    if (gEng.lock) {
+        IOLockLock(gEng.lock);
+        IOLockWakeup(gEng.lock, &gEng.rxHead, false);
+        IOLockUnlock(gEng.lock);
+    }
+}
+
+// 在音频工作线程中安全刷新 4 颗功放的高低音独立硬件增益寄存器
+static void applyPaGainHardware()
+{
+    if (!gEng.speakersActive) return;
+    const uint8_t wGainCode = static_cast<uint8_t>(__atomic_load_n(&gEng.paGainWooferReg, __ATOMIC_ACQUIRE));
+    const uint8_t tGainCode = static_cast<uint8_t>(__atomic_load_n(&gEng.paGainTweeterReg, __ATOMIC_ACQUIRE));
+    for (unsigned master = 0; master < 2; ++master) {
+        SwrMaster &swr = master ? gEng.swr2 : gEng.swr0;
+        if (!swr.mmio.va) continue;
+        for (uint8_t dev = 1; dev <= 2; ++dev) {
+            if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+            const uint8_t gainCode = (dev == 1u) ? tGainCode : wGainCode;
+            swr.writeReg(dev, 0x34B1u, static_cast<uint8_t>((gainCode << 1) | 0x01u));
+        }
+    }
+}
+
+// 供 sysctl 以 0.1 dB 步进安全调节低音硬件 PA 增益（-15.0 dB .. +9.0 dB）
+static inline int32_t getWooferPaDeciDb()
+{
+    return wsaGainCodeToDeciDb(__atomic_load_n(&gEng.paGainWooferReg, __ATOMIC_ACQUIRE));
+}
+
+static inline bool setWooferPaDeciDb(int32_t deciDb)
+{
+    uint32_t code = 0x0Cu;
+    if (!wsaDeciDbToGainCode(deciDb, 0x08u, 0x18u, code)) return false;
+    __atomic_store_n(&gEng.paGainWooferReg, code, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEng.paGainReg, code, __ATOMIC_RELEASE);
+    notifyPaGainDirty();
+    return true;
+}
+
+// 供 sysctl 以 0.1 dB 步进安全调节高音硬件 PA 增益（-15.0 dB .. +3.0 dB，严守微型高音红线）
+static inline int32_t getTweeterPaDeciDb()
+{
+    return wsaGainCodeToDeciDb(__atomic_load_n(&gEng.paGainTweeterReg, __ATOMIC_ACQUIRE));
+}
+
+static inline bool setTweeterPaDeciDb(int32_t deciDb)
+{
+    uint32_t code = 0x0Eu;
+    if (!wsaDeciDbToGainCode(deciDb, 0x0Cu, 0x18u, code)) return false;
+    __atomic_store_n(&gEng.paGainTweeterReg, code, __ATOMIC_RELEASE);
+    notifyPaGainDirty();
+    return true;
+}
+
+// 兼容旧接口：同步设置 4 颗功放硬件增益码（反相编码：0x0C=+3dB .. 0x0E=0dB .. 0x12=-6dB .. 0x18=-15dB）
+static inline bool setPaGainReg(uint32_t code)
+{
+    if (code < 0x0Cu || code > 0x18u) return false;
+    __atomic_store_n(&gEng.paGainWooferReg, code, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEng.paGainTweeterReg, code, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEng.paGainReg, code, __ATOMIC_RELEASE);
+    notifyPaGainDirty();
+    return true;
 }
 
 static void disableSpeakersHardware()
@@ -1240,6 +1363,7 @@ static bool submitPlayPeriod(uint64_t n)
     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames);
     const uint32_t head = (kRingFrames - at < kPeriodFrames) ? (kRingFrames - at) : kPeriodFrames;
     int16_t *dst = reinterpret_cast<int16_t *>(gEng.dmaVa + slot * kDspOutPeriodBytes);
+    const bool out4Ch = (__atomic_load_n(&gEng.halOut4Ch, __ATOMIC_ACQUIRE) != 0u);
     if (gEng.toneMode) {
         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
             const int16_t s = kSafeSine64[(gEng.tonePhase++) & 63u];
@@ -1248,8 +1372,14 @@ static bool submitPlayPeriod(uint64_t n)
             dst[4u * i + 2u] = s; // WSA2 Ch1: Right Woofer
             dst[4u * i + 3u] = s; // WSA2 Ch2: Right Tweeter
         }
+    } else if (gEng.outRing && out4Ch) {
+        // 新版 HAL 已完成 4 通道独立分频与 DSP，直接透明搬运 [LW, LT, RW, RT] 到 ADSP DMA
+        const uint32_t headBytes = head * kDspOutCh * 2u;
+        memcpy(dst, gEng.outRing + at * kDspOutCh, headBytes);
+        if (head < kPeriodFrames)
+            memcpy(dst + head * kDspOutCh, gEng.outRing, (kPeriodFrames - head) * kDspOutCh * 2u);
     } else if (gEng.outRing) {
-        // Upmix stereo HAL ring [L, R] -> 4-ch speaker DMA [L, L, R, R] (zero HAL ABI change)
+        // 兼容旧版 2ch HAL：立体声 [L, R] -> 4ch 扬声器 DMA [L, L, R, R]
         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
             const uint32_t ridx = (at + i) % kRingFrames;
             const int16_t l = gEng.outRing[ridx * kOutCh + 0u];
@@ -1274,9 +1404,10 @@ static bool submitPlayPeriod(uint64_t n)
                                       kDspDmaAddr + slot * kDspOutPeriodBytes, gEng.memHandle, kDspOutPeriodBytes);
     if (!len || !x1eAudioGlinkSend(pkt, len)) return false;
     if (gEng.outRing) {
-        memset(gEng.outRing + at * kOutCh, 0, head * kOutCh * 2u);
+        const uint32_t ringCh = out4Ch ? kDspOutCh : kOutCh;
+        memset(gEng.outRing + at * ringCh, 0, head * ringCh * 2u);
         if (head < kPeriodFrames)
-            memset(gEng.outRing, 0, (kPeriodFrames - head) * kOutCh * 2u);
+            memset(gEng.outRing, 0, (kPeriodFrames - head) * ringCh * 2u);
     }
     if (nonzero)
         __atomic_add_fetch(&gEng.nonzeroPeriods, 1u, __ATOMIC_RELAXED);
@@ -1423,8 +1554,9 @@ static bool handlePeriodAnswer(const X1EArAnswer &answer)
 static bool allocSharedRings()
 {
     const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
+    // 始终分配 4 通道输出共享环（512 KiB），通过 reserved0 宣告能力并保持默认 2ch 向后兼容
     gEng.ctlDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, 4096u, 4096u);
-    gEng.outDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * kOutCh * 2u, 4096u);
+    gEng.outDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * kDspOutCh * 2u, 4096u);
     gEng.inDesc  = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * kInCh * 2u, 4096u);
     if (!gEng.ctlDesc || !gEng.outDesc || !gEng.inDesc) return false;
 
@@ -1432,7 +1564,7 @@ static bool allocSharedRings()
     gEng.outRing = static_cast<int16_t *>(gEng.outDesc->getBytesNoCopy());
     gEng.inRing  = static_cast<int16_t *>(gEng.inDesc->getBytesNoCopy());
     memset(gEng.ctl, 0, 4096u);
-    memset(gEng.outRing, 0, kRingFrames * kOutCh * 2u);
+    memset(gEng.outRing, 0, kRingFrames * kDspOutCh * 2u);
     memset(gEng.inRing, 0, kRingFrames * kInCh * 2u);
 
     mach_timebase_info_data_t tb;
@@ -1459,6 +1591,7 @@ static bool allocSharedRings()
     if (gEng.spkGraphOk) st |= X1EAudioOutputReady;
     if (gEng.micGraphOk) st |= X1EAudioInputReady;
     gEng.ctl->state = st;
+    gEng.ctl->reserved0 = X1E_AUDIO_CAP_OUT4CH;
     return true;
 }
 
@@ -1623,6 +1756,9 @@ static void workerThread(void *, wait_result_t)
         if ((want & 1u) && !gEng.spkRunning) startOutputPath();
         else if (!(want & 1u) && gEng.spkRunning) stopOutputPath();
 
+        if (__atomic_exchange_n(&gEng.paGainDirty, 0u, __ATOMIC_ACQ_REL) != 0u)
+            applyPaGainHardware();
+
         if ((want & 2u) && !gEng.micRunning) startInputPath();
         else if (!(want & 2u) && gEng.micRunning) stopInputPath();
 
@@ -1637,13 +1773,19 @@ static void workerThread(void *, wait_result_t)
 static inline void formatStatus(char *buf, size_t cap)
 {
     const uint32_t failurePort = __atomic_load_n(&gEng.doutFailurePort, __ATOMIC_ACQUIRE);
+    const uint32_t wCode = __atomic_load_n(&gEng.paGainWooferReg, __ATOMIC_ACQUIRE);
+    const uint32_t tCode = __atomic_load_n(&gEng.paGainTweeterReg, __ATOMIC_ACQUIRE);
+    const int32_t wDb = wsaGainCodeToDeciDb(wCode);
+    const int32_t tDb = wsaGainCodeToDeciDb(tCode);
+    const int32_t wAbs = wDb < 0 ? -wDb : wDb;
+    const int32_t tAbs = tDb < 0 ? -tDb : tDb;
     snprintf(buf, cap,
         "mode=%d st=%d err=%d smmu=0x%x(cb=%u,pa=0x%llx) prm=0x%x(st=0x%x) rail=0x%x "
         "swr0(v=0x%x,l=0x%x,d=0x%x,n=%u,id0=0x%llx,id1=0x%llx) "
         "swr2(v=0x%x,l=0x%x,d=0x%x,n=%u,id0=0x%llx,id1=0x%llx) "
         "mh=0x%x gs=0x%x spk(ok=%u,run=%u,wr=%u/%u) mic(ok=%u,run=%u,rd=%u/%u,pk=%d,mn=%d,nz=%u) "
         "gpr(rx=%u,op=0x%x,st=0x%x) hal=%u dout=%d periodErr=%u pcmNZ=%u doutFail=%u/0x%x/0x%x/0x%x "
-        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x",
+        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u out4ch=%u pa_w=0x%x(%c%d.%ddB) pa_t=0x%x(%c%d.%ddB) amp=%x/%x/%x/%x diag=%x/%x/%x/%x",
         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
@@ -1658,8 +1800,11 @@ static inline void formatStatus(char *buf, size_t cap)
         __atomic_load_n(&gEng.nonzeroPeriods, __ATOMIC_RELAXED),
         failurePort >> 16, failurePort & 0xffffu,
         __atomic_load_n(&gEng.doutExpected, __ATOMIC_RELAXED),
-        __atomic_load_n(&gEng.doutActual, __ATOMIC_RELAXED), gEng.swr0.rdTimeouts, gEng.swr2.rdTimeouts,
+        __atomic_load_n(&gEng.doutActual, __ATOMIC_ACQUIRE), gEng.swr0.rdTimeouts, gEng.swr2.rdTimeouts,
         gEng.swr0.bankSwitches, gEng.swr2.bankSwitches, gEng.speakersActive ? 1u : 0u,
+        __atomic_load_n(&gEng.halOut4Ch, __ATOMIC_ACQUIRE),
+        wCode, (wDb < 0 ? '-' : '+'), wAbs / 10, wAbs % 10,
+        tCode, (tDb < 0 ? '-' : '+'), tAbs / 10, tAbs % 10,
         __atomic_load_n(&gEng.ampState[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[1], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampState[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[3], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
@@ -1695,9 +1840,14 @@ public:
         return true;
     }
     IOReturn clientClose() override {
-        __atomic_store_n(&x1e_audio::gEng.halWant, 0u, __ATOMIC_RELEASE);
+        uint32_t remain = 0u;
         if (x1e_audio::gEng.halClients)
-            __atomic_sub_fetch(&x1e_audio::gEng.halClients, 1u, __ATOMIC_ACQ_REL);
+            remain = __atomic_sub_fetch(&x1e_audio::gEng.halClients, 1u, __ATOMIC_ACQ_REL);
+        /* 仅当最后一个 HAL 客户端断开时才复位全局流状态，防止 coreaudiod 重启时旧进程误清零新进程的 out4ch */
+        if (remain == 0u) {
+            __atomic_store_n(&x1e_audio::gEng.halWant, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&x1e_audio::gEng.halOut4Ch, 0u, __ATOMIC_RELEASE);
+        }
         terminate();
         return kIOReturnSuccess;
     }
@@ -1719,6 +1869,16 @@ public:
         case X1EAudioStopOutput:  __atomic_and_fetch(&x1e_audio::gEng.halWant, ~1u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStartInput:  __atomic_or_fetch(&x1e_audio::gEng.halWant, 2u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStopInput:   __atomic_and_fetch(&x1e_audio::gEng.halWant, ~2u, __ATOMIC_ACQ_REL); break;
+        case X1EAudioEnableOut4Ch:
+            if (x1e_audio::gEng.outRing)
+                memset(x1e_audio::gEng.outRing, 0, x1e_audio::kRingFrames * x1e_audio::kDspOutCh * 2u);
+            __atomic_store_n(&x1e_audio::gEng.halOut4Ch, 1u, __ATOMIC_RELEASE);
+            break;
+        case X1EAudioDisableOut4Ch:
+            if (x1e_audio::gEng.outRing)
+                memset(x1e_audio::gEng.outRing, 0, x1e_audio::kRingFrames * x1e_audio::kDspOutCh * 2u);
+            __atomic_store_n(&x1e_audio::gEng.halOut4Ch, 0u, __ATOMIC_RELEASE);
+            break;
         default: return kIOReturnBadArgument;
         }
         if (x1e_audio::gEng.lock) {

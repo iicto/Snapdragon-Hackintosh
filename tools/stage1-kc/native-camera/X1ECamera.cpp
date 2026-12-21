@@ -213,7 +213,7 @@ struct KernelOps {
     void swr(uint32_t off, uint32_t v) { smmu.wr(off, v); }
     void tlbSync()
     {
-        swr(0x68u, 0xFFFFFFFFu); /* TLBIALLNSNH */
+        swr(0x78u, 0xFFFFFFFFu); /* 回退至 0x78u，保持与 Yoga Slim 7x 正常有声内核一致 */
         swr(0x70u, 0xFFFFFFFFu); /* TLBGSYNC */
         for (int i = 0; i < 1000 && (srd(0x74u) & 1u); ++i) IODelay(1);
     }

@@ -3958,6 +3958,45 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_ctrl, CTLTYPE_INT | CTLFLAG_RW | C
             nullptr, 0, x1eAudioCtrlSysctl, "I",
             "X1E AudioReach (1=tone, 2=mic, 4=stop, 60=30s DOUT trial, 61=restore)");
 
+static int x1eAudioPaGainSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&x1e_audio::gEng.paGainReg, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (!x1e_audio::setPaGainReg(static_cast<uint32_t>(val))) return EINVAL;
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_pa_gain, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAudioPaGainSysctl, "I",
+            "X1E WSA8845 inverted PA code (0x0C=+3dB .. 0x0E=0dB .. 0x12=-6dB .. 0x18=-15dB)");
+
+static int x1eAudioWooferPaDbSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = static_cast<int>(x1e_audio::getWooferPaDeciDb());
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (!x1e_audio::setWooferPaDeciDb(static_cast<int32_t>(val))) return EINVAL;
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_woofer_pa_db, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAudioWooferPaDbSysctl, "I",
+            "X1E WSA8845 woofer PA gain in 0.1 dB (-150..90, default 30=+3.0dB)");
+
+static int x1eAudioTweeterPaDbSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = static_cast<int>(x1e_audio::getTweeterPaDeciDb());
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (!x1e_audio::setTweeterPaDeciDb(static_cast<int32_t>(val))) return EINVAL;
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_tweeter_pa_db, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAudioTweeterPaDbSysctl, "I",
+            "X1E WSA8845 tweeter PA gain in 0.1 dB (-150..30, default 0=0.0dB)");
+
 static int x1eAlsInjectSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4640,6 +4679,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_pa_gain);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_woofer_pa_db);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_tweeter_pa_db);
     x1e_audio::startIfEnabled();
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_enable);
