@@ -294,7 +294,9 @@ static inline OSDictionary *createBatteryData(const BattSnapshot &s)
     if (!data) return nullptr;
     const uint32_t mvNow = (s.voltageMv >= 5000u) ? s.voltageMv :
                            (s.designMv >= 5000u ? s.designMv : kNominalVoltageMv);
-    const uint32_t divMv = (s.designMv >= 5000u) ? s.designMv : mvNow;
+    // powerUnit==0(mWh) 且 designMv==0 时必须使用固定标称电压换算 mAh，
+    // 禁止用实时电压 mvNow 作分母（防止拔电电压跌落导致 mAh 反向虚涨、低估真实耗电）
+    const uint32_t divMv = (s.designMv >= 5000u) ? s.designMv : kNominalVoltageMv;
     const uint32_t remaining = capacityMah(s.curCap, s.powerUnit, divMv);
     const uint32_t maximum = capacityMah(s.fullCap, s.powerUnit, divMv);
     const uint32_t design = capacityMah(s.designCap, s.powerUnit, divMv);

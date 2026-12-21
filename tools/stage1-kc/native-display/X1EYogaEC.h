@@ -162,6 +162,10 @@ static constexpr uint8_t  kRegSmartFanMode     = 0x82u;
 static constexpr uint8_t  kSmartFanQuiet       = 0x11u;
 static constexpr uint8_t  kSmartFanBalanced    = 0x13u;
 static constexpr uint8_t  kSmartFanPerformance = 0x15u;
+/* Linux 主线 qcom-hamoa-ec.c / Yoga Slim 7x IT8987 Modern Standby 状态命令 */
+static constexpr uint8_t  kRegModernStandby    = 0x23u;
+static constexpr uint8_t  kModernStandbyExit   = 0x00u;
+static constexpr uint8_t  kModernStandbyEnter  = 0x01u;
 
 static inline bool isValidSmartFanMode(uint8_t v) {
     return v == kSmartFanQuiet || v == kSmartFanBalanced || v == kSmartFanPerformance;
@@ -334,6 +338,51 @@ static inline EcByteResult writeSmartFanMode(volatile uint8_t *b, uint8_t mode, 
         }
     }
     r.rc = -11; // 回读值与目标不一致
+    return r;
+}
+
+/* 向 IT8987 EC 发送 Modern Standby 睡眠/唤醒通知（SMBus write_byte_data: {0x23, 0x01/0x00}） */
+static inline EcByteResult writeModernStandby(volatile uint8_t *b, bool enter, void (*delayUs)(uint32_t)) {
+    EcByteResult r = { -1, 0, 0, 0 };
+    if (!b) return r;
+    const uint8_t state = enter ? kModernStandbyEnter : kModernStandbyExit;
+
+    r.fwRev = rd32(b, kGeniFwRev);
+    if (r.fwRev == 0u || r.fwRev == 0xFFFFFFFFu) {
+        r.rc = -2;
+        return r;
+    }
+    if (rd32(b, kGeniStatus) & kCmdActive) {
+        cancelCmd(b, delayUs);
+        if (rd32(b, kGeniStatus) & kCmdActive) {
+            r.rc = -3;
+            return r;
+        }
+    }
+
+    wr32(b, kMIrqClear, 0xFFFFFFFFu);
+    wr32(b, kTxTransLen, 2u);
+    wr32(b, kMCmd0, kOpcodeWrite | ((uint32_t)kEcI2cAddr << 9));
+    wr32(b, kTxFifo, (uint32_t)kRegModernStandby | ((uint32_t)state << 8));
+
+    uint32_t st = 0;
+    for (int i = 0; i < 200; ++i) {
+        st = rd32(b, kMIrqStatus);
+        if (st & (kIrqCmdDone | kIrqErrMask)) break;
+        delayUs(25);
+    }
+    r.irqSt = st;
+    wr32(b, kMIrqClear, st);
+    if (!(st & kIrqCmdDone) || (st & kIrqErrMask)) {
+        cancelCmd(b, delayUs);
+        r.rc = -4;
+        return r;
+    }
+    for (int i = 0; i < 40 && (rd32(b, kGeniStatus) & kCmdActive); ++i) {
+        delayUs(25);
+    }
+    r.val = state;
+    r.rc = 0;
     return r;
 }
 

@@ -56,9 +56,10 @@ static constexpr uint32_t          kGccGpuBytes  = 0x1000u;
 static constexpr uint32_t kGmuGpuDelta = 0x6A000u; // 0x03d6a000 - 0x03d00000
 static constexpr uint32_t kGmuChipId   = 0x07050001u; // X1-85 (C512v2)
 
-// GPUCC & GCC clock offsets for M3 system sleep clock gating
+// GPUCC & GCC clock offsets for M3/R4.0 system sleep clock gating
 static constexpr uint32_t kCcDemetCbcr        = 0x900Cu;
 static constexpr uint32_t kCcGxGdscr          = 0x905Cu;
+static constexpr uint32_t kCcCxGdscr          = 0x9108u;
 static constexpr uint32_t kCcCxGmuCbcr        = 0x913Cu;
 static constexpr uint32_t kCcCxoCbcr          = 0x9144u;
 static constexpr uint32_t kCcHubCxIntCbcr     = 0x9148u;
@@ -100,6 +101,8 @@ static constexpr uint32_t kGmuGeneral10           = 0x1F9CFu;
 static constexpr uint32_t kGmuAoHostIntrClr       = 0x23B04u;
 static constexpr uint32_t kGmuAoHostIntrStatus    = 0x23B05u;
 static constexpr uint32_t kGmuAoHostIntrMask      = 0x23B06u;
+static constexpr uint32_t kGmuRsccControlReq      = 0x23B07u;
+static constexpr uint32_t kGmuRsccControlAck      = 0x23B08u;
 static constexpr uint32_t kGmuRbbmIntUnmaskedStat = 0x23B0Cu; // byte 0x8EC30
 static constexpr uint32_t kGmuAoGpuCxBusyMask     = 0x23B0Eu;
 static constexpr uint32_t kGmuAhbFenceCtrl        = 0x23B10u; // byte 0x8EC40
@@ -386,6 +389,16 @@ struct GmuBringupState {
     MmioWin gpu, rscc, gmuCore, cxMisc, smmu, pdc, gpucc, gccGpu;
     volatile uint32_t *gpuccVa = nullptr;
     bool sleepClksGated = false;
+    bool rsccStopped = false;
+    uint64_t rsccStopOk = 0;
+    uint64_t rsccStopFail = 0;
+    uint64_t rsccStartOk = 0;
+    uint64_t rsccStartFail = 0;
+    uint32_t rsccLastStatus0 = 0;
+    uint32_t rsccLastAck = 0;
+    bool cxGdscHwSet = false;
+    uint32_t cxGdscSaved = 0;
+    uint32_t cxGdscSleepVal = 0;
     PageTableArena pt;
     GmuBuf icache, dummy, debug, log, hfi;
     uint32_t hfiSeq = 0;
@@ -1599,6 +1612,7 @@ volatile int32_t gX1EDdrBwFloor = 1;
 volatile int32_t gX1EGpuSlumberMode = 1;
 volatile int32_t gX1EGpuSlumberMs = 500;
 volatile int32_t gX1EGpuSleepClkGate = 1;
+volatile int32_t gX1EGpuRsccSleep = 2; /* R2/R4.0: 默认 2=GPU RSCC PDC_SLEEP 撤票 + CX_GDSC HW_CTRL，可用 x1e-gpu-rscc-sleep=0..2 覆盖 */
 volatile int32_t gX1EGpuOcMaxOpp = 0;
 
 uint32_t x1eGmuGetMaxAllowedOpp()
@@ -1764,6 +1778,33 @@ bool x1eGmuSystemSleepGateClocks(bool sleep)
             return true;
         if (x1eGmuIsGxPowered())
             return false;
+        /* R2: 关时钟前先执行 Linux a6xx_rpmh_stop 序列，通知 GPU RSCC/PDC 进入 sleep 撤销 GPU RPMh 投票 */
+        if (__atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE) != 0 && !gGmu.rsccStopped &&
+            gGmu.gmuCore.va && gGmu.rscc.va) {
+            gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            bool stopped = false;
+            uint32_t st0 = 0u;
+            for (unsigned i = 0u; i < 1000u; i++) {
+                st0 = rd32(gGmu.rscc.va, kRsccStatus0Drv0 * 4u);
+                if ((st0 & (1u << 16)) != 0u) {
+                    stopped = true;
+                    break;
+                }
+                IODelay(10);
+            }
+            gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            gGmu.rsccLastStatus0 = st0;
+            gGmu.rsccStopped = true;
+            if (stopped) {
+                gGmu.rsccStopOk++;
+                IOLog("[x1e-gpu] RSCC PDC sleep ok (status0=%#x)\n", st0);
+            } else {
+                gGmu.rsccStopFail++;
+                IOLog("[x1e-gpu] RSCC PDC sleep timeout (status0=%#x)\n", st0);
+            }
+        }
         (void)gGmu.gccGpu.open(kGccGpuPhys, kGccGpuBytes);
         auto clrBit0 = [](volatile uint32_t *base, uint32_t off) {
             if (!base) return;
@@ -1780,12 +1821,32 @@ bool x1eGmuSystemSleepGateClocks(bool sleep)
             clrBit0(gGmu.gccGpu.va, kGccDdrssGpuAxiOff);
             clrBit0(gGmu.gccGpu.va, kGccMemnocGfxOff);
         }
+        /* R4.0: mode>=2 时将 GPU_CC CX_GDSC (0x9108) 切入 HW_CTRL 允许硬件随 CX 自动塌陷 */
+        if (__atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE) >= 2 && !gGmu.cxGdscHwSet) {
+            uint32_t cxv = rd32(gGmu.gpuccVa, kCcCxGdscr);
+            if (cxv != 0xFFFFFFFFu) {
+                gGmu.cxGdscSaved = cxv;
+                wr32(gGmu.gpuccVa, kCcCxGdscr, cxv | (1u << 1));
+                gGmu.cxGdscSleepVal = rd32(gGmu.gpuccVa, kCcCxGdscr);
+                gGmu.cxGdscHwSet = true;
+            }
+        }
         gGmu.sleepClksGated = true;
         return true;
     }
 
     if (!gGmu.sleepClksGated)
         return true;
+    if (gGmu.cxGdscHwSet) {
+        wr32(gGmu.gpuccVa, kCcCxGdscr, gGmu.cxGdscSaved);
+        for (unsigned w = 0u; w < 500u; w++) {
+            uint32_t cxv = rd32(gGmu.gpuccVa, kCcCxGdscr);
+            if (cxv != 0xFFFFFFFFu && (cxv & 0x80000000u) != 0u)
+                break;
+            IODelay(2);
+        }
+        gGmu.cxGdscHwSet = false;
+    }
     auto setBit0 = [](volatile uint32_t *base, uint32_t off) {
         if (!base) return;
         uint32_t v = rd32(base, off);
@@ -1807,7 +1868,60 @@ bool x1eGmuSystemSleepGateClocks(bool sleep)
         IODelay(1);
     }
     gGmu.sleepClksGated = false;
+    /* R2: 恢复时钟后执行 Linux a6xx_rpmh_start 序列，将 GPU RSCC/PDC 唤醒回运行态 */
+    if (gGmu.rsccStopped && gGmu.gmuCore.va && gGmu.rscc.va) {
+        gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u << 1);
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool acked = false;
+        uint32_t ack = 0u;
+        for (unsigned i = 0u; i < 1000u; i++) {
+            ack = gmuRd(gGmu.gmuCore.va, kGmuRsccControlAck);
+            if ((ack & (1u << 1)) != 0u) {
+                acked = true;
+                break;
+            }
+            IODelay(10);
+        }
+        bool idle = false;
+        if (acked) {
+            for (unsigned i = 0u; i < 1000u; i++) {
+                if (rd32(gGmu.rscc.va, kRsccSeqBusyDrv0 * 4u) == 0u) {
+                    idle = true;
+                    break;
+                }
+                IODelay(10);
+            }
+        }
+        gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        gGmu.rsccLastAck = ack;
+        gGmu.rsccStopped = false;
+        if (acked && idle) {
+            gGmu.rsccStartOk++;
+            IOLog("[x1e-gpu] RSCC PDC wake ok (ack=%#x)\n", ack);
+        } else {
+            gGmu.rsccStartFail++;
+            IOLog("[x1e-gpu] RSCC PDC wake timeout (ack=%#x idle=%d)\n", ack, idle ? 1 : 0);
+        }
+    }
     return true;
+}
+
+void x1eGmuFormatRsccStats(char *buf, size_t len)
+{
+    if (!buf || len == 0u)
+        return;
+    snprintf(buf, len,
+             "mode=%d stopped=%d stop_ok=%llu stop_fail=%llu start_ok=%llu start_fail=%llu status0=%#x ack=%#x cx_gdsc=%#x(slp=%#x)",
+             __atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE),
+             gGmu.rsccStopped ? 1 : 0,
+             static_cast<unsigned long long>(gGmu.rsccStopOk),
+             static_cast<unsigned long long>(gGmu.rsccStopFail),
+             static_cast<unsigned long long>(gGmu.rsccStartOk),
+             static_cast<unsigned long long>(gGmu.rsccStartFail),
+             gGmu.rsccLastStatus0, gGmu.rsccLastAck,
+             gGmu.gpuccVa ? rd32(gGmu.gpuccVa, kCcCxGdscr) : 0u,
+             gGmu.cxGdscSleepVal);
 }
 
 void x1eGmuStartDcvs()
@@ -1820,6 +1934,9 @@ void x1eGmuStartDcvs()
     uint32_t sleepClkArg = 1u;
     PE_parse_boot_argn("x1e-gpu-sleep-clk", &sleepClkArg, sizeof(sleepClkArg));
     __atomic_store_n(&gX1EGpuSleepClkGate, sleepClkArg ? 1 : 0, __ATOMIC_RELEASE);
+    uint32_t rsccSleepArg = 2u;
+    if (PE_parse_boot_argn("x1e-gpu-rscc-sleep", &rsccSleepArg, sizeof(rsccSleepArg)) && rsccSleepArg <= 2u)
+        __atomic_store_n(&gX1EGpuRsccSleep, static_cast<int32_t>(rsccSleepArg), __ATOMIC_RELEASE);
     uint32_t slumberMsArg = x1e_slumber::kDefaultIdleThresholdMs;
     if (PE_parse_boot_argn("x1e-gpu-slumber-ms", &slumberMsArg, sizeof(slumberMsArg))) {
         __atomic_store_n(&gX1EGpuSlumberMs,

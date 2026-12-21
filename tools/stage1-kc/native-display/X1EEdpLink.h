@@ -94,6 +94,8 @@ struct EdpSnapshot {
     uint8_t laneSet;        // DPCD 0x101 (bit7=enh, bits[4:0]=lanes)
     uint8_t downspread;     // DPCD 0x107
     uint8_t mainLinkEnc;    // DPCD 0x108
+    uint8_t edpCfgSet;      // DPCD 0x10A (bit0=ASSR)
+    bool hasEdpCfgSet;
     uint8_t lanes;          // 1 / 2 / 4
     uint16_t mbps;          // 1620 / 2700 / 5400 / 8100
     bool enhFrame;
@@ -239,6 +241,11 @@ static inline bool captureSnapshot(const EdpOps &ops, EdpSnapshot &snap)
     } else {
         snap.mainLinkEnc = 0x01u;
     }
+    uint8_t edpCfg = 0u;
+    if (ops.dpcdRead(ops.ctx, 0x10Au, &edpCfg, 1u) == 0) {
+        snap.edpCfgSet = edpCfg;
+        snap.hasEdpCfgSet = true;
+    }
 
     snap.bwCode = linkCfg[0];
     snap.laneSet = linkCfg[1];
@@ -365,6 +372,10 @@ static inline EdpTrainReport exitD0AndRetrain(const EdpOps &ops, const EdpSnapsh
         rep.rc = -5;
         restoreSnapshotFallback(ops, snap);
         return rep;
+    }
+    // R3.1: 冷上电后恢复 DPCD 0x10A (eDP ASSR 扰码配置)，避免面板与发射端扰码种子失配
+    if (snap.hasEdpCfgSet && snap.edpCfgSet != 0u) {
+        (void)ops.dpcdWrite(ops.ctx, 0x10Au, &snap.edpCfgSet, 1u);
     }
 
     const uint8_t interval = snap.caps[14] & 0x7Fu;

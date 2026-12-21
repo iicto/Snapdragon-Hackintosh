@@ -1,6 +1,6 @@
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -475,12 +475,28 @@
+@@ -475,12 +475,32 @@
  extern uint32_t x1e_sleep_get_max_secs(void);
  extern void x1e_sleep_set_max_secs(uint32_t secs);
  extern size_t x1e_sleep_format(char *buf, size_t len);
@@ -19,6 +19,10 @@
 +extern int  x1e_sleep_set_pd_mode(uint32_t mode);
 +extern uint32_t x1e_sleep_get_pd_sys_state(void);
 +extern int  x1e_sleep_set_pd_sys_state(uint32_t state);
++extern uint32_t x1e_sleep_get_timer_park(void);
++extern int  x1e_sleep_set_timer_park(uint32_t mode);
++extern uint32_t x1e_sleep_get_psci_ss3(void);
++extern int  x1e_sleep_set_psci_ss3(uint32_t mode);
 +extern size_t x1e_rpmh_tcs_format(char *buf, size_t len);
  
  static int
@@ -30,7 +34,7 @@
  	size_t n = x1e_sleep_format(buf, sizeof(buf));
  	return SYSCTL_OUT(req, buf, n + 1);
  }
-@@ -530,6 +546,227 @@
+@@ -530,6 +550,259 @@
      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
      0, 0, sysctl_debug_x1e_sleep_max, "I",
      "X1E80100 S2Idle auto-wake timeout seconds for testing (0=disabled)");
@@ -72,7 +76,7 @@
 +	if (err || !req->newptr) {
 +		return err;
 +	}
-+	if (val < 0 || val > 0xFF) {
++	if (val < 0 || val > 0x7FF) {
 +		return EINVAL;
 +	}
 +	return x1e_sleep_set_rpmh_mask((uint32_t)val);
@@ -80,7 +84,7 @@
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_rpmh_mask,
 +    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_rpmh_mask, "I",
-+    "X1E M4: RPMh sleep TCS mask (0x01=probe,0x02=BCM,0x04=coreARC,0x08=ADSP,0x10=MMCX,0x20=force,0x40=clWake,0x80=XO)");
++    "X1E M4/R4.1: RPMh sleep TCS mask (default 0x546; 0x02=BCM,0x04=DDR0+ACV,0x08=ADSP,0x10=MMCX[danger],0x40=MM_BCM,0x80=XO[danger],0x100=CORE,0x200=ACV,0x400=MXC)");
 +
 +static int
 +sysctl_debug_x1e_sleep_pdc_mode SYSCTL_HANDLER_ARGS
@@ -220,6 +224,38 @@
 +    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_pd_sys_state, "IU",
 +    "X1E Campaign-A: PSCI PowerDown system state for pd_mode=3 (default 0x4200c354, 0xffffffff=SYSTEM_SUSPEND)");
++
++static int
++sysctl_debug_x1e_sleep_timer_park SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	unsigned int val = x1e_sleep_get_timer_park();
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	return x1e_sleep_set_timer_park((uint32_t)val);
++}
++SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_timer_park,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_sleep_timer_park, "IU",
++    "X1E R4.0: EL1 timer park mode (0=off, 1=R2, 2=el1tmr: CNTV=0 & CNTP=far|3)");
++
++static int
++sysctl_debug_x1e_sleep_psci_ss3 SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	unsigned int val = x1e_sleep_get_psci_ss3();
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	return x1e_sleep_set_psci_ss3((uint32_t)val);
++}
++SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_psci_ss3,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_sleep_psci_ss3, "IU",
++    "X1E R4.0: native deep SMC (0=SYSTEM_SUSPEND 0xC400000E, 1=CPU_SUSPEND 0x4200c354, 2=0x0200c354)");
 +
 +static int
 +sysctl_debug_x1e_sleep_psci_state SYSCTL_HANDLER_ARGS
@@ -624,7 +660,7 @@
  static thread_call_t x1e_boot_wd_call;
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -76,6 +76,123 @@
+@@ -76,6 +76,170 @@
  extern boolean_t        idle_enable;
  extern uint64_t         wake_abstime;
  
@@ -644,6 +680,12 @@
 +volatile uint64_t x1e_sys_suspend_hppir = 0;
 +volatile uint32_t x1e_native_fb_bar_en = 0;
 +volatile uint32_t x1e_sys_suspend_dryrun = 0;
++volatile uint32_t x1e_sys_suspend_park_en = 2;
++volatile uint64_t x1e_sys_suspend_park_cnt = 0;
++volatile uint64_t x1e_sys_suspend_vctl = 0;
++volatile uint64_t x1e_sys_suspend_pctl = 0;
++/* R4.0/R4.1: 默认 1=原生零跳板 PSCI_CPU_SUSPEND(0x4200c354)，可用 x1e-sleep-psci-ss3=0 回退至 PSCI_SYSTEM_SUSPEND(0xC400000E) */
++volatile uint32_t x1e_sys_suspend_psci_ss3 = 1;
 +extern void x1e_pd_fb_step(uint32_t slot, uint32_t bgra);
 +
 +/* 按 VA 逐缓存行将内存清理并无效化至 PoC（物理 DDR），避免多级共享缓存下 DC CSW 遗漏脏行 */
@@ -710,6 +752,34 @@
 +	__asm__ volatile ("mrs %0, S3_0_C12_C12_2" : "=r"(hppir));
 +	x1e_sys_suspend_isr = isr;
 +	x1e_sys_suspend_hppir = hppir & 0xFFFFFFULL;
++	/* R2/R4.0: 紧贴 PSCI 深睡前停放 EL1 定时器（1=原R2模式, 2=对齐 el1tmr.c: CNTV_CTL=0 关闭 + CNTP=far|3） */
++	if (x1e_sys_suspend_park_en != 0u) {
++		uint64_t vctl = 0, pctl = 0, vnow = 0, pnow = 0;
++		__asm__ volatile ("mrs %0, cntv_ctl_el0" : "=r"(vctl));
++		__asm__ volatile ("mrs %0, cntp_ctl_el0" : "=r"(pctl));
++		__asm__ volatile ("mrs %0, cntvct_el0" : "=r"(vnow));
++		__asm__ volatile ("mrs %0, cntpct_el0" : "=r"(pnow));
++		x1e_sys_suspend_vctl = vctl;
++		x1e_sys_suspend_pctl = pctl;
++		x1e_sys_suspend_park_cnt++;
++		const uint64_t far_ticks = (1ULL << 44);
++		if (x1e_sys_suspend_park_en >= 2u) {
++			__asm__ volatile (
++			    "msr cntv_ctl_el0, xzr\n\t"
++			    "msr cntp_cval_el0, %0\n\t"
++			    "msr cntp_ctl_el0, %1\n\t"
++			    "isb"
++			    : : "r"(pnow + far_ticks), "r"(3ULL) : "memory");
++		} else {
++			__asm__ volatile (
++			    "msr cntv_cval_el0, %0\n\t"
++			    "msr cntv_ctl_el0, %1\n\t"
++			    "msr cntp_cval_el0, %2\n\t"
++			    "msr cntp_ctl_el0, xzr\n\t"
++			    "isb"
++			    : : "r"(vnow + far_ticks), "r"(3ULL), "r"(pnow + far_ticks) : "memory");
++		}
++	}
 +	/* 保底核验主核物理地址与刷 PoC，确保 LowResetVectorBase 查找 CpuDataEntries[boot] 100% 命中 */
 +	if (cdp->cpu_number < MAX_CPUS) {
 +		CpuDataEntries[cdp->cpu_number].cpu_data_paddr = (void *)ml_vtophys((vm_offset_t)cdp);
@@ -717,17 +787,30 @@
 +	/* 显式按 VA 推送主核冷启动必需结构（含刚写入的 cpu_reset_handler 与进度条开关）至物理内存 PoC */
 +	x1e_civac_range(cdp, sizeof(cpu_data_t));
 +	x1e_civac_range(CpuDataEntries, sizeof(cpu_data_entry_t) * MAX_CPUS);
-+	x1e_civac_range((const void *)&x1e_sys_suspend_entry, 64u);
-+	x1e_civac_range((const void *)&x1e_native_fb_bar_en, 64u);
++	x1e_civac_range((const void *)&x1e_sys_suspend_entry, 128u);
++	x1e_civac_range((const void *)&x1e_native_fb_bar_en, 128u);
 +	CleanPoC_Dcache();
-+	/* Slot 1 (亮青): 11 次核全 OFF 核验完成，即将调用 PSCI_SYSTEM_SUSPEND (或 dryrun) */
++	/* Slot 1 (亮青): 11 次核全 OFF 核验完成，即将调用 PSCI 深睡 SMC (或 dryrun) */
 +	x1e_pd_fb_step(1u, 0xFF00FFFFu);
 +	if (x1e_sys_suspend_dryrun != 0u) {
 +		x1e_sys_suspend_result = 777;
 +		x1e_sys_suspend_entry = 0;
 +		x1e_resume_in_place(cdp);
 +	}
-+	{
++	if (x1e_sys_suspend_psci_ss3 != 0u) {
++		/* R4.0: 复用同一套原生冷恢复链路，单变量测试 PSCI_CPU_SUSPEND(domain_ss3) 是否触发 DDR LPM / CXSD */
++		const uint64_t ss3_st = (x1e_sys_suspend_psci_ss3 == 2u) ? 0x0200C354ULL : 0x4200C354ULL;
++		register uint64_t x0 __asm__("x0") = 0xC4000001ULL;
++		register uint64_t x1 __asm__("x1") = ss3_st;
++		register uint64_t x2 __asm__("x2") = x1e_sys_suspend_entry;
++		register uint64_t x3 __asm__("x3") = x1e_sys_suspend_context;
++		__asm__ volatile ("smc #0"
++		    : "+r"(x0)
++		    : "r"(x1), "r"(x2), "r"(x3)
++		    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
++		      "x13", "x14", "x15", "x16", "x17", "memory");
++		x1e_sys_suspend_result = (int64_t)(int32_t)(uint32_t)x0;
++	} else {
 +		register uint64_t x0 __asm__("x0") = 0xC400000EULL;
 +		register uint64_t x1 __asm__("x1") = x1e_sys_suspend_entry;
 +		register uint64_t x2 __asm__("x2") = x1e_sys_suspend_context;
@@ -748,7 +831,7 @@
  #if WITH_CLASSIC_S2R
  void sleep_token_buffer_init(void);
  #endif
-@@ -648,6 +765,10 @@
+@@ -648,6 +812,10 @@
  #if HAS_RETENTION_STATE
  			arm64_retention_wfi();
  #else
@@ -759,7 +842,7 @@
  			__builtin_arm_wfi();
  #endif
  			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
-@@ -1159,6 +1280,11 @@
+@@ -1159,6 +1327,11 @@
  #if CONFIG_CPU_COUNTERS
  		mt_sleep();
  #endif /* CONFIG_CPU_COUNTERS */
@@ -771,7 +854,7 @@
  		/* ARM64-specific preparation */
  #if APPLEVIRTUALPLATFORM
  		extern bool test_sleep_in_vm;
-@@ -1191,6 +1317,21 @@
+@@ -1191,6 +1364,21 @@
  		}
  #endif
  		CleanPoU_DcacheRegion((vm_offset_t) cpu_data_ptr, sizeof(cpu_data_t));
@@ -2184,7 +2267,7 @@
 +	ret
 --- /dev/null
 +++ b/osfmk/arm64/x1e_rpmh_sleep.h
-@@ -0,0 +1,1006 @@
+@@ -0,0 +1,1045 @@
 +/*
 + * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
 + * SPDX-License-Identifier: APSL-2.0
@@ -2277,10 +2360,15 @@
 +#define X1E_RPMH_MASK_ADSP_ARC      (1u << 3) /* 0x08: opt-in 撤除 ADSP 代理 ARC (lcx.lvl / lmx.lvl) */
 +#define X1E_RPMH_MASK_MMCX          (1u << 4) /* 0x10: 高风险 opt-in 撤除 mmcx.lvl (默认严禁开启防黑屏) */
 +#define X1E_RPMH_MASK_FORCE_FOREIGN (1u << 5) /* 0x20: 允许覆盖 UEFI/外部残留的已武装 SLEEP/WAKE TCS */
-+#define X1E_RPMH_MASK_MM_BCM        (1u << 6) /* 0x40: 撤除显示域 MMNoC BCM (MM0/MM1，亮屏测试与合盖睡眠分离验证) */
-+#define X1E_RPMH_MASK_XO_ARC        (1u << 7) /* 0x80: 撤除 XO/LNoC ARC (xo.lvl 睡 0 醒 3, xo2.lvl/lnoc.lvl 睡 0) */
-+#define X1E_RPMH_MASK_WRITE_ANY     (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ADSP_ARC | X1E_RPMH_MASK_MMCX | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_XO_ARC)
-+#define X1E_RPMH_XO_WAKE_LEVEL      3u        /* Linux clk-rpmh.c bi_tcxo ("xo.lvl") 唤醒恢复值 */
++#define X1E_RPMH_MASK_MM_BCM        (1u << 6)  /* 0x40: 撤除显示域 MMNoC BCM (MM0/MM1，亮屏测试与合盖睡眠分离验证) */
++#define X1E_RPMH_MASK_XO_ARC        (1u << 7)  /* 0x80: 实测红线禁用 — 撤除 xo.lvl 触发硬重启回 Ubuntu */
++#define X1E_RPMH_MASK_CORE_ARC      (1u << 8)  /* 0x100: 撤除核心 ARC 轨 (cx/mx/ebi/ddr/gfx/gmxc/nsp*.lvl) */
++#define X1E_RPMH_MASK_ACV_ONLY      (1u << 9)  /* 0x200: opt-in 单独撤除 ACV (0x50068) 并醒后恢复，不联动 DDR_ZERO */
++#define X1E_RPMH_MASK_MXC_ARC       (1u << 10) /* 0x400: 撤除 mxc.lvl 并醒后恢复（已实测验收） */
++#define X1E_RPMH_MASK_LNOC_XO2      (1u << 11) /* 0x800: 实测红线禁用 — 撤除 lnoc.lvl / xo2.lvl 同样触发硬重启，sysctl 上限 0x7FF 已拦截 */
++#define X1E_RPMH_MASK_WRITE_ANY     (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ADSP_ARC | X1E_RPMH_MASK_MMCX | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_XO_ARC | X1E_RPMH_MASK_CORE_ARC | X1E_RPMH_MASK_ACV_ONLY | X1E_RPMH_MASK_MXC_ARC | X1E_RPMH_MASK_LNOC_XO2)
++#define X1E_RPMH_XO_WAKE_LEVEL      3u         /* Linux clk-rpmh.c bi_tcxo ("xo.lvl") 唤醒恢复值 */
++#define X1E_RPMH_MM_ARC_WAKE_LEVEL  6u         /* mmcx.lvl / mxc.lvl 无 boot 快照时的保底唤醒恢复档位 */
 +
 +/* 表容量 */
 +#define X1E_RPMH_MAX_RES            160u
@@ -2312,6 +2400,8 @@
 +#define X1E_RES_CLS_BCM_MM          7u
 +#define X1E_RES_CLS_BCM_DDR         8u
 +#define X1E_RES_CLS_BCM_ACV         9u
++#define X1E_RES_CLS_ARC_MXC         10u
++#define X1E_RES_CLS_ARC_LNOC_XO2    11u
 +
 +/* AOP SoC 与 DDR 统计常量 (Linux drivers/soc/qcom/qcom_stats.c) */
 +#define X1E_AOP_SOC_OFF             0x48u
@@ -2573,18 +2663,24 @@
 +		if (x1e_rpmh_streq(name, "mmcx.lvl")) {
 +			return X1E_RES_CLS_ARC_MMCX;
 +		}
++		/* mxc.lvl 独立拆分，由 MASK_MXC_ARC (0x400) 单独灰度并醒后恢复 */
++		if (x1e_rpmh_streq(name, "mxc.lvl")) {
++			return X1E_RES_CLS_ARC_MXC;
++		}
 +		/* ADSP 代理供电轨独立拆分，由 MASK_ADSP_ARC (0x08) 单独灰度 */
 +		if (x1e_rpmh_streq(name, "lcx.lvl") || x1e_rpmh_streq(name, "lmx.lvl")) {
 +			return X1E_RES_CLS_ARC_ADSP;
 +		}
-+		/* XO / LNoC ARC 独立拆分，由 MASK_XO_ARC (0x80) 灰度（xo.lvl 醒来自动恢复为 3） */
-+		if (x1e_rpmh_streq(name, "xo.lvl") || x1e_rpmh_streq(name, "xo2.lvl") ||
-+		    x1e_rpmh_streq(name, "lnoc.lvl")) {
++		/* XO / LNoC ARC 分离：xo.lvl (0x80) 与 lnoc.lvl / xo2.lvl (0x800) 均已实测为重启红线，默认严禁开启 */
++		if (x1e_rpmh_streq(name, "xo.lvl")) {
 +			return X1E_RES_CLS_ARC_XO;
++		}
++		if (x1e_rpmh_streq(name, "xo2.lvl") || x1e_rpmh_streq(name, "lnoc.lvl")) {
++			return X1E_RES_CLS_ARC_LNOC_XO2;
 +		}
 +		/* X1E80100 核心逻辑与内存 ARC 轨 (Linux drivers/pmdomain/qcom/rpmhpd.c) */
 +		static const char *const core_arcs[] = {
-+			"cx.lvl", "mx.lvl", "mxc.lvl", "ebi.lvl", "ddr.lvl",
++			"cx.lvl", "mx.lvl", "ebi.lvl", "ddr.lvl",
 +			"gfx.lvl", "gmxc.lvl", "nsp.lvl", "nsp0.lvl", "nsp1.lvl", "nsp2.lvl",
 +		};
 +		for (size_t i = 0; i < sizeof(core_arcs) / sizeof(core_arcs[0]); i++) {
@@ -2778,10 +2874,11 @@
 +	}
 +
 +	/* 1. 收集选中的 BCM 条目并按 VCD 升序分组写入（防止同一 VCD 被截断跨 TCS） */
-+	if ((mask & (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_DDR_ZERO)) != 0u) {
++	if ((mask & (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ACV_ONLY)) != 0u) {
 +		const bool want_core_bcm = (mask & X1E_RPMH_MASK_BCM) != 0u;
 +		const bool want_mm_bcm = (mask & X1E_RPMH_MASK_MM_BCM) != 0u;
 +		const bool want_ddr_zero = (mask & X1E_RPMH_MASK_DDR_ZERO) != 0u;
++		const bool want_acv = ((mask & (X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ACV_ONLY)) != 0u);
 +		uint8_t seen_vcd[32];
 +		uint32_t seen_n = 0u;
 +		for (uint32_t i = 0; i < db->res_count; i++) {
@@ -2793,7 +2890,7 @@
 +			if (r->cls == X1E_RES_CLS_BCM_MM) {
 +				want = want_mm_bcm;
 +			} else if (r->cls == X1E_RES_CLS_BCM_ACV) {
-+				want = want_ddr_zero;
++				want = want_acv;
 +			} else if (r->cls == X1E_RES_CLS_BCM_DDR) {
 +				want = want_core_bcm || want_ddr_zero;
 +			} else if (r->cls == X1E_RES_CLS_BCM_KEEPALIVE) {
@@ -2846,7 +2943,7 @@
 +				if (is_mm) {
 +					want = want_mm_bcm;
 +				} else if (is_acv) {
-+					want = want_ddr_zero;
++					want = want_acv;
 +				} else if (is_ddr) {
 +					want = want_core_bcm || want_ddr_zero;
 +				} else if (is_keep) {
@@ -2926,19 +3023,44 @@
 +		}
 +	}
 +
-+	/* 2. 收集选中的 ARC 供电轨（核心 / ADSP / MMCX 分位严格门控，SLEEP=0 撤票） */
++	/* 2. 收集选中的 ARC 供电轨（核心 / ADSP / MMCX / MXC / XO 分位严格门控，SLEEP=0 撤票） */
 +	for (uint32_t i = 0; i < db->res_count; i++) {
 +		const struct x1e_rpmh_res *r = &db->res[i];
 +		if (r->slv_id != X1E_CMD_DB_SLV_ARC) {
 +			continue;
 +		}
 +		bool want = false;
++		bool need_wake = false;
++		uint32_t wake_val = 0u;
 +		if (r->cls == X1E_RES_CLS_ARC_ADSP && (mask & X1E_RPMH_MASK_ADSP_ARC) != 0u) {
 +			want = true;
 +		} else if (r->cls == X1E_RES_CLS_ARC_MMCX && (mask & X1E_RPMH_MASK_MMCX) != 0u) {
 +			want = true;
++			need_wake = true;
++			wake_val = (r->has_boot_wake != 0u && r->boot_wake_val != 0u) ? r->boot_wake_val : X1E_RPMH_MM_ARC_WAKE_LEVEL;
++		} else if (r->cls == X1E_RES_CLS_ARC_MXC && (mask & X1E_RPMH_MASK_MXC_ARC) != 0u) {
++			want = true;
++			need_wake = true;
++			wake_val = (r->has_boot_wake != 0u && r->boot_wake_val != 0u) ? r->boot_wake_val : X1E_RPMH_MM_ARC_WAKE_LEVEL;
 +		} else if (r->cls == X1E_RES_CLS_ARC_XO && (mask & X1E_RPMH_MASK_XO_ARC) != 0u) {
 +			want = true;
++			if (x1e_rpmh_streq(r->name, "xo.lvl")) {
++				need_wake = true;
++				wake_val = X1E_RPMH_XO_WAKE_LEVEL;
++			}
++		} else if (r->cls == X1E_RES_CLS_ARC_LNOC_XO2 &&
++		    (mask & (X1E_RPMH_MASK_LNOC_XO2 | X1E_RPMH_MASK_XO_ARC)) != 0u) {
++			want = true;
++			if (r->has_boot_wake != 0u && r->boot_wake_val != 0u) {
++				need_wake = true;
++				wake_val = r->boot_wake_val;
++			}
++		} else if (r->cls == X1E_RES_CLS_ARC_CORE && (mask & X1E_RPMH_MASK_CORE_ARC) != 0u) {
++			want = true;
++			if (r->has_boot_wake != 0u && r->boot_wake_val != 0u) {
++				need_wake = true;
++				wake_val = r->boot_wake_val;
++			}
 +		}
 +		if (!want) {
 +			continue;
@@ -2955,11 +3077,11 @@
 +			return false;
 +		}
 +		plan->total_sleep++;
-+		/* xo.lvl 必须在 WAKE 集合中显式恢复为 3 (bi_tcxo on)，确保唤醒后晶振时钟立刻就绪 */
-+		if (r->cls == X1E_RES_CLS_ARC_XO && x1e_rpmh_streq(r->name, "xo.lvl")) {
++		/* 需恢复的 ARC 轨（xo.lvl / mmcx.lvl / mxc.lvl / boot 活跃核心轨）在 WAKE TCS 显式拉起 */
++		if (need_wake) {
 +			struct x1e_rpmh_cmd wcmd = {
 +				.addr = r->addr,
-+				.data = X1E_RPMH_XO_WAKE_LEVEL,
++				.data = wake_val,
 +				.resp_req = 1u,
 +				.vcd = 0u,
 +				.is_bcm = 0u,
@@ -3227,7 +3349,7 @@
  
  #define X1E_SPMI_CORE_PHYS    0x0C400000ULL
  #define X1E_SPMI_CNFG_PHYS    0x0C42D000ULL
-@@ -80,13 +97,182 @@
+@@ -80,13 +97,219 @@
  #define X1E_GWDT_REFRESH_PHYS 0x1C840000ULL
  #define X1E_GWDT_CTRL_PHYS    0x1C850000ULL
  
@@ -3345,6 +3467,38 @@
 +static _Atomic uint64_t   x1e_psci_pd_err = 0ULL;
 +static int32_t            x1e_psci_pd_last_rc = 0;
 +
++/* R2/R4.0: ARM EL1 定时器 CVAL 远期停放（默认 2=对齐 el1tmr.c: CNTV=0 & CNTP=far|3，可用 x1e-sleep-timer-park=0..2 覆盖） */
++#define X1E_TIMER_FAR_TICKS (1ULL << 44) /* ~10.6 天 @ 19.2 MHz */
++static _Atomic uint32_t   x1e_timer_park_en = 2u;
++static _Atomic uint64_t   x1e_timer_park_cnt = 0ULL;
++static uint64_t           x1e_timer_last_vctl = 0ULL;
++static uint64_t           x1e_timer_last_pctl = 0ULL;
++
++static inline void
++x1e_park_el1_timers_far(uint64_t *saved_cntv_ctl, uint64_t *saved_cntv_cval)
++{
++	const uint64_t vctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	const uint64_t vcval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++	const uint64_t pctl = __builtin_arm_rsr64("CNTP_CTL_EL0");
++	if (saved_cntv_ctl != NULL) {
++		*saved_cntv_ctl = vctl;
++	}
++	if (saved_cntv_cval != NULL) {
++		*saved_cntv_cval = vcval;
++	}
++	x1e_timer_last_vctl = vctl;
++	x1e_timer_last_pctl = pctl;
++	const uint64_t vnow = __builtin_arm_rsr64("CNTVCT_EL0");
++	const uint64_t pnow = __builtin_arm_rsr64("CNTPCT_EL0");
++	/* 将 CNTV 置为远期 ENABLE|IMASKED，同时清零并停放 UEFI 可能残留的 CNTP */
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", vnow + X1E_TIMER_FAR_TICKS);
++	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
++	__builtin_arm_wsr64("CNTP_CVAL_EL0", pnow + X1E_TIMER_FAR_TICKS);
++	__builtin_arm_wsr64("CNTP_CTL_EL0", 0ULL);
++	__builtin_arm_isb(ISB_SY);
++	os_atomic_inc(&x1e_timer_park_cnt, relaxed);
++}
++
 +/* 亮屏单核 PowerDown 微步自检状态与结果 */
 +struct x1e_pd_test_state {
 +	uint32_t kind;
@@ -3400,6 +3554,11 @@
 +extern volatile uint64_t x1e_sys_suspend_hppir;
 +extern volatile uint32_t x1e_native_fb_bar_en;
 +extern volatile uint32_t x1e_sys_suspend_dryrun;
++extern volatile uint32_t x1e_sys_suspend_park_en;
++extern volatile uint64_t x1e_sys_suspend_park_cnt;
++extern volatile uint64_t x1e_sys_suspend_vctl;
++extern volatile uint64_t x1e_sys_suspend_pctl;
++extern volatile uint32_t x1e_sys_suspend_psci_ss3;
 +extern void x1e_pd_fb_step(uint32_t slot, uint32_t bgra);
 +
 +static _Atomic uint32_t x1e_cl_active[3];
@@ -3411,7 +3570,7 @@
  static volatile uint32_t *x1e_gpio92 = NULL;
  static volatile uint32_t *x1e_gpio67 = NULL;
  static volatile uint32_t *x1e_gpio3 = NULL;
-@@ -97,14 +283,38 @@
+@@ -97,14 +320,39 @@
  static int x1e_pon_apid = -1;
  static volatile uint32_t *x1e_gwdt_refresh = NULL;
  static volatile uint32_t *x1e_gwdt_ctrl = NULL;
@@ -3425,7 +3584,8 @@
 +static const volatile uint32_t *x1e_smem = NULL;
 +static volatile uint32_t *x1e_pdc = NULL;
 +static _Atomic uint32_t   x1e_sleep_rpmh_mask =
-+    (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_MM_BCM); /* 0x42: 对齐 Ubuntu 6.17 实测 BCM + 显示域 MM0/MM1 撤票（禁用 0x80 xo.lvl），可 boot-arg/sysctl 热切 */
++    (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_MM_BCM |
++     X1E_RPMH_MASK_CORE_ARC | X1E_RPMH_MASK_MXC_ARC); /* 0x546: 实机验收全绿默认掩码（严禁 0x10 MMCX / 0x80 XO / 0x800 LNOC+XO2），可 boot-arg/sysctl 热切 */
 +static _Atomic uint32_t   x1e_sleep_pdc_mode = X1E_PDC_MODE_LID_SPMI; /* 默认 3 (已实机验证开盖秒醒)，可 boot-arg/sysctl 热退回 0..2 */
 +static bool               x1e_rpmh_stale = false;
 +static uint32_t           x1e_rpmh_flush_ok_cnt = 0u;
@@ -3452,7 +3612,7 @@
  
  static uint32_t x1e_sleep_count = 0u;
  static uint32_t x1e_sleep_aborts = 0u;
-@@ -130,6 +340,7 @@
+@@ -130,6 +378,7 @@
  	"keyboard",
  	"timer",
  	"irq",
@@ -3460,10 +3620,12 @@
  };
  
  const char *
-@@ -193,6 +404,33 @@
+@@ -191,6 +440,33 @@
+ 		return -1;
+ 	}
  	return (int)(pin[1] & 1u);
- }
- 
++}
++
 +/* Yoga Slim 7x 上 GPIO 71 与 GPIO 92 物理桥接；释放 GPIO 71 输出使能并上拉，GPIO 92 才能采样霍尔状态 */
 +static inline void
 +x1e_setup_lid_gpios(void)
@@ -3489,12 +3651,10 @@
 +		__builtin_arm_dsb(DSB_SY);
 +		delay(100);
 +	}
-+}
-+
+ }
+ 
  static bool
- x1e_spmi_wait_done(volatile uint32_t *status_reg, int max_spins)
- {
-@@ -259,6 +497,327 @@
+@@ -259,6 +535,327 @@
  	return (sts & X1E_PON_KPDPWR_BIT) ? 1 : 0;
  }
  
@@ -3822,7 +3982,7 @@
  static void
  x1e_s2idle_hw_setup(void)
  {
-@@ -267,9 +826,11 @@
+@@ -267,9 +864,11 @@
  	}
  	x1e_hw_mapped = true;
  
@@ -3834,7 +3994,7 @@
  
  	x1e_spmi_core = (volatile uint32_t *)ml_io_map(X1E_SPMI_CORE_PHYS, 0x3000u);
  	x1e_spmi_cnfg = (volatile uint32_t *)ml_io_map(X1E_SPMI_CNFG_PHYS, 0x4000u);
-@@ -285,11 +846,169 @@
+@@ -285,11 +884,169 @@
  
  	x1e_gwdt_refresh = (volatile uint32_t *)ml_io_map(X1E_GWDT_REFRESH_PHYS, 0x1000u);
  	x1e_gwdt_ctrl    = (volatile uint32_t *)ml_io_map(X1E_GWDT_CTRL_PHYS, 0x1000u);
@@ -4008,7 +4168,7 @@
  }
  
  /* ---- ARM SBSA GWDT suspend/resume guard ---- */
-@@ -389,7 +1108,7 @@
+@@ -389,7 +1146,7 @@
  static void
  x1e_park_here(int cpu)
  {
@@ -4017,10 +4177,19 @@
  		return;
  	}
  	cpu_data_t *cdp = getCpuDatap();
-@@ -400,16 +1119,72 @@
+@@ -398,18 +1155,79 @@
+ 	disable_preemption();
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
  	uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
- 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | CNTV_CTL_EL0_IMASKED);
- 	__builtin_arm_isb(ISB_SY);
+-	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | CNTV_CTL_EL0_IMASKED);
+-	__builtin_arm_isb(ISB_SY);
++	uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++	if (os_atomic_load(&x1e_timer_park_en, relaxed) != 0u) {
++		x1e_park_el1_timers_far(&ctl, &cval);
++	} else {
++		__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | CNTV_CTL_EL0_IMASKED);
++		__builtin_arm_isb(ISB_SY);
++	}
 +	if (cpu >= 0 && cpu < (int)X1E_PD_MAX_CPUS) {
 +		x1e_cpu_mpidr[cpu] = __builtin_arm_rsr64("MPIDR_EL1") & 0xFF00FFFFFFULL;
 +	}
@@ -4095,7 +4264,15 @@
  			break;
  		}
  		if (__builtin_arm_rsr64("ISR_EL1") != 0u) {
-@@ -485,8 +1260,9 @@
+@@ -423,6 +1241,7 @@
+ 		}
+ 	}
+ 
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", cval);
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
+ 	timer_resync_deadlines();
+@@ -485,8 +1304,9 @@
  static void
  x1e_park_signal(uint32_t mask)
  {
@@ -4106,7 +4283,7 @@
  		if (mask & (1u << cpu)) {
  			(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);
  		}
-@@ -550,15 +1326,217 @@
+@@ -550,15 +1370,217 @@
  	}
  }
  
@@ -4326,7 +4503,7 @@
  
  	/* Wait briefly if power button was held right when entering sleep */
  	if (x1e_read_pwrkey() == 1) {
-@@ -568,14 +1546,16 @@
+@@ -568,14 +1590,16 @@
  	x1e_sleep_last_polls = 0ULL;
  	for (;;) {
  		int cur_lid = x1e_read_tlmm_io(x1e_gpio92);
@@ -4337,6 +4514,7 @@
 -				}
 -			} else {
 -				lid_open_debounce = 0;
+-			}
 +		if (cur_lid == 0) {
 +			saw_lid_closed = true;
 +			lid_open_debounce = 0;
@@ -4344,13 +4522,13 @@
 +			/* 长轮询/PDC 唤醒路径单次确认即可响应，短轮询保留 2 拍消抖 */
 +			if (eff_poll_ms >= 1000u || ++lid_open_debounce >= 2) {
 +				return X1E_WAKE_LID;
- 			}
++			}
 +		} else {
 +			lid_open_debounce = 0;
  		}
  
  		if (x1e_read_pwrkey() == 1) {
-@@ -584,8 +1564,16 @@
+@@ -584,8 +1608,16 @@
  		}
  
  		if (x1e_sleep_kbd_wake && cur_lid != 0) {
@@ -4369,7 +4547,7 @@
  				return X1E_WAKE_KEYBOARD;
  			}
  		}
-@@ -594,18 +1582,43 @@
+@@ -594,18 +1626,43 @@
  		if (limit_ticks != 0ULL && (now - start_cnt) >= limit_ticks) {
  			return X1E_WAKE_TIMER;
  		}
@@ -4416,7 +4594,7 @@
  		} else if (id < 1020u && !x1e_intid_is_ipi(id)) {
  			x1e_sleep_last_irq = id;
  			return X1E_WAKE_IRQ;
-@@ -613,6 +1626,404 @@
+@@ -613,6 +1670,404 @@
  	}
  }
  
@@ -4821,7 +4999,7 @@
  int
  x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  {
-@@ -620,6 +2031,7 @@
+@@ -620,6 +2075,7 @@
  		return X1E_WAKE_ABORTED;
  	}
  	x1e_s2idle_hw_setup();
@@ -4829,7 +5007,7 @@
  	x1e_park_setup();
  
  	processor_t prev = thread_bind(master_processor);
-@@ -627,6 +2039,30 @@
+@@ -627,6 +2083,30 @@
  	const int boot = cpu_number();
  	const uint32_t n = ++x1e_sleep_count;
  
@@ -4860,7 +5038,7 @@
  	int lid_base = x1e_read_tlmm_io(x1e_gpio92);
  	int kbd_base = x1e_read_tlmm_io(x1e_gpio67);
  	int tpad_base = x1e_read_tlmm_io(x1e_gpio3);
-@@ -635,17 +2071,38 @@
+@@ -635,17 +2115,38 @@
  	    n, lid_base, kbd_base, tpad_base, os_atomic_load(&x1e_sleep_max_s, relaxed), x1e_sleep_poll_ms);
  	x1e_gwdt_arm_for_sleep();
  
@@ -4889,20 +5067,22 @@
  		    cpu_to_processor(cpu) != PROCESSOR_NULL &&
  		    cpu_to_processor(cpu)->state != PROCESSOR_OFF_LINE) {
  			want |= (1u << cpu);
+-		}
+-	}
+-	x1e_park_release = 0u;
+-	x1e_park_frozen = 0u;
 +			uint32_t cl = (uint32_t)cpu >> 2u;
 +			if (cl < 3u) {
 +				x1e_cl_total[cl]++;
 +			}
- 		}
- 	}
--	x1e_park_release = 0u;
--	x1e_park_frozen = 0u;
++		}
++	}
 +	os_atomic_store(&x1e_park_release, 0u, release);
 +	os_atomic_store(&x1e_park_frozen, 0u, release);
  	x1e_park_want = want;
  	os_atomic_store(&x1e_parked, 0u, relaxed);
  	os_atomic_store(&x1e_frozen_ack, 0u, relaxed);
-@@ -666,24 +2123,37 @@
+@@ -666,24 +2167,37 @@
  	}
  
  	/* 2. Freeze interrupts on boot CPU and handshake secondary CPUs */
@@ -4945,7 +5125,7 @@
  		x1e_park_signal(want);
  		x1e_masked_forget();
  #if SCHED_HYGIENE_DEBUG
-@@ -696,6 +2166,7 @@
+@@ -696,6 +2210,7 @@
  		}
  		x1e_sleep_aborts++;
  		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
@@ -4953,7 +5133,7 @@
  		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s)\n", n, missing, abort_why);
  		thread_bind(prev);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -707,21 +2178,238 @@
+@@ -707,21 +2222,244 @@
  		quiesce();
  	}
  
@@ -4962,6 +5142,7 @@
 +
 +	/* OSI 模式已在单核 EARLY_BOOT 阶段一次性配置并终身保持，此处严禁在次核已挂起时调用 PSCI_SET_SUSPEND_MODE */
  	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	const uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
  	const uint64_t abs0 = mach_absolute_time();
  	const uint64_t cnt0 = x1e_cntvct();
  
@@ -5123,6 +5304,10 @@
 +				const uint32_t slice_s = x1e_qtmr_pick_slice_sec(rem_s, deep_limit_ticks != 0ULL);
 +				(void)x1e_qtmr_arm_ms(slice_s * 1000u, frq);
 +				x1e_qtmr_deep_slices++;
++				/* 每拍进入 PSCI_SYSTEM_SUSPEND 前将主核 CNTV/CNTP 停放至远期，防过期 CVAL 或断电复位值阻断 CXSD */
++				if (os_atomic_load(&x1e_timer_park_en, relaxed) != 0u) {
++					x1e_park_el1_timers_far(NULL, NULL);
++				}
 +				x1e_pd_idle_wait(boot, X1E_PSCI_PD_SYS_SUSPEND, x1e_sleep_psci_state);
 +				uint32_t wid = x1e_take_pending_int(&ipi);
 +				x1e_qtmr_disarm();
@@ -5185,6 +5370,7 @@
 +	x1e_smem_capture_snap(x1e_smem, X1E_SMEM_SIZE, cnt1, &x1e_smem_wake_snap);
 +
  	/* 4. Rewind mach_absolute_time() so sleep is not billed as active uptime */
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", cval);
  	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
  	__builtin_arm_isb(ISB_SY);
  	x1e_slept_abs = mach_absolute_time() - abs0;
@@ -5195,7 +5381,7 @@
  		cpu_data_t *c = cpu_datap(cpu);
  		if (c != NULL) {
  			c->cpu_base_timebase = rtclock_base_abstime;
-@@ -730,22 +2418,45 @@
+@@ -730,21 +2468,44 @@
  	commpage_update_timebase();
  	x1e_slept_pending = true;
  
@@ -5234,7 +5420,7 @@
 +		if (now > until) {
  			stuck = os_atomic_load(&x1e_parked, acquire);
  			break;
- 		}
++		}
 +		if (now >= next_unpark_kick) {
 +			uint32_t rem = os_atomic_load(&x1e_parked, acquire);
 +			if (rem != 0u) {
@@ -5243,11 +5429,10 @@
 +				x1e_park_signal(rem);
 +			}
 +			next_unpark_kick = now + frq / 100u;
-+		}
+ 		}
  	}
  
- 	timer_resync_deadlines();
-@@ -774,9 +2485,34 @@
+@@ -774,9 +2535,34 @@
  		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (reason=%s, polls=%llu)\n",
  		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls);
  	}
@@ -5284,7 +5469,7 @@
  	}
  	x1e_gwdt_start_wake_escort();
  	return reason;
-@@ -816,14 +2552,1192 @@
+@@ -816,14 +2602,1234 @@
  		return 0u;
  	}
  	int n = snprintf(buf, len,
@@ -5340,7 +5525,7 @@
 +int
 +x1e_sleep_set_rpmh_mask(uint32_t mask)
 +{
-+	if (mask > 0xFFu) {
++	if (mask > 0x7FFu) {
 +		return EINVAL;
 +	}
 +	os_atomic_store(&x1e_sleep_rpmh_mask, mask, release);
@@ -6040,6 +6225,43 @@
 +	return 0;
 +}
 +
++/* R4.0: 运行时热切 EL1 Timer 停放模式 (0=关, 1=R2, 2=对齐 el1tmr.c: CNTV=0 & CNTP=far|3) */
++uint32_t
++x1e_sleep_get_timer_park(void)
++{
++	return os_atomic_load(&x1e_timer_park_en, acquire);
++}
++
++int
++x1e_sleep_set_timer_park(uint32_t mode)
++{
++	if (mode > 2u) {
++		return EINVAL;
++	}
++	os_atomic_store(&x1e_timer_park_en, mode, release);
++	x1e_sys_suspend_park_en = mode;
++	printf("[x1e-pd] sleep_timer_park -> %u\n", mode);
++	return 0;
++}
++
++/* R4.0: 运行时热切原生深睡 SMC 路径 (0=SYSTEM_SUSPEND 0xC400000E, 1=CPU_SUSPEND 0x4200c354, 2=0x0200c354) */
++uint32_t
++x1e_sleep_get_psci_ss3(void)
++{
++	return x1e_sys_suspend_psci_ss3;
++}
++
++int
++x1e_sleep_set_psci_ss3(uint32_t mode)
++{
++	if (mode > 2u) {
++		return EINVAL;
++	}
++	x1e_sys_suspend_psci_ss3 = mode;
++	printf("[x1e-pd] sleep_psci_ss3 -> %u\n", mode);
++	return 0;
++}
++
 +uint32_t
 +x1e_sleep_get_psci_state(void)
 +{
@@ -6272,8 +6494,9 @@
 +	}
 +	if (p + 96u < len) {
 +		p = x1e_fmt_append(p, snprintf(buf + p, len - p,
-+		    "psci_pd: ready=%d mode=%u sys_st=%#x entry_pa=%#llx ttbr0=%#llx ttbr1=%#llx fb_pa=%#llx(bar=%u) pac=%d(en=%u) gicr=%d ok=%llu inl=%llu den=%llu err=%llu(%d)\n",
++		    "psci_pd: ready=%d mode=%u ss3=%u sys_st=%#x entry_pa=%#llx ttbr0=%#llx ttbr1=%#llx fb_pa=%#llx(bar=%u) pac=%d(en=%u) gicr=%d ok=%llu inl=%llu den=%llu err=%llu(%d) tmr_park=%u/%llu(v=%#llx,p=%#llx)\n",
 +		    x1e_pd_ready ? 1 : 0, os_atomic_load(&x1e_sleep_pd_mode, relaxed),
++		    x1e_sys_suspend_psci_ss3,
 +		    os_atomic_load(&x1e_sleep_pd_sys_state, relaxed),
 +		    (unsigned long long)x1e_pd_entry_pa, (unsigned long long)x1e_pd_boot_ttbr0_pa,
 +		    (unsigned long long)x1e_pd_boot_ttbr1_pa, (unsigned long long)x1e_pd_fb_pa,
@@ -6284,7 +6507,11 @@
 +		    (unsigned long long)os_atomic_load(&x1e_psci_pd_inl, relaxed),
 +		    (unsigned long long)os_atomic_load(&x1e_psci_pd_den, relaxed),
 +		    (unsigned long long)os_atomic_load(&x1e_psci_pd_err, relaxed),
-+		    x1e_psci_pd_last_rc), len);
++		    x1e_psci_pd_last_rc,
++		    os_atomic_load(&x1e_timer_park_en, relaxed),
++		    (unsigned long long)(os_atomic_load(&x1e_timer_park_cnt, relaxed) + x1e_sys_suspend_park_cnt),
++		    (unsigned long long)(x1e_sys_suspend_park_cnt != 0ULL ? x1e_sys_suspend_vctl : x1e_timer_last_vctl),
++		    (unsigned long long)(x1e_sys_suspend_park_cnt != 0ULL ? x1e_sys_suspend_pctl : x1e_timer_last_pctl)), len);
 +	}
 +	if (p + 128u < len && x1e_pd_test_res.kind != 0u) {
 +		p = x1e_fmt_append(p, snprintf(buf + p, len - p,
@@ -6479,7 +6706,7 @@
  	if (n < 0) {
  		return 0u;
  	}
-@@ -840,8 +3754,8 @@
+@@ -840,8 +3846,8 @@
  	PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));
  	if (x1e_sleep_poll_ms < 10u) {
  		x1e_sleep_poll_ms = 10u;
@@ -6490,7 +6717,7 @@
  	}
  	uint32_t max_s = 0u;
  	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
-@@ -849,13 +3763,45 @@
+@@ -849,13 +3855,54 @@
  	}
  	PE_parse_boot_argn("x1e-sleep-kbd", &x1e_sleep_kbd_wake, sizeof(x1e_sleep_kbd_wake));
  	PE_parse_boot_argn("x1e-sleep-wdt", &x1e_sleep_wdt_en, sizeof(x1e_sleep_wdt_en));
@@ -6504,12 +6731,21 @@
 +			os_atomic_store(&x1e_sleep_pd_mode, pd_arg, release);
 +		}
 +		uint32_t rpmh_arg = os_atomic_load(&x1e_sleep_rpmh_mask, relaxed);
-+		if (PE_parse_boot_argn("x1e-sleep-rpmh-mask", &rpmh_arg, sizeof(rpmh_arg)) && rpmh_arg <= 0xFFu) {
++		if (PE_parse_boot_argn("x1e-sleep-rpmh-mask", &rpmh_arg, sizeof(rpmh_arg)) && rpmh_arg <= 0x7FFu) {
 +			os_atomic_store(&x1e_sleep_rpmh_mask, rpmh_arg, release);
 +		}
 +		uint32_t pdc_arg = os_atomic_load(&x1e_sleep_pdc_mode, relaxed);
 +		if (PE_parse_boot_argn("x1e-sleep-pdc", &pdc_arg, sizeof(pdc_arg)) && pdc_arg <= X1E_PDC_MODE_LID_SPMI) {
 +			os_atomic_store(&x1e_sleep_pdc_mode, pdc_arg, release);
++		}
++		uint32_t tmr_park_arg = os_atomic_load(&x1e_timer_park_en, relaxed);
++		if (PE_parse_boot_argn("x1e-sleep-timer-park", &tmr_park_arg, sizeof(tmr_park_arg)) && tmr_park_arg <= 2u) {
++			os_atomic_store(&x1e_timer_park_en, tmr_park_arg, release);
++			x1e_sys_suspend_park_en = tmr_park_arg;
++		}
++		uint32_t psci_ss3_arg = x1e_sys_suspend_psci_ss3;
++		if (PE_parse_boot_argn("x1e-sleep-psci-ss3", &psci_ss3_arg, sizeof(psci_ss3_arg)) && psci_ss3_arg <= 2u) {
++			x1e_sys_suspend_psci_ss3 = psci_ss3_arg;
 +		}
 +	}
 +	PE_parse_boot_argn("x1e-sleep-cancel", &x1e_sleep_cancel_on, sizeof(x1e_sleep_cancel_on));
@@ -6538,7 +6774,7 @@
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, x1e_sleep_init);
  
-@@ -871,5 +3817,32 @@
+@@ -871,5 +3918,36 @@
  bool x1e_s2idle_take_wake_utc(unsigned long *secs __unused, unsigned int *usecs __unused) { return false; }
  void x1e_sleep_system_up(void) {}
  size_t x1e_sleep_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
@@ -6566,6 +6802,10 @@
 +int  x1e_sleep_set_pd_mode(uint32_t mode __unused) { return ENOTSUP; }
 +uint32_t x1e_sleep_get_pd_sys_state(void) { return 0u; }
 +int  x1e_sleep_set_pd_sys_state(uint32_t state __unused) { return ENOTSUP; }
++uint32_t x1e_sleep_get_timer_park(void) { return 0u; }
++int  x1e_sleep_set_timer_park(uint32_t mode __unused) { return ENOTSUP; }
++uint32_t x1e_sleep_get_psci_ss3(void) { return 0u; }
++int  x1e_sleep_set_psci_ss3(uint32_t mode __unused) { return ENOTSUP; }
 +uint32_t x1e_sleep_get_pd_test_last(void) { return 0u; }
 +int  x1e_sleep_run_pd_test(uint32_t kind __unused) { return ENOTSUP; }
 +size_t x1e_rpmh_tcs_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported\n") : 0u; }

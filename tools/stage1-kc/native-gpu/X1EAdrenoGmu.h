@@ -6,6 +6,7 @@
 #ifndef X1E_ADRENO_GMU_H
 #define X1E_ADRENO_GMU_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 // Runs Stage 4.3a after Stage 4.2 has powered GPU_CX_GDSC and started
@@ -44,6 +45,7 @@ bool     x1eGmuIsGxPowered();
 void     x1eGmuPreSystemSleep();
 void     x1eGmuPostSystemWake();
 bool     x1eGmuSystemSleepGateClocks(bool sleep);
+void     x1eGmuFormatRsccStats(char *buf, size_t len);
 
 struct X1EGpuFuseInfo {
     bool     fuseReadOk;
@@ -71,6 +73,7 @@ extern volatile int32_t gX1EDdrBwFloor;
 extern volatile int32_t gX1EGpuSlumberMode;
 extern volatile int32_t gX1EGpuSlumberMs;
 extern volatile int32_t gX1EGpuSleepClkGate;
+extern volatile int32_t gX1EGpuRsccSleep;
 extern volatile int32_t gX1EGpuOcMaxOpp;
 extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 
