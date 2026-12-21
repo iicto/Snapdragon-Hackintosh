@@ -8325,9 +8325,8 @@ IOReturn XnuDisplay::callPlatformFunction(const OSSymbol *functionName, bool wai
 
 void XnuDisplay::systemWillShutdown(IOOptionBits specifier)
 {
-    // 防止经 0050 补丁触发未适配的 IOMobileFramebufferLegacy::systemWillShutdown 导致 PMHaltWorker 阻塞，并顺带释放任何残留 FastRPC VFS 句柄
+    // 防止经 0050 补丁触发未适配的 IOMobileFramebufferLegacy::systemWillShutdown 导致 PMHaltWorker 阻塞（FastRPC 只读句柄已由 X1ESensorSnapshot 即读即关）
     IOLog("[x1e-display] XnuDisplay::systemWillShutdown(0x%x)\n", static_cast<unsigned>(specifier));
-    x1e_frpc::closeAllOpenVfsHandles();
     if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
         rd->acknowledgeSystemWillShutdown(this);
     }
