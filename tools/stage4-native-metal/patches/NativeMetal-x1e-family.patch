@@ -1,0 +1,25 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -31410,8 +31410,21 @@
+ - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+     switch (gpuFamily) {
+         case MTLGPUFamilyCommon1:
+         case MTLGPUFamilyCommon2:
+         case MTLGPUFamilyCommon3:
++        // X1E: Apple1..Apple3 match OPP fcb6437d: Core Image's CIMetalDeviceIsSupported
++        // needs Apple2 and QuartzCore's batching path assumes Apple3. Apple4+ stay NO;
++        // set NM_V2_TEST_APPLE_FAMILY=0 to turn Apple1..Apple3 off at runtime.
++        case MTLGPUFamilyApple1:
++        case MTLGPUFamilyApple2:
++        case MTLGPUFamilyApple3: {
++            static int appleFam = -1;
++            if (appleFam < 0) {
++                const char *v = getenv("NM_V2_TEST_APPLE_FAMILY");
++                appleFam = (v && v[0] == '0' && v[1] == '\0') ? 0 : 1;
++            }
++            return appleFam ? YES : NO;
++        }
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+         case MTLGPUFamilyMac1:

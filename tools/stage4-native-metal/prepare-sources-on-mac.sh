@@ -21,7 +21,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-air-x185.patch,NativeMetal-depth-pm4.patch,NativeMetal-x185.sha256,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-air-x185.patch,NativeMetal-depth-pm4.patch,NativeMetal-x185.sha256,NativeMetal-x1e-family.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail

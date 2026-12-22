@@ -10,6 +10,8 @@ MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of a Mac (Apple Silicon or Inte
 mkdir -p "$OUT_LOCAL"
 
 scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,NativeMetal-depth-frontend.patch,patches/NativeMetal-x185.sha256,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
+ssh "$MAC_HOST" 'mkdir -p ~/x1e-native-metal/patches'
+scp -q "$ROOT/tools/stage4-native-metal/patches/NativeMetal-x1e-family.patch" "$MAC_HOST":~/x1e-native-metal/patches/
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -65,6 +67,8 @@ python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoM
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/"{X1EMetalPackCache,X1EAirCompilerPool,X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile,X1ESurfaceFence,X1EThreadgroup,X1EMipWrite,X1EFreeWakeup}.hpp "$OBJ/"
 (cd "$OBJ" && git apply --whitespace=nowarn "$WORK/NativeMetal-depth-frontend.patch")
+# Apply Apple1..Apple3 policy (with NM_V2_TEST_APPLE_FAMILY=0 opt-out) only to the generated TU so NativeMetal-x185.sha256 stays intact.
+(cd "$OBJ" && git apply --check "$WORK/patches/NativeMetal-x1e-family.patch" && git apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-family.patch")
 PHOTOS_LDFLAGS=()
 if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then
   mkdir -p "$OBJ/photos"
