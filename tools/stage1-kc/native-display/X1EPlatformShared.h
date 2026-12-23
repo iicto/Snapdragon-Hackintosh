@@ -63,6 +63,10 @@ struct X1EPlatformShared {
     // Campaign B: USB DWC3 睡眠门控回调（尾部追加，保持既有偏移兼容）
     void (*volatile usbPreSleepFn)(void);
     void (*volatile usbPostWakeFn)(void);
+
+    // Sleep IRQ quiescing for PCIe4 Wi-Fi MSI (INTID 173 / SPI 141)（尾部追加，保持既有偏移兼容）
+    void (*volatile wifiPreSleepFn)(void);
+    void (*volatile wifiPostWakeFn)(void);
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

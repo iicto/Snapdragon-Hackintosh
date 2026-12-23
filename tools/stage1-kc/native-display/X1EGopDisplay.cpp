@@ -6863,6 +6863,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             if (auto usbFn = __atomic_load_n(&shared->usbPreSleepFn, __ATOMIC_ACQUIRE)) {
                 usbFn();
             }
+            if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
+                wifiFn();
         }
         x1e_vpu33::prepareForSystemSleep();
         x1eBoardGdscEnterSleep();
@@ -6953,6 +6955,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 hidFn();
                 hidMs = x1eSleepCoordNowMs() - t0;
             }
+            if (auto wifiFn = __atomic_load_n(&shared->wifiPostWakeFn, __ATOMIC_ACQUIRE))
+                wifiFn();
             x1eAdspSmp2pSetAwake(true);
             x1eAdspPwrLmtsSetStandby(false);
             x1e_audio::resumeFromSystemSleep();
