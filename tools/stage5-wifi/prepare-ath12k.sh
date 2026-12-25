@@ -6,8 +6,9 @@
 # only carries our changes as a patch against a pinned upstream commit:
 #   patches/drivers/Ath12kWifi-x1e-overlay.patch  (AWDL / AirDrop engine, WCN7850 datapath and RX fixes,
 #                                                  cfg80211 control, tests; against UniXNU/Ath12kWifi 61c3fac)
+#   patches/drivers/Ath12kWifi-x1e-m3-sleep.patch (MHI M3 suspend/resume helpers for X1EWifi deep sleep)
 # The three Ath12kWifi-awdl-*.patch files are applied later by build-ath12k-objs.py, not here.
-#
+
 # Usage: tools/stage5-wifi/prepare-ath12k.sh [--force]
 #   --force  delete an existing build/ath12k/src first (its deps/ and out/ are rebuilt too)
 set -euo pipefail
@@ -16,6 +17,7 @@ SRC="$ROOT/build/ath12k/src"
 REPO="${ATH12K_REPO:-https://github.com/UniXNU/Ath12kWifi.git}"
 BASE=61c3fac122ccfdc54c4adc70eae93c545918928c
 PATCH="$ROOT/patches/drivers/Ath12kWifi-x1e-overlay.patch"
+M3_PATCH="$ROOT/patches/drivers/Ath12kWifi-x1e-m3-sleep.patch"
 
 if [ -e "$SRC" ]; then
   if [ "${1:-}" = --force ]; then
@@ -30,6 +32,7 @@ mkdir -p "$(dirname "$SRC")"
 git clone -q "$REPO" "$SRC"
 git -C "$SRC" checkout -q "$BASE"
 git -C "$SRC" apply --whitespace=nowarn "$PATCH"
+git -C "$SRC" apply --whitespace=nowarn "$M3_PATCH"
 chmod +x "$SRC/tools/test-awdl-proto.py" "$SRC/tools/test-p2p-awdl.py" 2>/dev/null || true
 echo "$BASE" > "$SRC/.ref-revision"
 
