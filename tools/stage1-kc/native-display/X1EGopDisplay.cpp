@@ -6857,28 +6857,36 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
     if (shared)
         __atomic_store_n(&shared->lidOpen, curOpen ? 1u : 0u, __ATOMIC_RELEASE);
 
-    const bool sleeping = shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
-    if (x1e_sleep_enabled() && (!sleeping || curOpen != 0)) {
+    auto sleepingNow = [shared]() {
+        return shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
+    };
+    if (!sleepingNow() || curOpen != 0) {
         if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
-            if (!gX1ELidPublished && !sleeping) {
-                gX1ELidPublished = true;
-                gX1ELidReportedState = curOpen;
-                gX1ELidCandState = curOpen;
-                gX1ELidCandStreak = 0u;
-                rd->receivePowerNotification(kIOPMEnableClamshell |
-                                             (curOpen ? kIOPMClamshellOpened : kIOPMClamshellClosed));
-                IOLog("[x1e-sleep] Clamshell monitor initialized (GPIO92 lid=%d)\n", curOpen);
-            } else if (gX1ELidPublished && curOpen != gX1ELidReportedState && (!sleeping || curOpen != 0)) {
+            if (!gX1ELidPublished) {
+                if (!sleepingNow()) {
+                    gX1ELidPublished = true;
+                    gX1ELidReportedState = curOpen;
+                    gX1ELidCandState = curOpen;
+                    gX1ELidCandStreak = 0u;
+                    rd->receivePowerNotification(kIOPMEnableClamshell |
+                                                 (curOpen ? kIOPMClamshellOpened : kIOPMClamshellClosed));
+                    IOLog("[x1e-sleep] Clamshell monitor initialized (GPIO92 lid=%d)\n", curOpen);
+                }
+            } else if (curOpen != gX1ELidReportedState && (!sleepingNow() || curOpen != 0)) {
                 if (curOpen == gX1ELidCandState) {
                     if (++gX1ELidCandStreak >= 3u) { // 150 ms debounce (3 * 50 ms)
-                        gX1ELidReportedState = curOpen;
-                        gX1ELidCandStreak = 0u;
-                        if (curOpen) {
-                            rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
-                            IOLog("[x1e-sleep] Lid OPENED -> notifying IOPMrootDomain\n");
+                        if (sleepingNow() && curOpen == 0) {
+                            gX1ELidCandStreak = 0u;
                         } else {
-                            rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
-                            IOLog("[x1e-sleep] Lid CLOSED -> notifying IOPMrootDomain (triggering sleep)\n");
+                            gX1ELidReportedState = curOpen;
+                            gX1ELidCandStreak = 0u;
+                            if (curOpen) {
+                                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
+                                IOLog("[x1e-sleep] Lid OPENED -> notifying IOPMrootDomain\n");
+                            } else {
+                                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
+                                IOLog("[x1e-sleep] Lid CLOSED -> notifying IOPMrootDomain (triggering sleep)\n");
+                            }
                         }
                     }
                 } else {
@@ -7055,19 +7063,17 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
         if (shared)
             __atomic_store_n(&shared->lidOpen, lidOpen ? 1u : 0u, __ATOMIC_RELEASE);
-        if (x1e_sleep_enabled()) {
-            if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
-                gX1ELidPublished = true;
-                gX1ELidReportedState = lidOpen;
-                gX1ELidCandState = lidOpen;
-                gX1ELidCandStreak = 0u;
-                if (lidOpen) {
-                    /* M1: 补齐 kIOPMSetValue，确保开盖唤醒后 IOPMrootDomain 内部自动调 reportUserInput 并同步刷新锁屏 */
-                    rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
-                } else {
-                    // 唤醒时若盖子仍闭合，同步通知 IOPMrootDomain 评估合盖睡眠策略
-                    rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
-                }
+        if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+            gX1ELidPublished = true;
+            gX1ELidReportedState = lidOpen;
+            gX1ELidCandState = lidOpen;
+            gX1ELidCandStreak = 0u;
+            if (lidOpen) {
+                /* M1: 补齐 kIOPMSetValue，确保开盖唤醒后 IOPMrootDomain 内部自动调 reportUserInput 并同步刷新锁屏 */
+                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
+            } else {
+                // 唤醒时若盖子仍闭合，同步通知 IOPMrootDomain 评估合盖睡眠策略
+                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
             }
         }
         return kIOReturnSuccess;
