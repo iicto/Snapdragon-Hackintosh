@@ -5026,7 +5026,7 @@
  		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s)\n", n, missing, abort_why);
  		thread_bind(prev);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -707,22 +2222,244 @@
+@@ -707,22 +2222,243 @@
  		quiesce();
  	}
  
@@ -5268,12 +5268,12 @@
  	__builtin_arm_isb(ISB_SY);
  	x1e_slept_abs = mach_absolute_time() - abs0;
  	rtclock_base_abstime = abs0 - ml_get_hwclock();
- 	int max_cpu = ml_get_max_cpu_number();
+-	int max_cpu = ml_get_max_cpu_number();
  	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
  		cpu_data_t *c = cpu_datap(cpu);
  		if (c != NULL) {
  			c->cpu_base_timebase = rtclock_base_abstime;
-@@ -730,21 +2467,44 @@
+@@ -730,21 +2466,44 @@
  	commpage_update_timebase();
  	x1e_slept_pending = true;
  
@@ -5324,7 +5324,7 @@
  		}
  	}
  
-@@ -774,9 +2534,34 @@
+@@ -774,9 +2533,34 @@
  		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (reason=%s, polls=%llu)\n",
  		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls);
  	}
@@ -5361,7 +5361,7 @@
  	}
  	x1e_gwdt_start_wake_escort();
  	return reason;
-@@ -816,14 +2601,1247 @@
+@@ -816,14 +2600,1247 @@
  		return 0u;
  	}
  	int n = snprintf(buf, len,
@@ -6611,7 +6611,7 @@
  	if (n < 0) {
  		return 0u;
  	}
-@@ -840,8 +3858,8 @@
+@@ -840,8 +3857,8 @@
  	PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));
  	if (x1e_sleep_poll_ms < 10u) {
  		x1e_sleep_poll_ms = 10u;
@@ -6622,7 +6622,7 @@
  	}
  	uint32_t max_s = 0u;
  	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
-@@ -849,13 +3867,58 @@
+@@ -849,13 +3866,58 @@
  	}
  	PE_parse_boot_argn("x1e-sleep-kbd", &x1e_sleep_kbd_wake, sizeof(x1e_sleep_kbd_wake));
  	PE_parse_boot_argn("x1e-sleep-wdt", &x1e_sleep_wdt_en, sizeof(x1e_sleep_wdt_en));
@@ -6683,7 +6683,7 @@
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, x1e_sleep_init);
  
-@@ -871,5 +3934,36 @@
+@@ -871,5 +3933,36 @@
  bool x1e_s2idle_take_wake_utc(unsigned long *secs __unused, unsigned int *usecs __unused) { return false; }
  void x1e_sleep_system_up(void) {}
  size_t x1e_sleep_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
