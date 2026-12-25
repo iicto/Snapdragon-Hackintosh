@@ -480,10 +480,11 @@
      } else if (depth0Tex && depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
          const BOOL dNeedsIo =
              (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
-@@ -24015,10 +24230,11 @@
+@@ -24015,11 +24230,12 @@
              }
          }
      }
+     [self _beginActiveEncoderKind:0u];
 -    const int32_t rc = hasVisDesc
 -        ? nm_v2_batch_begin_render_pass_mrt_with_visibility(
 -              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,

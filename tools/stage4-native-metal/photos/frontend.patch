@@ -902,8 +902,8 @@
 +    const auto startXR=nm_v2_uptime_ns();
 +#endif
      const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
-     if ([self status] < MTLCommandBufferStatusCommitted) {
-         if (_queue) {
+     [self _ensureSubmittedIfOnSubmitQueue];
+     NMV2DeviceState *st = nm_v2_state(_device);
 @@ -22960,6 +23346,9 @@
      }
      [_waitCond unlock];
@@ -913,7 +913,7 @@
 +#endif
  }
  - (void)waitUntilCompleted {
-     if ([self status] < MTLCommandBufferStatusCommitted) {
+     [self _ensureSubmittedIfOnSubmitQueue];
 @@ -23148,6 +23537,57 @@
              return nil;
          }
