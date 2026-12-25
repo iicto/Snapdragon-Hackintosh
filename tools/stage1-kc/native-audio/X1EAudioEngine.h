@@ -2350,7 +2350,6 @@ static inline void formatRegs(char *buf, size_t cap)
             rd32(m, 0x1134u + boff) & 0xFFu, rd32(m, 0x1434u + boff) & 0xFFu,
             rd32(m, 0x1734u + boff) & 0xFFu));
     }
->>>>>>> b898033 (fix(audio): restore 4-speaker AudioReach/SoundWire routing and clientClose refcount)
 }
 
 static inline void startIfEnabled()
