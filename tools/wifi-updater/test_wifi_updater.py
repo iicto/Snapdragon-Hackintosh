@@ -546,9 +546,9 @@ def test_x1elog01_wraparound_and_dual_esp_efivar_bootnext():
 
 def test_ota_release_channels_and_dev_kext_only_detection():
     """Verify default upstream repo, `stable` vs `dev` GitHub channel selection, and same-UUID kext update check."""
-    assert PUB.DEFAULT_GITHUB_REPO == "sqlsec/Snapdragon-Hackintosh"
-    assert REM.DEFAULT_GITHUB_REPO == "sqlsec/Snapdragon-Hackintosh"
-    assert UI.DEFAULT_SOURCES["github_repo"] == "sqlsec/Snapdragon-Hackintosh"
+    assert PUB.DEFAULT_GITHUB_REPO == "iicto/Snapdragon-Hackintosh"
+    assert REM.DEFAULT_GITHUB_REPO == "iicto/Snapdragon-Hackintosh"
+    assert UI.DEFAULT_SOURCES["github_repo"] == "iicto/Snapdragon-Hackintosh"
     assert UI.DEFAULT_SOURCES["channel"] == "stable"
 
     releases = [

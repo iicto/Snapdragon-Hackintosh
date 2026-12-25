@@ -53,7 +53,7 @@ ISC_MOD = importlib.util.module_from_spec(ISC_SPEC)
 sys.modules[ISC_SPEC.name] = ISC_MOD
 ISC_SPEC.loader.exec_module(ISC_MOD)
 
-DEFAULT_GITHUB_REPO = "sqlsec/Snapdragon-Hackintosh"
+DEFAULT_GITHUB_REPO = "iicto/Snapdragon-Hackintosh"
 OTA_CHANNELS = ("stable", "dev")
 
 

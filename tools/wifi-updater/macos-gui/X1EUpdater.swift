@@ -64,7 +64,7 @@ final class UpdaterViewModel: ObservableObject {
     @Published var macosVersionString: String = ProcessInfo.processInfo.operatingSystemVersionString
     @Published var sourceMode: SourceMode = .github
     @Published var releaseChannel: ReleaseChannel = .stable
-    @Published var githubRepo: String = "sqlsec/Snapdragon-Hackintosh"
+    @Published var githubRepo: String = "iicto/Snapdragon-Hackintosh"
     @Published var lanURL: String = ""
     @Published var allowInsecureHTTP: Bool = false
     @Published var localOtaDir: String = ""
@@ -154,7 +154,7 @@ final class UpdaterViewModel: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let trimmedRepo = githubRepo.trimmingCharacters(in: .whitespacesAndNewlines)
         let dict: [String: Any] = [
-            "github_repo": trimmedRepo.isEmpty ? "sqlsec/Snapdragon-Hackintosh" : trimmedRepo,
+            "github_repo": trimmedRepo.isEmpty ? "iicto/Snapdragon-Hackintosh" : trimmedRepo,
             "channel": releaseChannel.rawValue,
             "lan_url": sourceMode == .lan ? lanURL.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             "allow_insecure_http": allowInsecureHTTP,
@@ -609,11 +609,11 @@ struct UpdaterMainView: View {
                                 Text("GitHub 仓库:")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                TextField("sqlsec/Snapdragon-Hackintosh", text: $vm.githubRepo)
+                                TextField("iicto/Snapdragon-Hackintosh", text: $vm.githubRepo)
                                     .textFieldStyle(.roundedBorder)
-                                if vm.githubRepo != "sqlsec/Snapdragon-Hackintosh" {
+                                if vm.githubRepo != "iicto/Snapdragon-Hackintosh" {
                                     Button("恢复主仓库") {
-                                        vm.githubRepo = "sqlsec/Snapdragon-Hackintosh"
+                                        vm.githubRepo = "iicto/Snapdragon-Hackintosh"
                                         vm.saveConfig()
                                     }
                                     .font(.caption)

@@ -59,13 +59,13 @@ python3 tools/wifi-updater/build_ram_updater.py \
 
 ## 3. Standalone macOS Online Updates (`remote_ota.py` / `x1e-ota`)
 
-After the one-time ESP Recovery install above, daily updates and recovery need **zero other computers and zero other OSes**. Two online channels are supported against `sqlsec/Snapdragon-Hackintosh` by default:
+After the one-time ESP Recovery install above, daily updates and recovery need **zero other computers and zero other OSes**. Two online channels are supported against `iicto/Snapdragon-Hackintosh` by default:
 - **`stable` (default)**: official tagged GitHub Releases (`/releases/latest`).
 - **`dev`**: pre-release preview builds merged into `main` or `dev` branch before an official release is cut (early access to new features/fixes, may contain bugs; roll back anytime via `rollback` / `macos-prev`).
 
 ```bash
 # 0. View or switch default repository / channel (~/.config/x1e-ota/config.json)
-python3 tools/wifi-updater/remote_ota.py config --github-repo sqlsec/Snapdragon-Hackintosh --channel stable
+python3 tools/wifi-updater/remote_ota.py config --github-repo iicto/Snapdragon-Hackintosh --channel stable
 python3 tools/wifi-updater/remote_ota.py config --channel dev
 
 # A. Check online for new releases (auto-detects /System/Volumes/iSCPreboot or /Volumes/iSCBase)
@@ -92,20 +92,20 @@ Build and install the native SwiftUI menu bar & control-panel app (`/Application
 bash tools/wifi-updater/macos-gui/install-macos-gui.sh
 ```
 
-`X1EUpdater.app` provides one-click **Stable (`Release`) / Dev (`main` & `dev` branch preview)** channel switching against `sqlsec/Snapdragon-Hackintosh`, live `iSC` chunk staging progress, restart confirmation, post-update `iSC` space reclamation notification, and one-click `Wi-Fi Recovery` / `macos-prev` rollback.
+`X1EUpdater.app` provides one-click **Stable (`Release`) / Dev (`main` & `dev` branch preview)** channel switching against `iicto/Snapdragon-Hackintosh`, live `iSC` chunk staging progress, restart confirmation, post-update `iSC` space reclamation notification, and one-click `Wi-Fi Recovery` / `macos-prev` rollback.
 
 ## 4. Publish or Serve OTA Releases (`publish_release.py`)
 
 ```bash
 # Publish an official Stable OTA Release to GitHub Releases
 python3 tools/wifi-updater/publish_release.py github \
-  --repo sqlsec/Snapdragon-Hackintosh \
+  --repo iicto/Snapdragon-Hackintosh \
   --channel stable \
   --tag v2026.12.24
 
 # Publish or update the rolling Dev Preview pre-release (`dev-latest`) from `main` or `dev` branch
 python3 tools/wifi-updater/publish_release.py github \
-  --repo sqlsec/Snapdragon-Hackintosh \
+  --repo iicto/Snapdragon-Hackintosh \
   --channel dev \
   --branch dev
 

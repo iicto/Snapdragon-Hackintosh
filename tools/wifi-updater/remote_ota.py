@@ -67,7 +67,7 @@ PUB_MOD = importlib.util.module_from_spec(PUB_SPEC)
 sys.modules[PUB_SPEC.name] = PUB_MOD
 PUB_SPEC.loader.exec_module(PUB_MOD)
 
-DEFAULT_GITHUB_REPO = "sqlsec/Snapdragon-Hackintosh"
+DEFAULT_GITHUB_REPO = "iicto/Snapdragon-Hackintosh"
 OTA_CHANNELS = ("stable", "dev")
 ALLOWED_GITHUB_HOSTS = frozenset(
     {

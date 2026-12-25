@@ -73,7 +73,7 @@ ALLOWED_GITHUB_HOSTS = frozenset(
 OTA_CHANNELS = ("stable", "dev")
 DEFAULT_SOURCES = {
     "active": "github",
-    "github_repo": "sqlsec/Snapdragon-Hackintosh",
+    "github_repo": "iicto/Snapdragon-Hackintosh",
     "channel": "stable",
     "lan_url": "",
     "allow_insecure_http": False,
@@ -1522,7 +1522,7 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
                 repo = _prompt_input(
                     stdscr,
                     "Enter GitHub repository (owner/repo):",
-                    initial=cfg.get("github_repo", "sqlsec/Snapdragon-Hackintosh"),
+                    initial=cfg.get("github_repo", "iicto/Snapdragon-Hackintosh"),
                 )
                 if repo:
                     cfg["active"] = "github"

@@ -1327,7 +1327,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Local firmware dir or tar.gz (repeatable, e.g. /lib/firmware or ~/yoga-x1e-backup/firmware)",
     )
     ap.add_argument("--dtb", type=Path, default=None, help="Optional override x1e80100-lenovo-yoga-slim7x.dtb")
-    ap.add_argument("--github-repo", default="sqlsec/Snapdragon-Hackintosh")
+    ap.add_argument("--github-repo", default="iicto/Snapdragon-Hackintosh")
     ap.add_argument("--channel", default="stable", choices=("stable", "dev"), help="Default online OTA channel")
     ap.add_argument("--lan-url", default="", help="Optional default HTTPS/LAN update URL")
     ap.add_argument("--unixnu-efi", type=Path, default=None, help="Optional mailbox-enabled UniXNU.efi to bundle")
