@@ -3243,8 +3243,8 @@
  #define X1E_SPMI_CORE_PHYS    0x0C400000ULL
  #define X1E_SPMI_CNFG_PHYS    0x0C42D000ULL
 @@ -80,13 +97,219 @@
- #define X1E_GWDT_REFRESH_PHYS 0x1C840000ULL
- #define X1E_GWDT_CTRL_PHYS    0x1C850000ULL
+ #define X1E_GWDT_CTRL_PHYS    0x1C840000ULL /* WCS/WOR/W_IIDR, matching the X1EGopDisplay watchdog */
+ #define X1E_GWDT_REFRESH_PHYS 0x1C850000ULL /* write 1 to reload */
  
 +#define X1E_GICD_PHYS         0x17000000ULL
 +#define X1E_GICD_SIZE         0x10000u
@@ -5026,7 +5026,7 @@
  		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s)\n", n, missing, abort_why);
  		thread_bind(prev);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -707,21 +2222,244 @@
+@@ -707,22 +2222,244 @@
  		quiesce();
  	}
  
@@ -5268,13 +5268,12 @@
  	__builtin_arm_isb(ISB_SY);
  	x1e_slept_abs = mach_absolute_time() - abs0;
  	rtclock_base_abstime = abs0 - ml_get_hwclock();
--	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-+	/* 必须以 ml_get_max_cpu_number() 为上界，否则 12 核机型迭代到 cpu=12 会触发 cpu_common.c:87 断言崩溃。 */
-+	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
+ 	int max_cpu = ml_get_max_cpu_number();
+ 	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
  		cpu_data_t *c = cpu_datap(cpu);
  		if (c != NULL) {
  			c->cpu_base_timebase = rtclock_base_abstime;
-@@ -730,21 +2468,44 @@
+@@ -730,21 +2467,44 @@
  	commpage_update_timebase();
  	x1e_slept_pending = true;
  
@@ -5325,7 +5324,7 @@
  		}
  	}
  
-@@ -774,9 +2535,34 @@
+@@ -774,9 +2534,34 @@
  		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (reason=%s, polls=%llu)\n",
  		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls);
  	}
@@ -5362,7 +5361,7 @@
  	}
  	x1e_gwdt_start_wake_escort();
  	return reason;
-@@ -816,14 +2602,1235 @@
+@@ -816,14 +2601,1247 @@
  		return 0u;
  	}
  	int n = snprintf(buf, len,
@@ -5913,13 +5912,22 @@
 +			}
 +			/* 临时启用 15 秒 GWDT 硬件兜底，万一异常自动重启免长按电源键 */
 +			bool test_wdt = false;
-+			uint32_t wdt_sv_wcs = 0u, wdt_sv_wor = 0u;
++			uint32_t wdt_sv_wcs = 0u, wdt_sv_wor = 0u, wdt_sv_wor_hi = 0u;
++			bool wdt_rel1 = false;
 +			if (x1e_gwdt_ctrl != NULL && x1e_gwdt_refresh != NULL) {
++				uint32_t iidr = x1e_gwdt_ctrl[0xfccu / 4u];
++				wdt_rel1 = (((iidr >> 16) & 0xfu) == 1u);
 +				wdt_sv_wcs = x1e_gwdt_ctrl[0];
 +				wdt_sv_wor = x1e_gwdt_ctrl[2];
++				if (wdt_rel1) {
++					wdt_sv_wor_hi = x1e_gwdt_ctrl[3];
++				}
 +				x1e_gwdt_ctrl[0] = 0u;
 +				__builtin_arm_dsb(DSB_SY);
 +				x1e_gwdt_ctrl[2] = 19200000u * 15u;
++				if (wdt_rel1) {
++					x1e_gwdt_ctrl[3] = 0u;
++				}
 +				__builtin_arm_dsb(DSB_SY);
 +				x1e_gwdt_ctrl[0] = 1u;
 +				__builtin_arm_dsb(DSB_SY);
@@ -5946,6 +5954,9 @@
 +				x1e_gwdt_ctrl[0] = wdt_sv_wcs & ~1u;
 +				__builtin_arm_dsb(DSB_SY);
 +				x1e_gwdt_ctrl[2] = wdt_sv_wor;
++				if (wdt_rel1) {
++					x1e_gwdt_ctrl[3] = wdt_sv_wor_hi;
++				}
 +				__builtin_arm_dsb(DSB_SY);
 +				if ((wdt_sv_wcs & 1u) != 0u) {
 +					x1e_gwdt_ctrl[0] = wdt_sv_wcs;
@@ -6600,7 +6611,7 @@
  	if (n < 0) {
  		return 0u;
  	}
-@@ -840,8 +3847,8 @@
+@@ -840,8 +3858,8 @@
  	PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));
  	if (x1e_sleep_poll_ms < 10u) {
  		x1e_sleep_poll_ms = 10u;
@@ -6611,7 +6622,7 @@
  	}
  	uint32_t max_s = 0u;
  	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
-@@ -849,13 +3856,58 @@
+@@ -849,13 +3867,58 @@
  	}
  	PE_parse_boot_argn("x1e-sleep-kbd", &x1e_sleep_kbd_wake, sizeof(x1e_sleep_kbd_wake));
  	PE_parse_boot_argn("x1e-sleep-wdt", &x1e_sleep_wdt_en, sizeof(x1e_sleep_wdt_en));
@@ -6672,7 +6683,7 @@
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, x1e_sleep_init);
  
-@@ -871,5 +3923,36 @@
+@@ -871,5 +3934,36 @@
  bool x1e_s2idle_take_wake_utc(unsigned long *secs __unused, unsigned int *usecs __unused) { return false; }
  void x1e_sleep_system_up(void) {}
  size_t x1e_sleep_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
