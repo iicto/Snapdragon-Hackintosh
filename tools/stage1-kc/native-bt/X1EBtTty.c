@@ -15,6 +15,7 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <miscfs/devfs/devfs.h>
+#include <IOKit/IOLib.h>
 #include <string.h>
 
 #define BT_IO_NDELAY 0x0010
@@ -78,11 +79,13 @@ static struct {
     struct bt_termios64 termios;
     uint32_t speed;
 
-    uint8_t rx[X1E_BT_TTY_FIFO_SIZE];
+    // 在 x1e_bt_tty_init() 中通过 IOMallocZero 按 X1E_BT_TTY_FIFO_SIZE 动态分配，
+    // 保持 16 KiB RX/TX 完整容量，同时释放 32 KiB 静态 KC __DATA 槽位避免与 26C60 CDSP/Camera 竞争
+    uint8_t *rx;
     uint32_t rx_head;
     uint32_t rx_len;
 
-    uint8_t tx[X1E_BT_TTY_FIFO_SIZE];
+    uint8_t *tx;
     uint32_t tx_head;
     uint32_t tx_len;
 
@@ -495,6 +498,12 @@ int x1e_bt_tty_init(void (*wake_cb)(void *ctx),
                     void *ctx)
 {
     if (!__atomic_load_n(&g_tty_inited, __ATOMIC_ACQUIRE)) {
+        if (!g_tty.rx)
+            g_tty.rx = (uint8_t *)IOMallocZero(X1E_BT_TTY_FIFO_SIZE);
+        if (!g_tty.tx)
+            g_tty.tx = (uint8_t *)IOMallocZero(X1E_BT_TTY_FIFO_SIZE);
+        if (!g_tty.rx || !g_tty.tx)
+            return ENOMEM;
         g_tty_grp = lck_grp_alloc_init("x1e.bt.tty", LCK_GRP_ATTR_NULL);
         lck_mtx_init(&g_tty_lock, g_tty_grp, LCK_ATTR_NULL);
         __atomic_store_n(&g_tty_inited, true, __ATOMIC_RELEASE);
