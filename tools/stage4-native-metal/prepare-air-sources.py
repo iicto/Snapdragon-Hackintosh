@@ -214,6 +214,8 @@ def cabi_source(text):
 
 
 def bitcode_reader_source(text):
+    if "parse_value_symtab_block" in text:
+        return text
     fn_anchor = "    bool parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err) {"
     sw_anchor = """                    case BLK_FUNCTION:
                         return parse_function_block(saw, sub_end, e);
