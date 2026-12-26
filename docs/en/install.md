@@ -505,7 +505,7 @@ Default boot entries stay in SDR (`x1e-hdr=0`). To opt in to native per-pixel HD
 
 1. Use a separate boot entry in `config/unixnu.toml` that adds `x1e-hdr=1` and omits `x1e-fb-bgra=1` (keep `x1e-dpu-10bit=1`; `x1e-hdr=1` automatically enables `x1e-dpu-fp16-hw=1` unless explicitly overridden, and check `python3 tools/check-bootargs-len.py` stays within 1023 bytes).
 2. **Use a parametric (`para`) TRC ColorSync ICC profile** (such as the factory native profile or standard Display P3). Avoid 1024-entry sampled LUT (`curv`) ICC profiles: ColorSync clamps extended-range `> 1.0` HDR pixels to `1.0` through sampled LUT TRCs before WindowServer scans them out.
-3. Verify live hardware FP16 scanout, per-pixel `VIG_0/1 SSPP_FP16_CSC` headroom scaling, and automatic SDR (`<= 500 nits`) / hardware PQ (`> 505 nits` via `DSPP_0/1 GC` LUT + CTA-861-G HDR InfoFrame SDP + DPCD `0x0344 = 0x51`) handoff:
+3. Verify live hardware FP16 scanout, per-pixel `VIG_0/1 SSPP_FP16_CSC` headroom scaling, and always-on hardware PQ luminance control (`5..993 nits` via VSync-atomic dual-bank `DSPP_0/1 GC` milliNit PQ LUT + CTA-861-G HDR InfoFrame SDP + DPCD `0x0344 = 0x51` / `0x0354 = 993`, with zero runtime `0x00 <-> 0x51` mode-switch flashes):
 
 ```bash
 ioreg -l -w 0 | grep -E '"X1E(Dpu10Bit|EdrScale|PqHdr|EdpSdp)"'

@@ -482,7 +482,7 @@ system_profiler SPDisplaysDataType
 
 1. 在 `config/unixnu.toml` 中新建独立测试启动项，添加 `x1e-hdr=1` 并移除 `x1e-fb-bgra=1`（保留 `x1e-dpu-10bit=1`；`x1e-hdr=1` 会自动启用 `x1e-dpu-fp16-hw=1`，除非显式覆盖；用 `python3 tools/check-bootargs-len.py` 确认启动参数不超过 1023 字节）。
 2. **使用参数化（`para`）TRC 的 ColorSync ICC 描述文件**（例如原生出厂描述文件或系统内置 Display P3）。避免使用 1024 点采样表（`curv`）ICC 描述文件，否则 ColorSync 会在 WindowServer 扫描输出前把超过 `1.0` 的 HDR 高光像素硬截断到 `1.0`。
-3. 检查零拷贝硬件 FP16 扫描输出、`VIG_0/1 SSPP_FP16_CSC` 逐像素 EDR 留白缩放，以及 `<= 500 nit` SDR 与 `> 505 nit` 硬件 PQ（`DSPP_0/1 GC` PQ LUT + CTA-861-G HDR InfoFrame SDP + DPCD `0x0344 = 0x51`）自动切换：
+3. 检查零拷贝硬件 FP16 扫描输出、`VIG_0/1 SSPP_FP16_CSC` 逐像素 EDR 留白缩放，以及全程常驻硬件 PQ 亮度控制（`5..993 nit` 经 VSync 原子翻页的双缓冲 `DSPP_0/1 GC` milliNit PQ LUT + CTA-861-G HDR InfoFrame SDP + DPCD `0x0344 = 0x51` / `0x0354 = 993`，运行中零 `0x00 <-> 0x51` 切模式闪烁）：
 
 ```bash
 ioreg -l -w 0 | grep -E '"X1E(Dpu10Bit|EdrScale|PqHdr|EdpSdp)"'

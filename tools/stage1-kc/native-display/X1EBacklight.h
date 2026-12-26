@@ -18,10 +18,7 @@
  */
 #pragma once
 
-#ifdef X1E_BACKLIGHT_HOST_TEST
-#include <stddef.h>
-#include <stdint.h>
-#else
+#ifndef X1E_BACKLIGHT_HOST_TEST
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
@@ -35,9 +32,12 @@ extern int x1eEdpSetRaw(uint16_t raw, bool saveForWake);
 extern void x1eEdpEnsureInited(uint16_t *outRaw, uint16_t *outMaxRaw);
 extern int x1eEdpSetNits(uint16_t nits);
 extern bool x1eEdpHdrNitsModeActive();
-extern int x1eEdpSetPqHdrNits(uint16_t nits, bool manualPin);
+extern int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrRaw);
 extern bool x1eEdpPqActive();
 extern bool x1eEdpPqManualPinned();
+#else
+#include <stddef.h>
+#include <stdint.h>
 #endif
 
 namespace x1e_bl {
@@ -47,7 +47,26 @@ static constexpr uint32_t kMinNitsDefault = 5u;
 static constexpr uint32_t kMidNitsDefault = 140u;
 static constexpr uint32_t kMaxNitsDefault = 500u;
 static constexpr uint32_t kRawFloor       = 20u;     // ~1% of 2047 (~5 nits on OLED)
-static constexpr uint32_t kMinIntervalMs  = 33u;     // <= ~30 DPCD AUX writes/sec
+static constexpr uint32_t kMinIntervalMs   = 33u;    // <= ~30 DPCD AUX writes/sec in SDR mode
+static constexpr uint32_t kPqMinIntervalMs = 16u;    // ~60 Hz VSync-atomic DSPP GC LUT updates in Always-On PQ mode
+static constexpr uint32_t kPqDeadbandMilliNits = 50u; // ignore sub-0.05 nit jitter
+
+// Always-On Hardware PQ target luminance (milliNits) for Stage 3 x1e-hdr=1:
+//   - Avoids runtime DPCD 0x0344 (0x00 <-> 0x51) TCON EOTF switching, which cannot be
+//     frame-locked to DPU VSync and causes a 1-frame flash whenever the threshold is crossed.
+//   - Maps all 16 macOS CoreBrightness notches (5..667 nits) and EDR headroom (667..993 nits)
+//     smoothly and continuously through the dual-bank 10-bit DSPP_GC ST 2084 PQ LUT.
+static inline uint32_t targetMilliNitsForPq(uint64_t nitsQ16, uint32_t minNits, uint32_t maxNits)
+{
+    if (nitsQ16 == 0ULL)
+        return 0u;
+    uint64_t m = (nitsQ16 * 1000ULL + 32768ULL) >> 16;
+    const uint64_t lo = static_cast<uint64_t>(minNits) * 1000ULL;
+    const uint64_t hi = static_cast<uint64_t>(maxNits) * 1000ULL;
+    if (m < lo) m = lo;
+    if (m > hi) m = hi;
+    return static_cast<uint32_t>(m);
+}
 
 static constexpr size_t   kSwapRecordSize        = 0x6e0u;
 static constexpr size_t   kSwapBrightnessPresent = 0x354u;
@@ -166,7 +185,6 @@ static inline bool putDict(OSDictionary *d, const char *k, OSDictionary *sub)
 } // namespace x1e_bl
 
 #ifndef X1E_BACKLIGHT_HOST_TEST
-
 class X1EBacklight : public IOService {
     OSDeclareDefaultStructors(X1EBacklight)
 public:
@@ -323,10 +341,23 @@ public:
             IOLockUnlock(fLock);
             return kIOReturnSuccess;
         }
-        if (!fPending && !fArmed && level == fShownLevel) {
-            fUnchanged++;
-            IOLockUnlock(fLock);
-            return kIOReturnSuccess;
+        const bool pqMode = (fMaxNits > x1e_bl::kMaxNitsDefault);
+        if (!fPending && !fArmed) {
+            if (pqMode) {
+                const uint32_t reqMilli = x1e_bl::targetMilliNitsForPq(nitsQ16, fMinNits, fMaxNits);
+                const uint32_t diff = (reqMilli > fShownMilliNits)
+                    ? (reqMilli - fShownMilliNits) : (fShownMilliNits - reqMilli);
+                const bool pqActive = x1eEdpPqActive();
+                if (diff < x1e_bl::kPqDeadbandMilliNits && pqActive == (reqMilli > 0u)) {
+                    fUnchanged++;
+                    IOLockUnlock(fLock);
+                    return kIOReturnSuccess;
+                }
+            } else if (level == fShownLevel) {
+                fUnchanged++;
+                IOLockUnlock(fLock);
+                return kIOReturnSuccess;
+            }
         }
         if (fPending) fCoalesced++;
         fPending = true;
@@ -338,8 +369,9 @@ public:
         uint64_t last = fLastApply;
         IOLockUnlock(fLock);
         if (arm && fTimer) {
+            const uint32_t ms = (pqMode && x1eEdpPqActive()) ? x1e_bl::kPqMinIntervalMs : x1e_bl::kMinIntervalMs;
             uint64_t now = mach_absolute_time(), interval = 0;
-            clock_interval_to_absolutetime_interval(x1e_bl::kMinIntervalMs, kMillisecondScale, &interval);
+            clock_interval_to_absolutetime_interval(ms, kMillisecondScale, &interval);
             fTimer->wakeAtTime((last && last + interval > now) ? (last + interval) : now);
         }
         return kIOReturnSuccess;
@@ -371,11 +403,12 @@ public:
             fDisplayOff = true;
             fPending = false;
             fArmed = false;
+            fShownMilliNits = 0u;
             IOLockUnlock(fLock);
             if (fTimer)
                 fTimer->cancelTimeout();
             if (x1eEdpPqActive())
-                (void)x1eEdpSetPqHdrNits(0u, false);
+                (void)x1eEdpSetPqHdrMilliNits(0u, false, -1);
             return;
         }
         fDisplayOff = false;
@@ -386,7 +419,20 @@ public:
             fLevel = 1024u;
             fShownLevel = 1024u;
         }
+        bool armWakePq = false;
+        if (fMaxNits > x1e_bl::kMaxNitsDefault && !fStopped && !x1eEdpPqManualPinned()) {
+            const uint64_t wakeNits = (fLastNitsQ16 > 0ULL)
+                ? fLastNitsQ16 : ((uint64_t)x1e_bl::kMidNitsDefault << 16);
+            fPending = true;
+            fPendingLevel = fLevel;
+            fPendingNits = wakeNits;
+            fPendingSource = kSourceSwap;
+            armWakePq = !fArmed;
+            fArmed = true;
+        }
         IOLockUnlock(fLock);
+        if (armWakePq && fTimer)
+            fTimer->wakeAtTime(mach_absolute_time());
         publish();
     }
 
@@ -406,24 +452,22 @@ private:
         IOLockUnlock(fLock);
 
         int rc = 0;
+        uint32_t appliedMilliNits = 0u;
+        const bool pqMode = (fMaxNits > x1e_bl::kMaxNitsDefault);
         if (x1eEdpPqManualPinned()) {
             rc = 0; // Manual debug.x1e_edp_pq_nits pin active
-        } else if (fMaxNits > x1e_bl::kMaxNitsDefault) {
-            // Stage 3 auto-PQ handoff (x1e-hdr=1):
-            //   <= 500 nits: native SDR gamma-2.2 (DPCD 0x0722 full 0..2047 range)
-            //   > 505 nits (hysteresis exit < 485): DSPP_0/1 GC Gamma-2.2->PQ LUT + GEN1 HDR InfoFrame + 0x51
-            uint32_t targetNits = (uint32_t)((nits + 0x8000ULL) >> 16);
-            if (targetNits < fMinNits && nits > 0) targetNits = fMinNits;
-            if (targetNits > fMaxNits) targetNits = fMaxNits;
-            const bool pqNow = x1eEdpPqActive();
-            const bool wantPq = (targetNits > 505u) || (pqNow && targetNits >= 485u);
-            if (wantPq) {
-                rc = x1eEdpSetPqHdrNits((uint16_t)targetNits, false);
+        } else if (pqMode) {
+            // Stage 3 Always-On Hardware PQ mode (x1e-hdr=1):
+            //   - Enters DPCD 0x0344 = 0x51 + GEN1 HDR InfoFrame once on boot/wake.
+            //   - All brightness & EDR luminance updates (5..993 nits) happen purely via
+            //     VSync-atomic dual-bank 10-bit DSPP_GC ST 2084 PQ LUT swaps (zero mode-switch flash).
+            appliedMilliNits = x1e_bl::targetMilliNitsForPq(nits, fMinNits, fMaxNits);
+            if (appliedMilliNits > 0u) {
+                rc = x1eEdpSetPqHdrMilliNits(appliedMilliNits, false, -1);
+            } else if (x1eEdpPqActive()) {
+                rc = x1eEdpSetPqHdrMilliNits(0u, false, 0);
             } else {
-                if (pqNow)
-                    (void)x1eEdpSetPqHdrNits(0u, false);
-                uint32_t sdrRaw = x1e_bl::nitsQ16ToLevel(nits, x1e_bl::kMaxNitsDefault, fFloor, fMaxRaw);
-                rc = x1eEdpSetRaw((uint16_t)sdrRaw, true);
+                rc = x1eEdpSetRaw(0u, true);
             }
         } else if (x1eEdpHdrNitsModeActive()) {
             uint32_t targetNits = (uint32_t)((nits + 0x8000ULL) >> 16);
@@ -439,6 +483,7 @@ private:
         if (rc == 0) {
             fLevel = level;
             fShownLevel = level;
+            fShownMilliNits = appliedMilliNits;
             fLastNitsQ16 = nits;
             fApplied++;
         } else {
@@ -456,8 +501,9 @@ private:
         }
         publish();
         if (again && fTimer) {
+            const uint32_t ms = (pqMode && x1eEdpPqActive()) ? x1e_bl::kPqMinIntervalMs : x1e_bl::kMinIntervalMs;
             uint64_t interval = 0;
-            clock_interval_to_absolutetime_interval(x1e_bl::kMinIntervalMs, kMillisecondScale, &interval);
+            clock_interval_to_absolutetime_interval(ms, kMillisecondScale, &interval);
             fTimer->wakeAtTime(fLastApply + interval);
         }
     }
@@ -517,7 +563,7 @@ private:
     IOLock *fLock = nullptr;
     IOWorkLoop *fWorkLoop = nullptr;
     IOTimerEventSource *fTimer = nullptr;
-    uint32_t fFloor = 20u, fMaxRaw = 2047u, fLevel = 1024u, fShownLevel = 1024u;
+    uint32_t fFloor = 20u, fMaxRaw = 2047u, fLevel = 1024u, fShownLevel = 1024u, fShownMilliNits = 0u;
     uint32_t fMinNits = 5u, fMaxNits = 500u;
     uint64_t fMinQ16 = 5ULL << 16;
     bool fPending = false, fArmed = false, fStopped = false, fDisplayOff = false;
@@ -529,4 +575,4 @@ private:
 };
 
 OSDefineMetaClassAndStructors(X1EBacklight, IOService)
-#endif // !X1E_BACKLIGHT_HOST_TEST
+#endif // X1E_BACKLIGHT_HOST_TEST

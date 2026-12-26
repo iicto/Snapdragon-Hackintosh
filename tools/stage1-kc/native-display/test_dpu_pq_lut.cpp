@@ -22,14 +22,18 @@ int main()
 {
     using namespace x1e_pq_lut;
 
-    // 1. Accuracy & monotonicity across all 1024 codes and multiple target nits
-    const uint32_t peaks[] = { 100u, 200u, 400u, 500u, 600u, 750u, 993u, 10000u };
+    // 1. Accuracy & monotonicity across all 1024 codes from 5.000 nits to 10000 nits (milliNits)
+    const uint32_t peakMilliNits[] = {
+        5000u, 9702u, 15450u, 30000u, 100000u, 140000u, 347373u,
+        429050u, 500000u, 533480u, 667000u, 800000u, 993000u, 10000000u
+    };
     int worstErr = 0;
-    for (uint32_t peak : peaks) {
+    uint16_t prevTop = 0u;
+    for (uint32_t pm : peakMilliNits) {
         uint16_t prev = 0u;
         for (uint32_t k = 0u; k < 1024u; ++k) {
-            const uint16_t got = gammaToPqCode10(k, peak, 220u);
-            const double y = (static_cast<double>(peak) / 10000.0) *
+            const uint16_t got = gammaToPqCode10MilliNits(k, pm, 220u);
+            const double y = (static_cast<double>(pm) / 10000000.0) *
                              pow(static_cast<double>(k) / 1023.0, 2.2);
             const int exact = static_cast<int>(llround(exactPqInv(y) * 1023.0));
             const int err = abs(static_cast<int>(got) - exact);
@@ -38,10 +42,16 @@ int main()
             assert(err <= 1);
             prev = got;
         }
-        assert(gammaToPqCode10(0u, peak, 220u) == 0u);
+        assert(gammaToPqCode10MilliNits(0u, pm, 220u) == 0u);
+        const uint16_t top = gammaToPqCode10MilliNits(1023u, pm, 220u);
+        assert(top > prevTop); // strictly increasing across all 16 notches + HDR peak
+        prevTop = top;
     }
-    printf("Accuracy verified: worst error = %d LSB across all 1024 codes (100..10000 nits)\n", worstErr);
-    printf("Sample @993 nits: k=0->%u k=16->%u k=128->%u k=512->%u k=1023->%u\n",
+    assert(gammaToPqCode10(1023u, 993u, 220u) == gammaToPqCode10MilliNits(1023u, 993000u, 220u));
+    printf("Accuracy verified: worst error = %d LSB across all 1024 codes (5..10000 nits, milliNit precision)\n", worstErr);
+    printf("Sample @5 nits: k=1023->%u | @140 nits: k=1023->%u | @667 nits: k=1023->%u | @993 nits: k=0->%u k=16->%u k=128->%u k=512->%u k=1023->%u\n",
+           gammaToPqCode10MilliNits(1023, 5000), gammaToPqCode10MilliNits(1023, 140000),
+           gammaToPqCode10MilliNits(1023, 667000),
            gammaToPqCode10(0, 993), gammaToPqCode10(16, 993),
            gammaToPqCode10(128, 993), gammaToPqCode10(512, 993),
            gammaToPqCode10(1023, 993));

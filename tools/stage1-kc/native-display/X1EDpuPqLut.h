@@ -53,6 +53,8 @@ static constexpr uint32_t kCtlFlushDsppBit  = (1u << 29);
 static constexpr int32_t  kLog2_1023_Q16    = 655268;
 // log2(10000) in Q16.16 = 13.28771238 * 65536 = 870823
 static constexpr int32_t  kLog2_10000_Q16   = 870823;
+// log2(10000000) in Q16.16 = 23.25349666 * 65536 = 1523941 (10000 nits in milliNits)
+static constexpr int32_t  kLog2_10M_Q16     = 1523941;
 // log2 domain for kPqInvLog2Lut: [-28.0, 0.0] in Q16.16
 static constexpr int32_t  kPqLogMinQ16      = -28 * 65536;
 static constexpr int32_t  kPqLogSpanQ16     =  28 * 65536;
@@ -128,19 +130,21 @@ static inline int32_t log2Q16(uint32_t v)
 }
 
 // Evaluate Gamma-to-SMPTE ST 2084 PQ 10-bit code for input k in [0..1023].
-// peakNits: optical luminance at k=1023 (cd/m^2, e.g. 500..993, or 10000 for full-scale).
+// peakMilliNits: optical luminance at k=1023 in milliNits (1..10000000, e.g. 5000..993000).
 // gammaX100: input display gamma * 100 (default 220 = gamma 2.20).
-static inline uint16_t gammaToPqCode10(uint32_t k, uint32_t peakNits, uint32_t gammaX100 = 220u)
+static inline uint16_t gammaToPqCode10MilliNits(uint32_t k, uint32_t peakMilliNits, uint32_t gammaX100 = 220u)
 {
-    if (k == 0u || peakNits == 0u)
+    if (k == 0u || peakMilliNits == 0u)
         return 0u;
     if (k > 1023u)
         k = 1023u;
+    if (peakMilliNits > 10000000u)
+        peakMilliNits = 10000000u;
 
     // log2(k / 1023) in Q16.16 (<= 0)
     const int64_t logK    = static_cast<int64_t>(log2Q16(k)) - static_cast<int64_t>(kLog2_1023_Q16);
-    // log2(peakNits / 10000) in Q16.16
-    const int64_t logPeak = static_cast<int64_t>(log2Q16(peakNits)) - static_cast<int64_t>(kLog2_10000_Q16);
+    // log2(peakMilliNits / 10000000) in Q16.16
+    const int64_t logPeak = static_cast<int64_t>(log2Q16(peakMilliNits)) - static_cast<int64_t>(kLog2_10M_Q16);
     // x = log2(Y) in Q16.16
     const int64_t xQ16    = logPeak + (logK * static_cast<int64_t>(gammaX100)) / 100LL;
 
@@ -164,14 +168,21 @@ static inline uint16_t gammaToPqCode10(uint32_t k, uint32_t peakNits, uint32_t g
     return static_cast<uint16_t>(code > 1023u ? 1023u : code);
 }
 
+static inline uint16_t gammaToPqCode10(uint32_t k, uint32_t peakNits, uint32_t gammaX100 = 220u)
+{
+    if (peakNits > 10000u)
+        peakNits = 10000u;
+    return gammaToPqCode10MilliNits(k, peakNits * 1000u, gammaX100);
+}
+
 // Program both DSPP_0 and DSPP_1 GC 10-bit LUTs and atomically flush via CTL_0.
-// peakNits == 0 disables/bypasses GC (restores SDR passthrough).
+// peakMilliNits == 0 disables/bypasses GC (restores SDR passthrough).
 template <typename ReadFn, typename WriteFn>
-static inline void applyDsppPqLut(ReadFn readMdp, WriteFn writeMdp,
-                                  uint32_t peakNits, uint32_t gammaX100 = 220u)
+static inline void applyDsppPqLutMilliNits(ReadFn readMdp, WriteFn writeMdp,
+                                           uint32_t peakMilliNits, uint32_t gammaX100 = 220u)
 {
     const uint32_t gcBases[2] = { kDspp0GcOff, kDspp1GcOff };
-    if (peakNits == 0u) {
+    if (peakMilliNits == 0u) {
         for (unsigned i = 0u; i < 2u; ++i)
             writeMdp(gcBases[i] + kGcOpModeOff, 0u);
     } else {
@@ -181,8 +192,8 @@ static inline void applyDsppPqLut(ReadFn readMdp, WriteFn writeMdp,
             writeMdp(base + kGcC1IndexOff, 0u);
             writeMdp(base + kGcC2IndexOff, 0u);
             for (uint32_t pair = 0u; pair < kGcLutPairs; ++pair) {
-                const uint32_t even = gammaToPqCode10(pair * 2u,      peakNits, gammaX100);
-                const uint32_t odd  = gammaToPqCode10(pair * 2u + 1u, peakNits, gammaX100);
+                const uint32_t even = gammaToPqCode10MilliNits(pair * 2u,      peakMilliNits, gammaX100);
+                const uint32_t odd  = gammaToPqCode10MilliNits(pair * 2u + 1u, peakMilliNits, gammaX100);
                 const uint32_t packed = (even & 0x3FFu) | ((odd & 0x3FFu) << 16);
                 writeMdp(base + kGcC0Off, packed);
                 writeMdp(base + kGcC1Off, packed);
@@ -197,6 +208,15 @@ static inline void applyDsppPqLut(ReadFn readMdp, WriteFn writeMdp,
     writeMdp(kCtl0Off + kCtlDspp0FlushOff, readMdp(kCtl0Off + kCtlDspp0FlushOff) | kDsppGcFlushBit);
     writeMdp(kCtl0Off + kCtlDspp1FlushOff, readMdp(kCtl0Off + kCtlDspp1FlushOff) | kDsppGcFlushBit);
     writeMdp(kCtl0Off + kCtlFlushOff,      readMdp(kCtl0Off + kCtlFlushOff)      | kCtlFlushDsppBit);
+}
+
+template <typename ReadFn, typename WriteFn>
+static inline void applyDsppPqLut(ReadFn readMdp, WriteFn writeMdp,
+                                  uint32_t peakNits, uint32_t gammaX100 = 220u)
+{
+    if (peakNits > 10000u)
+        peakNits = 10000u;
+    applyDsppPqLutMilliNits(readMdp, writeMdp, peakNits * 1000u, gammaX100);
 }
 
 } // namespace x1e_pq_lut
