@@ -33,6 +33,11 @@
 
 extern int x1eEdpSetRaw(uint16_t raw, bool saveForWake);
 extern void x1eEdpEnsureInited(uint16_t *outRaw, uint16_t *outMaxRaw);
+extern int x1eEdpSetNits(uint16_t nits);
+extern bool x1eEdpHdrNitsModeActive();
+extern int x1eEdpSetPqHdrNits(uint16_t nits, bool manualPin);
+extern bool x1eEdpPqActive();
+extern bool x1eEdpPqManualPinned();
 #endif
 
 namespace x1e_bl {
@@ -189,6 +194,8 @@ public:
         return b;
     }
 
+    uint32_t maxNits() const { return fMaxNits; }
+
     bool configure(uint16_t curRaw, uint16_t maxRaw)
     {
         fMaxRaw = maxRaw;
@@ -196,7 +203,9 @@ public:
         fLevel = (curRaw <= maxRaw) ? curRaw : (maxRaw / 2u);
         fShownLevel = fLevel;
         fMinNits = x1e_bl::kMinNitsDefault;
-        fMaxNits = x1e_bl::kMaxNitsDefault;
+        uint32_t hdrEn = 0;
+        PE_parse_boot_argn("x1e-hdr", &hdrEn, sizeof(hdrEn));
+        fMaxNits = hdrEn ? 993u : x1e_bl::kMaxNitsDefault;
         fMinQ16 = (uint64_t)fMinNits << 16;
         uint64_t floorQ16 = x1e_bl::levelToNitsQ16(fFloor, fMaxNits, fMaxRaw);
         if (floorQ16 > fMinQ16) fMinQ16 = floorQ16;
@@ -219,7 +228,34 @@ public:
         setProperty("backlight-control", kOSBooleanTrue);
         setProperty("LminProduct", (unsigned long long)fMinQ16, 32);
         setProperty("LmidProduct", (unsigned long long)mid, 32);
-        setProperty("LmaxProduct", (unsigned long long)top, 32);
+        if (fMaxNits > x1e_bl::kMaxNitsDefault) {
+            // BrightnessControl BCAppleBacklightBrtControl::initWithService: expects OSData
+            // (little-endian 16.16 IOFixed: 4B for LmaxProduct/edr-max-nits/user-accessible-max-nits/
+            // EDRPotentialHeadroom, 8B for EDRReferenceHeadroom) for XDR EDR headroom activation.
+            auto setFixedData4 = [this](const char *key, uint32_t q16) {
+                if (OSData *d = OSData::withBytes(&q16, sizeof(q16))) {
+                    setProperty(key, d);
+                    d->release();
+                }
+            };
+            auto setFixedData8 = [this](const char *key, uint32_t q16) {
+                uint64_t v = (uint64_t)q16;
+                if (OSData *d = OSData::withBytes(&v, sizeof(v))) {
+                    setProperty(key, d);
+                    d->release();
+                }
+            };
+            const uint32_t potQ16 = 16u << 16; // 16.0x max potential headroom
+            const uint32_t refQ16 = (uint32_t)(((uint64_t)fMaxNits << 16) / 100ULL); // 9.93x @ 100-nit ref white
+            const uint32_t sdrMaxQ16 = (uint32_t)x1e_bl::kMaxNitsDefault << 16;      // 500.0 nits SDR slider cap
+            setFixedData4("LmaxProduct", (uint32_t)top);
+            setFixedData4("EDRPotentialHeadroom", potQ16);
+            setFixedData8("EDRReferenceHeadroom", refQ16);
+            setFixedData4("edr-max-nits", (uint32_t)top);
+            setFixedData4("user-accessible-max-nits", sdrMaxQ16);
+        } else {
+            setProperty("LmaxProduct", (unsigned long long)top, 32);
+        }
         publish();
         return true;
     }
@@ -338,6 +374,8 @@ public:
             IOLockUnlock(fLock);
             if (fTimer)
                 fTimer->cancelTimeout();
+            if (x1eEdpPqActive())
+                (void)x1eEdpSetPqHdrNits(0u, false);
             return;
         }
         fDisplayOff = false;
@@ -367,7 +405,34 @@ private:
         fPending = false;
         IOLockUnlock(fLock);
 
-        int rc = x1eEdpSetRaw((uint16_t)level, true);
+        int rc = 0;
+        if (x1eEdpPqManualPinned()) {
+            rc = 0; // Manual debug.x1e_edp_pq_nits pin active
+        } else if (fMaxNits > x1e_bl::kMaxNitsDefault) {
+            // Stage 3 auto-PQ handoff (x1e-hdr=1):
+            //   <= 500 nits: native SDR gamma-2.2 (DPCD 0x0722 full 0..2047 range)
+            //   > 505 nits (hysteresis exit < 485): DSPP_0/1 GC Gamma-2.2->PQ LUT + GEN1 HDR InfoFrame + 0x51
+            uint32_t targetNits = (uint32_t)((nits + 0x8000ULL) >> 16);
+            if (targetNits < fMinNits && nits > 0) targetNits = fMinNits;
+            if (targetNits > fMaxNits) targetNits = fMaxNits;
+            const bool pqNow = x1eEdpPqActive();
+            const bool wantPq = (targetNits > 505u) || (pqNow && targetNits >= 485u);
+            if (wantPq) {
+                rc = x1eEdpSetPqHdrNits((uint16_t)targetNits, false);
+            } else {
+                if (pqNow)
+                    (void)x1eEdpSetPqHdrNits(0u, false);
+                uint32_t sdrRaw = x1e_bl::nitsQ16ToLevel(nits, x1e_bl::kMaxNitsDefault, fFloor, fMaxRaw);
+                rc = x1eEdpSetRaw((uint16_t)sdrRaw, true);
+            }
+        } else if (x1eEdpHdrNitsModeActive()) {
+            uint32_t targetNits = (uint32_t)((nits + 0x8000ULL) >> 16);
+            if (targetNits < fMinNits && nits > 0) targetNits = fMinNits;
+            if (targetNits > fMaxNits) targetNits = fMaxNits;
+            rc = x1eEdpSetNits((uint16_t)targetNits);
+        } else {
+            rc = x1eEdpSetRaw((uint16_t)level, true);
+        }
 
         IOLockLock(fLock);
         fLastApply = mach_absolute_time();

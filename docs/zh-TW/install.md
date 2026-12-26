@@ -476,6 +476,21 @@ system_profiler SPDisplaysDataType
 
 螢幕亮著時短按電源鍵，系統會先鎖定再關閉顯示；螢幕熄滅時短按電源鍵會點亮顯示並取消正在等待的睡眠。驅動程式不處理長按，長按仍由硬體直接斷電。喚醒後需要先放開電源鍵，再次短按才會生效。
 
+### 選配：內建 OLED 原生 HDR / XDR EDR（`x1e-hdr=1`）
+
+預設開機項維持 SDR 行為（`x1e-hdr=0`）。若要在內建三星 OLED（`ATNA45DC02-0`，峰值 993 nit）啟用逐像素原生 HDR / EDR：
+
+1. 在 `config/unixnu.toml` 新增獨立測試開機項，加入 `x1e-hdr=1` 並移除 `x1e-fb-bgra=1`（保留 `x1e-dpu-10bit=1`；`x1e-hdr=1` 會自動啟用 `x1e-dpu-fp16-hw=1`，除非明確覆寫；並執行 `python3 tools/check-bootargs-len.py` 確認參數長度不超過 1023 位元組）。
+2. **使用參數化（`para`）TRC 的 ColorSync ICC 描述檔**（例如原廠原生描述檔或系統內建 Display P3）。請避免使用 1024 點查表（`curv`）ICC 描述檔，否則 ColorSync 會在 WindowServer 掃描輸出前將大於 `1.0` 的 HDR 高光像素截斷為 `1.0`。
+3. 驗證零拷貝硬體 FP16 掃描輸出、`VIG_0/1 SSPP_FP16_CSC` 逐像素 EDR 餘裕縮放，以及 `<= 500 nit` SDR 與 `> 505 nit` 硬體 PQ（`DSPP_0/1 GC` PQ LUT + CTA-861-G HDR InfoFrame SDP + DPCD `0x0344 = 0x51`）自動切換：
+
+```bash
+ioreg -l -w 0 | grep -E '"X1E(Dpu10Bit|EdrScale|PqHdr|EdpSdp)"'
+sysctl debug.x1e_dpu_fp16_hw debug.x1e_edr_gamma debug.x1e_edp_pq_nits
+```
+
+隨時可在開機選單切回不含 `x1e-hdr=1` 的預設項目退回 SDR。
+
 ## 9. 還原與疑難排解
 
 - **Metal 著色器 / Clang PCM 快取排錯**：沙盒瀏覽器會將編譯後的 MSL/IR3 著色器持久化至 `<應用程式快取>/com.apple.metal/x1e-nmv2-v1/`，並唯讀復用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查快取問題，可設定 `NATIVE_METAL_DISABLE_RO_PCM=1` 關閉唯讀共享 PCM，或設定 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 停用磁碟著色器快取。
