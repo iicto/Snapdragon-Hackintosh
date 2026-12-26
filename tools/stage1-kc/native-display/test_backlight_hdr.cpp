@@ -60,10 +60,41 @@ static void testUniform16NotchesAndHdrPeak()
     CHECK(cPeak - c16 >= 40u);
 }
 
+static void testSleepWakeAndDesyncRecovery()
+{
+    using x1e_pq_lut::PqUpdateAction;
+    using x1e_pq_lut::decidePqUpdate;
+
+    // 1. Initial boot entry: activeMilliNits == 0 -> full TCON 0x51 + HDR SDP enter
+    CHECK(decidePqUpdate(429048u, false, 0u, 0x00u, false) == PqUpdateAction::kFullEnterPq);
+
+    // 2. Normal steady-state brightness ramp: active & ctrl == 0x51 -> pure LUT swap
+    CHECK(decidePqUpdate(533477u, false, 429048u, 0x51u, false) == PqUpdateAction::kSteadyLutOnly);
+
+    // 3. Clamshell sleep exit always runs even when displayOff == true
+    CHECK(decidePqUpdate(0u, true, 429048u, 0x51u, false) == PqUpdateAction::kExitPq);
+    CHECK(decidePqUpdate(0u, false, 429048u, 0x51u, false) == PqUpdateAction::kExitPq);
+
+    // 4. Clamshell sleep race: stale in-flight apply() arriving after displayOff=true MUST skip
+    //    (prevents re-enabling DSPP_GC PQ LUT or clobbering activeMilliNits after 0x0344=0x00)
+    CHECK(decidePqUpdate(429048u, true, 0u, 0x00u, false) == PqUpdateAction::kSkipOff);
+    CHECK(decidePqUpdate(429048u, true, 429048u, 0x51u, false) == PqUpdateAction::kSkipOff);
+
+    // 5. Clamshell wake: forceReinit=true ALWAYS forces full 0x51 + HDR SDP re-entry
+    //    even if cached activeMilliNits/ctrl appeared active
+    CHECK(decidePqUpdate(429048u, false, 429048u, 0x51u, true) == PqUpdateAction::kFullEnterPq);
+    CHECK(decidePqUpdate(429048u, false, 0u, 0x00u, true) == PqUpdateAction::kFullEnterPq);
+
+    // 6. Desynced TCON recovery: activeMilliNits != 0 but ctrl != 0x51 -> self-heals via full enter
+    CHECK(decidePqUpdate(429048u, false, 429048u, 0x00u, false) == PqUpdateAction::kFullEnterPq);
+    CHECK(decidePqUpdate(429048u, false, 429048u, 0x10u, false) == PqUpdateAction::kFullEnterPq);
+}
+
 int main()
 {
     testTargetMilliNitsForPq();
     testUniform16NotchesAndHdrPeak();
+    testSleepWakeAndDesyncRecovery();
     if (gFailures != 0) {
         std::fprintf(stderr, "test_backlight_hdr: %d failure(s)\n", gFailures);
         return 1;

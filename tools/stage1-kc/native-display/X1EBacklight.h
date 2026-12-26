@@ -32,7 +32,8 @@ extern int x1eEdpSetRaw(uint16_t raw, bool saveForWake);
 extern void x1eEdpEnsureInited(uint16_t *outRaw, uint16_t *outMaxRaw);
 extern int x1eEdpSetNits(uint16_t nits);
 extern bool x1eEdpHdrNitsModeActive();
-extern int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrRaw);
+extern int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrRaw, bool forceReinit = false);
+extern void x1eEdpSetDisplayOff(bool off);
 extern bool x1eEdpPqActive();
 extern bool x1eEdpPqManualPinned();
 #else
@@ -348,7 +349,7 @@ public:
                 const uint32_t diff = (reqMilli > fShownMilliNits)
                     ? (reqMilli - fShownMilliNits) : (fShownMilliNits - reqMilli);
                 const bool pqActive = x1eEdpPqActive();
-                if (diff < x1e_bl::kPqDeadbandMilliNits && pqActive == (reqMilli > 0u)) {
+                if (!fWakeForcePq && diff < x1e_bl::kPqDeadbandMilliNits && pqActive == (reqMilli > 0u)) {
                     fUnchanged++;
                     IOLockUnlock(fLock);
                     return kIOReturnSuccess;
@@ -404,14 +405,21 @@ public:
             fPending = false;
             fArmed = false;
             fShownMilliNits = 0u;
+            fWakeForcePq = false;
+            const bool pqConfigured = (fMaxNits > x1e_bl::kMaxNitsDefault);
             IOLockUnlock(fLock);
+            x1eEdpSetDisplayOff(true);
             if (fTimer)
                 fTimer->cancelTimeout();
-            if (x1eEdpPqActive())
-                (void)x1eEdpSetPqHdrMilliNits(0u, false, -1);
+            if (pqConfigured || x1eEdpPqActive())
+                (void)x1eEdpSetPqHdrMilliNits(0u, false, -1, false);
             return;
         }
+        IOLockUnlock(fLock);
+        x1eEdpSetDisplayOff(false);
+        IOLockLock(fLock);
         fDisplayOff = false;
+        fShownMilliNits = 0u;
         if (wakeRaw > 0u) {
             fLevel = wakeRaw;
             fShownLevel = wakeRaw;
@@ -423,6 +431,7 @@ public:
         if (fMaxNits > x1e_bl::kMaxNitsDefault && !fStopped && !x1eEdpPqManualPinned()) {
             const uint64_t wakeNits = (fLastNitsQ16 > 0ULL)
                 ? fLastNitsQ16 : ((uint64_t)x1e_bl::kMidNitsDefault << 16);
+            fWakeForcePq = true;
             fPending = true;
             fPendingLevel = fLevel;
             fPendingNits = wakeNits;
@@ -440,7 +449,8 @@ private:
     void apply(IOTimerEventSource *)
     {
         IOLockLock(fLock);
-        if (!fPending || fStopped) {
+        if (!fPending || fStopped || fDisplayOff) {
+            fPending = false;
             fArmed = false;
             IOLockUnlock(fLock);
             return;
@@ -448,6 +458,7 @@ private:
         uint32_t level = fPendingLevel;
         uint64_t nits = fPendingNits;
         Source src = fPendingSource;
+        const bool forceReinit = fWakeForcePq;
         fPending = false;
         IOLockUnlock(fLock);
 
@@ -458,14 +469,14 @@ private:
             rc = 0; // Manual debug.x1e_edp_pq_nits pin active
         } else if (pqMode) {
             // Stage 3 Always-On Hardware PQ mode (x1e-hdr=1):
-            //   - Enters DPCD 0x0344 = 0x51 + GEN1 HDR InfoFrame once on boot/wake.
+            //   - Enters DPCD 0x0344 = 0x51 + GEN1 HDR InfoFrame once on boot/wake (forced on wake).
             //   - All brightness & EDR luminance updates (5..993 nits) happen purely via
             //     VSync-atomic dual-bank 10-bit DSPP_GC ST 2084 PQ LUT swaps (zero mode-switch flash).
             appliedMilliNits = x1e_bl::targetMilliNitsForPq(nits, fMinNits, fMaxNits);
             if (appliedMilliNits > 0u) {
-                rc = x1eEdpSetPqHdrMilliNits(appliedMilliNits, false, -1);
+                rc = x1eEdpSetPqHdrMilliNits(appliedMilliNits, false, -1, forceReinit);
             } else if (x1eEdpPqActive()) {
-                rc = x1eEdpSetPqHdrMilliNits(0u, false, 0);
+                rc = x1eEdpSetPqHdrMilliNits(0u, false, 0, false);
             } else {
                 rc = x1eEdpSetRaw(0u, true);
             }
@@ -481,13 +492,24 @@ private:
         IOLockLock(fLock);
         fLastApply = mach_absolute_time();
         if (rc == 0) {
-            fLevel = level;
-            fShownLevel = level;
-            fShownMilliNits = appliedMilliNits;
-            fLastNitsQ16 = nits;
+            if (!fDisplayOff) {
+                fLevel = level;
+                fShownLevel = level;
+                fShownMilliNits = appliedMilliNits;
+                fLastNitsQ16 = nits;
+                if (forceReinit)
+                    fWakeForcePq = false;
+            }
             fApplied++;
         } else {
             fErrors++;
+            if (forceReinit && !fDisplayOff && !fStopped) {
+                // Retry full PQ re-entry on next timer tick if wake AUX was momentarily busy.
+                fPending = true;
+                fPendingLevel = level;
+                fPendingNits = nits;
+                fPendingSource = src;
+            }
         }
         bool again = fPending && !fStopped;
         if (!again) fArmed = false;
@@ -566,7 +588,7 @@ private:
     uint32_t fFloor = 20u, fMaxRaw = 2047u, fLevel = 1024u, fShownLevel = 1024u, fShownMilliNits = 0u;
     uint32_t fMinNits = 5u, fMaxNits = 500u;
     uint64_t fMinQ16 = 5ULL << 16;
-    bool fPending = false, fArmed = false, fStopped = false, fDisplayOff = false;
+    bool fPending = false, fArmed = false, fStopped = false, fDisplayOff = false, fWakeForcePq = false;
     uint32_t fPendingLevel = 0;
     uint64_t fPendingNits = 0, fLastNitsQ16 = 0, fLastApply = 0;
     Source fPendingSource = kSourceSwap;

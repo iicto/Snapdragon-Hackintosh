@@ -1675,10 +1675,23 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_sdp, CTLTYPE_INT | CTLFLAG_RW | CTLF
 
 static uint32_t gX1EPqHdrMilliNits = 0u;
 static uint32_t gX1EPqManualPin    = 0u;
+static volatile uint32_t gX1EEdpDisplayOff = 0u;
+
+void x1eEdpSetDisplayOff(bool off)
+{
+    if (!gX1EEdpAuxLock)
+        gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock)
+        IOLockLock(gX1EEdpAuxLock);
+    __atomic_store_n(&gX1EEdpDisplayOff, off ? 1u : 0u, __ATOMIC_RELEASE);
+    if (gX1EEdpAuxLock)
+        IOLockUnlock(gX1EEdpAuxLock);
+}
 
 bool x1eEdpPqActive()
 {
-    return __atomic_load_n(&gX1EPqHdrMilliNits, __ATOMIC_ACQUIRE) != 0u;
+    return (__atomic_load_n(&gX1EPqHdrMilliNits, __ATOMIC_ACQUIRE) != 0u) &&
+           (__atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE) == 0x51u);
 }
 
 bool x1eEdpPqManualPinned()
@@ -1686,18 +1699,32 @@ bool x1eEdpPqManualPinned()
     return __atomic_load_n(&gX1EPqManualPin, __ATOMIC_ACQUIRE) != 0u;
 }
 
-int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrRaw)
+int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrRaw, bool forceReinit)
 {
     auto *display = gX1EDisplay;
     if (!display)
         return ENODEV;
 
-    if (milliNits == 0u) {
-        if (!gX1EEdpAuxLock)
-            gX1EEdpAuxLock = IOLockAlloc();
-        if (gX1EEdpAuxLock)
-            IOLockLock(gX1EEdpAuxLock);
+    if (milliNits > 993000u)
+        milliNits = 993000u;
 
+    if (!gX1EEdpAuxLock)
+        gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock)
+        IOLockLock(gX1EEdpAuxLock);
+
+    const bool dispOff = (__atomic_load_n(&gX1EEdpDisplayOff, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t curMilli = __atomic_load_n(&gX1EPqHdrMilliNits, __ATOMIC_ACQUIRE);
+    const uint8_t curCtrl = __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE);
+    const auto action = x1e_pq_lut::decidePqUpdate(milliNits, dispOff, curMilli, curCtrl, forceReinit);
+
+    if (action == x1e_pq_lut::PqUpdateAction::kSkipOff) {
+        if (gX1EEdpAuxLock)
+            IOLockUnlock(gX1EEdpAuxLock);
+        return 0;
+    }
+
+    if (action == x1e_pq_lut::PqUpdateAction::kExitPq) {
         int rc = 0;
         bool wroteRaw = false;
         uint16_t appliedRaw = 0u;
@@ -1758,14 +1785,14 @@ int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrR
 
         __atomic_store_n(&gX1EPqManualPin, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gX1EPqHdrMilliNits, 0u, __ATOMIC_RELEASE);
+        const uint8_t hdrCtrlNow = __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE);
+        const uint16_t hdrNitsNow = __atomic_load_n(&gX1EEdpHdrNits, __ATOMIC_ACQUIRE);
         if (gX1EEdpAuxLock)
             IOLockUnlock(gX1EEdpAuxLock);
 
         char hbuf[96];
         snprintf(hbuf, sizeof(hbuf), "ctrl=0x%02x nits=%u rb=%u rc=%d",
-                 __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gX1EEdpHdrNits, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gX1EEdpHdrNits, __ATOMIC_ACQUIRE), rc);
+                 hdrCtrlNow, hdrNitsNow, hdrNitsNow, rc);
         display->setProperty("X1EOledHdr", hbuf);
         display->setProperty("X1EPqHdr", "active=0 nits=0");
         if (wroteRaw) {
@@ -1778,21 +1805,16 @@ int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrR
         return rc;
     }
 
-    if (milliNits > 993000u)
-        milliNits = 993000u;
-
-    const bool wasActive = (__atomic_load_n(&gX1EPqHdrMilliNits, __ATOMIC_ACQUIRE) != 0u);
     int rc = 0;
     bool gcOk = false;
+    bool updatedHdrProp = false;
+    uint8_t finalCtrl = curCtrl;
+    uint16_t finalHdrNits = __atomic_load_n(&gX1EEdpHdrNits, __ATOMIC_ACQUIRE);
 
-    if (!wasActive) {
-        // One-time entry on boot/wake: enable DPCD 0x0344 = 0x51 with full 993-nit HDR
-        // envelope (DPCD 0x0354 = 993) and GEN1 HDR InfoFrame, then program initial LUT.
-        if (!gX1EEdpAuxLock)
-            gX1EEdpAuxLock = IOLockAlloc();
-        if (gX1EEdpAuxLock)
-            IOLockLock(gX1EEdpAuxLock);
-
+    if (action == x1e_pq_lut::PqUpdateAction::kFullEnterPq) {
+        // One-time entry on boot/wake (or recovery): enable DPCD 0x0344 = 0x51 with full 993-nit
+        // HDR envelope (DPCD 0x0354 = 993) and GEN1 HDR InfoFrame, then program initial LUT and
+        // read back DPCD 0x0344 to confirm the TCON actually latched PQ decode mode.
         IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
         IOMemoryMap *edpMap = edpMem ? edpMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
         if (edpMem) edpMem->release();
@@ -1818,44 +1840,61 @@ int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrR
             const uint8_t pqCtrl = 0x51u;
             auto wrCtrl = x1e_edp_aux::dpcdWrite(base, 0x0344u, &pqCtrl, 1, x1eAuxDelayUs);
             auto wrNits = x1e_edp_aux::dpcdWrite(base, 0x0354u, wb, 2, x1eAuxDelayUs);
-            if (wrCtrl.rc == 0) {
-                __atomic_store_n(&gX1EEdpHdrCtrl, pqCtrl, __ATOMIC_RELEASE);
+            uint8_t rbCtrl = 0u;
+            auto rdCtrl = (wrCtrl.rc == 0)
+                ? x1e_edp_aux::dpcdRead(base, 0x0344u, &rbCtrl, 1, x1eAuxDelayUs)
+                : wrCtrl;
+            if (wrCtrl.rc == 0 && rdCtrl.rc == 0 && rbCtrl == pqCtrl) {
+                __atomic_store_n(&gX1EEdpHdrCtrl, rbCtrl, __ATOMIC_RELEASE);
                 __atomic_store_n(&gX1EPqHdrMilliNits, milliNits, __ATOMIC_RELEASE);
                 __atomic_store_n(&gX1EPqManualPin, manualPin ? 1u : 0u, __ATOMIC_RELEASE);
+                finalCtrl = rbCtrl;
             } else {
+                // TCON did not latch 0x51 (e.g. panel still waking from sleep): revert DSPP_GC
+                // LUT so PQ pixels are never fed into an SDR TCON, and signal caller to retry.
                 (void)display->applyDpuPqLutMilliNits(0u, 220u);
+                __atomic_store_n(&gX1EEdpHdrCtrl, (rdCtrl.rc == 0) ? rbCtrl : 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gX1EPqHdrMilliNits, 0u, __ATOMIC_RELEASE);
+                finalCtrl = (rdCtrl.rc == 0) ? rbCtrl : 0u;
                 gcOk = false;
             }
-            if (wrNits.rc == 0)
+            if (wrNits.rc == 0) {
                 __atomic_store_n(&gX1EEdpHdrNits, envNits, __ATOMIC_RELEASE);
-            rc = (wrCtrl.rc == 0 && wrNits.rc == 0) ? 0 : EIO;
+                finalHdrNits = envNits;
+            }
+            rc = (wrCtrl.rc == 0 && rdCtrl.rc == 0 && rbCtrl == pqCtrl && wrNits.rc == 0) ? 0 : EIO;
+            updatedHdrProp = true;
 
             edpMap->release();
         } else {
             rc = ENOMEM;
         }
-
-        if (gX1EEdpAuxLock)
-            IOLockUnlock(gX1EEdpAuxLock);
-
-        char hbuf[96];
-        snprintf(hbuf, sizeof(hbuf), "ctrl=0x%02x nits=%u rb=%u rc=%d",
-                 __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE), 993u,
-                 __atomic_load_n(&gX1EEdpHdrNits, __ATOMIC_ACQUIRE), rc);
-        display->setProperty("X1EOledHdr", hbuf);
     } else {
-        // Steady-state Always-On PQ brightness update: pure VSync-atomic dual-bank DSPP_GC
-        // LUT swap with zero eDP AUX writes and zero DPCD 0x0344 mode switches.
+        // Steady-state Always-On PQ brightness update (serialized under gX1EEdpAuxLock):
+        // pure VSync-atomic dual-bank DSPP_GC LUT swap with zero eDP AUX writes.
         gcOk = display->applyDpuPqLutMilliNits(milliNits, 220u);
         rc = gcOk ? 0 : ENODEV;
-        __atomic_store_n(&gX1EPqHdrMilliNits, milliNits, __ATOMIC_RELEASE);
-        __atomic_store_n(&gX1EPqManualPin, manualPin ? 1u : 0u, __ATOMIC_RELEASE);
+        if (gcOk) {
+            __atomic_store_n(&gX1EPqHdrMilliNits, milliNits, __ATOMIC_RELEASE);
+            __atomic_store_n(&gX1EPqManualPin, manualPin ? 1u : 0u, __ATOMIC_RELEASE);
+        }
+        finalCtrl = __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE);
     }
 
+    if (gX1EEdpAuxLock)
+        IOLockUnlock(gX1EEdpAuxLock);
+
+    if (updatedHdrProp) {
+        char hbuf[96];
+        snprintf(hbuf, sizeof(hbuf), "ctrl=0x%02x nits=%u rb=%u rc=%d",
+                 finalCtrl, 993u, finalHdrNits, rc);
+        display->setProperty("X1EOledHdr", hbuf);
+    }
     char msg[128];
-    snprintf(msg, sizeof(msg), "active=1 nits=%u.%03u ctrl=0x51 gc=%d manual=%d rc=%d",
+    snprintf(msg, sizeof(msg), "active=%d nits=%u.%03u ctrl=0x%02x gc=%d manual=%d rc=%d",
+             (rc == 0 && finalCtrl == 0x51u) ? 1 : 0,
              (unsigned)(milliNits / 1000u), (unsigned)(milliNits % 1000u),
-             gcOk ? 1 : 0, manualPin ? 1 : 0, rc);
+             finalCtrl, gcOk ? 1 : 0, manualPin ? 1 : 0, rc);
     display->setProperty("X1EPqHdr", msg);
     return rc;
 }
@@ -1866,7 +1905,7 @@ static int x1eEdpPqNitsSysctl(struct sysctl_oid *, void *, int, struct sysctl_re
     int err = sysctl_handle_int(nullptr, &value, 0, req);
     if (err || !req->newptr) return err;
     if (value != 0 && (value < 5 || value > 993)) return EINVAL;
-    return x1eEdpSetPqHdrMilliNits(static_cast<uint32_t>(value) * 1000u, value != 0, -1);
+    return x1eEdpSetPqHdrMilliNits(static_cast<uint32_t>(value) * 1000u, value != 0, -1, false);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_pq_nits, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eEdpPqNitsSysctl, "I",

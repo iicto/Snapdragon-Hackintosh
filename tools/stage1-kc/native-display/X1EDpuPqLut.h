@@ -219,5 +219,32 @@ static inline void applyDsppPqLut(ReadFn readMdp, WriteFn writeMdp,
     applyDsppPqLutMilliNits(readMdp, writeMdp, peakNits * 1000u, gammaX100);
 }
 
+enum class PqUpdateAction : uint8_t {
+    kSkipOff = 0,
+    kExitPq,
+    kFullEnterPq,
+    kSteadyLutOnly,
+};
+
+// Serialized decision helper for x1eEdpSetPqHdrMilliNits() (called under gX1EEdpAuxLock):
+//   - Prevents an in-flight apply() racing with clamshell sleep from re-enabling DSPP_GC
+//     PQ LUT or restoring gX1EPqHdrMilliNits after DPCD 0x0344 was reset to 0x00.
+//   - Guarantees full TCON 0x51 + HDR SDP re-entry on wake (forceReinit) or whenever
+//     actual gX1EEdpHdrCtrl != 0x51.
+static inline PqUpdateAction decidePqUpdate(uint32_t targetMilliNits,
+                                            bool displayOff,
+                                            uint32_t activeMilliNits,
+                                            uint8_t activeHdrCtrl,
+                                            bool forceReinit)
+{
+    if (targetMilliNits == 0u)
+        return PqUpdateAction::kExitPq;
+    if (displayOff)
+        return PqUpdateAction::kSkipOff;
+    if (!forceReinit && activeMilliNits != 0u && activeHdrCtrl == 0x51u)
+        return PqUpdateAction::kSteadyLutOnly;
+    return PqUpdateAction::kFullEnterPq;
+}
+
 } // namespace x1e_pq_lut
 
