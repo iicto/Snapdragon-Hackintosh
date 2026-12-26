@@ -1044,11 +1044,12 @@ void X1EUsbXhciNub::pollLoop()
                 idleMs = 0u;
                 sleepMs = 1u;
             } else if (__atomic_load_n(&gUsbIdleBackoff, __ATOMIC_ACQUIRE) != 0u) {
-                if (idleMs < 200u)
+                // 收紧纯空闲阶梯（20/100/500 ms），避免每 ~2 s 的根集线器巡检不断打断导致永远无法进入 50 ms 省电档
+                if (idleMs < 20u)
                     sleepMs = 1u;
-                else if (idleMs < 1000u)
+                else if (idleMs < 100u)
                     sleepMs = 4u;
-                else if (idleMs < 3000u)
+                else if (idleMs < 500u)
                     sleepMs = 16u;
                 else
                     sleepMs = 50u;
