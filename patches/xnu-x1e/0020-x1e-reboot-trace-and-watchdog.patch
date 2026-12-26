@@ -287,7 +287,7 @@ index 2afe02d..7f19929 100644
  	if (freq == 0) {
  		freq = 19200000ULL;
  	}
--	__asm__ volatile ("isb; mrs %0, CNTVCT_EL0" : "=r" (start));
+-	__asm__ volatile ("isb\n\tmrs %0, CNTVCT_EL0" : "=r" (start));
 +	__asm__ volatile ("isb\n\tmrs %0, CNTPCT_EL0" : "=r" (start));
  	uint64_t target = start + (uint64_t)seconds * freq;
  	for (;;) {
