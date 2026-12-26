@@ -7159,9 +7159,7 @@ static thread_call_t gX1ECursorSysctlCall = nullptr;
 // thread call some seconds after start() so that a failure here cannot keep the framebuffer from coming up.
 // PMK8350 PON KPDPWR via the SPMI v7 observer (same registers as x1e_s2idle.c), polled while awake so a
 // power-key press wakes display sleep and aborts the pre-sleep black-screen window too.
-static constexpr uint64_t kX1ESpmiCorePhys = 0x0C400000ULL;
-static constexpr uint64_t kX1ESpmiCnfgPhys = 0x0C42D000ULL;
-static constexpr uint64_t kX1ESpmiObsvPhys = 0x0C440000ULL;
+// 复用前文已定义的 kX1ESpmiCorePhys / kX1ESpmiCnfgPhys / kX1ESpmiObsvPhys（0x0C400000 / 0x0C42D000 / 0x0C440000）
 static constexpr uint32_t kX1ESpmiObsvSize = 0x20u * 1024u;
 static constexpr uint32_t kX1EPonPpid = 0x013u;
 static constexpr uint8_t kX1EPonIntRtSts = 0x10u;
