@@ -688,7 +688,7 @@ index 1111111..2222222 100644
  #include <arm/machine_routines.h>
  #include <machine/atomic.h>
  #include <machine/machine_cpc.h>
-@@ -266,9 +272,715 @@
+@@ -266,9 +272,719 @@
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
@@ -828,7 +828,11 @@ index 1111111..2222222 100644
 +	thread_block(THREAD_CONTINUE_NULL);
 +	x1e_psci_osi_cpu = cpu_number();
 +	x1e_psci_probe_once();
-+	if (os_atomic_load(&x1e_psci_ready, acquire) != 0 &&
++	extern bool x1e_s2idle_osi_is_active(void);
++	if (x1e_s2idle_osi_is_active()) {
++		x1e_psci_set_mode_rc = X1E_PSCI_RET_SUCCESS;
++		os_atomic_store(&x1e_psci_osi_active, 1, release);
++	} else if (os_atomic_load(&x1e_psci_ready, acquire) != 0 &&
 +	    (x1e_psci_suspend_feat & (int32_t)X1E_PSCI_FEAT_OSI_BIT) != 0 &&
 +	    x1e_psci_set_mode_feat >= 0 &&
 +	    os_atomic_load(&x1e_psci_osi_active, acquire) == 0) {
@@ -1404,7 +1408,7 @@ index 1111111..2222222 100644
 +
  #if HAS_RETENTION_STATE
  extern void arm64_retention_wfi(void);
-@@ -809,13 +1521,17 @@ cpu_idle(void)
+@@ -809,13 +1525,17 @@ cpu_idle(void)
  			os_atomic_inc(&virt_wfi_entries, relaxed);
  			os_atomic_inc(&virt_idle_entries, relaxed);
  			os_atomic_inc(&virt_idle_exit[3], relaxed);
@@ -1424,7 +1428,7 @@ index 1111111..2222222 100644
 -			__builtin_arm_wfi();
  #endif
  			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
-@@ -1435,6 +2151,22 @@ cpu_machine_idle_init(boolean_t from_boot)
+@@ -1435,6 +2155,22 @@ cpu_machine_idle_init(boolean_t from_boot)
  		if (PE_parse_boot_argn("idle-wfe", &idle_wfe, sizeof(idle_wfe))) {
  			idle_wfe_poll = idle_wfe != 0;
  		}
