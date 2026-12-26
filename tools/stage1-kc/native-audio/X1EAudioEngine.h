@@ -722,7 +722,6 @@ static void setWsaRailsPower(bool on)
 {
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) return;
-    X1ERpmhLockGuard rpmhGuard;
     MmioMap dbMap, rscMap;
     if (dbMap.open(kCmdDbPhys, kCmdDbSize) && rscMap.open(kRscDrv2Phys, kRscSize)) {
         for (uint32_t i = 0; i < kCmdDbSize; i += 4u) {
@@ -731,6 +730,7 @@ static void setWsaRailsPower(bool on)
         }
         const QcomRscLayout layout = qcom_rsc_layout(rd32(rscMap.va, 0u));
         auto sendRpmh = [&](uint32_t addr, uint32_t val) -> bool {
+            // 仅在单次主动 TCS 事务内持有共享 rpmhLock，严禁在外层重复加锁导致同线程递归 panic
             X1ERpmhLockGuard rpmhGuard;
             constexpr unsigned kTcs = 2u;
             const uint32_t irqBit = 1u << kTcs;
