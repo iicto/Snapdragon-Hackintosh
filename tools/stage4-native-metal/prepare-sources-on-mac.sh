@@ -5,6 +5,7 @@
 #   src/                 UniXNU/NativeMetal f884d7e (MIT) + v59 + compat, AIR 349bfcf and depth/PM4 backports (see LICENSE.NativeMetal)
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-loop-fmad.patch (keep loop fmad on the vector ALU)
+#                        + patches/mesa-85fda3b-spill-slab.patch (single mmap slab for ir3_spill next_use to avoid WebKit.GPU malloc range-group OOM)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
 #   venv/                Python with meson's mako dependency
 #
@@ -21,7 +22,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-air-x185.patch,NativeMetal-depth-pm4.patch,NativeMetal-x185.sha256,NativeMetal-x1e-family.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-air-x185.patch,NativeMetal-depth-pm4.patch,NativeMetal-x185.sha256,NativeMetal-x1e-family.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch,mesa-85fda3b-spill-slab.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -58,10 +59,15 @@ if [ ! -d mesa ]; then
   git -C mesa checkout -q 85fda3b36405bcaea8bffc64aa4f2651dc90770d
   git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-x1e-ir3.patch"
   git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-loop-fmad.patch"
+  git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-spill-slab.patch"
 fi
 
 if ! git -C mesa apply -R --check "$WORK/patches/mesa-85fda3b-loop-fmad.patch"; then
   echo "Mesa needs the loop-fmad patch. Save local changes before preparing again with --force." >&2
+  exit 1
+fi
+if ! git -C mesa apply -R --check "$WORK/patches/mesa-85fda3b-spill-slab.patch"; then
+  echo "Mesa needs the spill-slab patch. Save local changes before preparing again with --force." >&2
   exit 1
 fi
 

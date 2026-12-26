@@ -1,0 +1,118 @@
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -3,6 +3,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdint.h>
++#include <string.h>
++#include <sys/mman.h>
+ #include "util/rb_tree.h"
+ #include "ir3_ra.h"
+ #include "ir3_shader.h"
+@@ -124,6 +127,8 @@
+    const struct ir3_compiler *compiler;
+ 
+    struct ra_spill_block_state *blocks;
++   unsigned *next_use_slab;
++   size_t next_use_slab_bytes;
+ 
+    bool spilling;
+ 
+@@ -286,17 +291,47 @@
+ static void
+ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+ {
+-   for (unsigned i = 0; i < ctx->live->block_count; i++) {
+-      ctx->blocks[i].next_use_start =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+-      ctx->blocks[i].next_use_end =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+-
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
+-         ctx->blocks[i].next_use_start[j] = UINT_MAX;
+-         ctx->blocks[i].next_use_end[j] = UINT_MAX;
++   /* Allocate all next_use arrays as one contiguous anonymous mapping to avoid
++    * severe heap fragmentation under constrained allocator range groups (e.g.
++    * macOS 27 WebKit.GPU) on large fragment shaders with thousands of blocks.
++    */
++   size_t bc = ctx->live->block_count;
++   size_t dc = ctx->live->definitions_count;
++   unsigned *tmp_slab = NULL;
++   if (bc > 0 && dc > 0) {
++      size_t arrays = 2 * bc + 1;
++      if (bc <= (SIZE_MAX - 1) / 2 && dc <= SIZE_MAX / arrays &&
++          (arrays * dc) <= SIZE_MAX / sizeof(unsigned)) {
++         size_t bytes = arrays * dc * sizeof(unsigned);
++         void *m = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
++                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++         if (m != MAP_FAILED) {
++            memset(m, 0xff, bytes);
++            ctx->next_use_slab = (unsigned *)m;
++            ctx->next_use_slab_bytes = bytes;
++            unsigned *cur = ctx->next_use_slab;
++            for (size_t i = 0; i < bc; i++) {
++               ctx->blocks[i].next_use_start = cur;
++               cur += dc;
++               ctx->blocks[i].next_use_end = cur;
++               cur += dc;
++            }
++            tmp_slab = cur;
++         }
+       }
+    }
++   if (!ctx->next_use_slab) {
++      for (unsigned i = 0; i < ctx->live->block_count; i++) {
++         ctx->blocks[i].next_use_start =
++            ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++         ctx->blocks[i].next_use_end =
++            ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++         if (!ctx->blocks[i].next_use_start || !ctx->blocks[i].next_use_end)
++            return;
++         memset(ctx->blocks[i].next_use_start, 0xff, dc * sizeof(unsigned));
++         memset(ctx->blocks[i].next_use_end, 0xff, dc * sizeof(unsigned));
++      }
++   }
+ 
+    foreach_block (block, &ir->block_list) {
+       struct ra_spill_block_state *state = &ctx->blocks[block->index];
+@@ -309,8 +344,10 @@
+       }
+    }
+ 
+-   unsigned *tmp_next_use =
++   unsigned *tmp_next_use = tmp_slab ? tmp_slab :
+       ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++   if (!tmp_next_use && dc > 0)
++      return;
+ 
+    bool progress = true;
+    while (progress) {
+@@ -2191,6 +2228,15 @@
+ 
+    add_base_reg(ctx, ir);
+    compute_next_distance(ctx, ir);
++   if (ctx->live->block_count > 0 && ctx->live->definitions_count > 0 &&
++       (!ctx->blocks[ctx->live->block_count - 1].next_use_start ||
++        !ctx->blocks[ctx->live->block_count - 1].next_use_end)) {
++      if (ctx->next_use_slab) {
++         munmap(ctx->next_use_slab, ctx->next_use_slab_bytes);
++      }
++      ralloc_free(ctx);
++      return false;
++   }
+ 
+    unmark_dead(ir);
+ 
+@@ -2219,6 +2265,11 @@
+    fixup_merge_sets(*live, ir);
+ 
+    v->pvtmem_size = ctx->spill_slot;
++   if (ctx->next_use_slab) {
++      munmap(ctx->next_use_slab, ctx->next_use_slab_bytes);
++      ctx->next_use_slab = NULL;
++      ctx->next_use_slab_bytes = 0;
++   }
+    ralloc_free(ctx);
+ 
+    return true;
