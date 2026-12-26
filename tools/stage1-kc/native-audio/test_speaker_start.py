@@ -17,6 +17,7 @@ def check(name, begin, end, before, after):
         src.write_text(before + code + after, encoding="utf-8")
         exe = Path(temp) / (name + (".exe" if os.name == "nt" else ""))
         subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-O1",
+                        "-I", str(Path(__file__).resolve().parent),
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
@@ -230,5 +231,80 @@ int main() {
     startOutputPath();
     assert(starts == 4 && stops == 4 && !control.state);
     puts("PASS start/stop, partial start, failure rollback, no retry, DMA fence");
+}
+""")
+
+check("enable_pa", "static bool enableSpeakersHardware()", "// WSA8845 DRE_CTL_1", r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include "X1ESoundWireDout.h"
+using namespace x1e_audio;
+static bool live = true;
+static bool x1eAudioGlinkIsUp() { return live; }
+static uint64_t nowMs() { return 100; }
+static void IOSleep(int) {}
+static void wr32(uintptr_t, uint32_t, uint32_t) {}
+struct SwrMaster {
+    struct { uintptr_t va = 1; } mmio;
+    uint32_t devStatus = 0x14u;
+    uint64_t devIdByNum[3] = {};
+    uint8_t writtenGain[3] = {};
+    bool updateReg(uint8_t, uint16_t, uint8_t, uint8_t) { return true; }
+    bool writeReg(uint8_t dev, uint16_t reg, uint8_t val) {
+        if (reg == 0x34B1u) writtenGain[dev] = val;
+        return true;
+    }
+    bool readReg(uint8_t, uint16_t, uint8_t *out) { *out = 0x5Au; return true; }
+};
+struct Eng {
+    bool speakersActive = false, ampsReady = true;
+    uint32_t paUnknown = 0, primed = 0, phaseAt = 0;
+    uint32_t paGainWooferReg = 0x0Cu, paGainTweeterReg = 0x0Eu;
+    uint32_t ampState[4] = {}, ampDiag[4] = {};
+    uint32_t diagValid = 0xFu, irq0 = 0, irq1 = 0, sta1 = 0, fsmAt = 0;
+    uint32_t paStartMask = 0, paAckPending = 1, paStarted = 0;
+    struct { uintptr_t va = 1; } wsa0Map, wsa2Map;
+    SwrMaster swr0, swr2;
+} gEng;
+static bool setSwrPortsForPlayback(SwrMaster &, bool) { return true; }
+static bool primeOutput() { return true; }
+static uint8_t gFakeOff[4] = {1, 2, 1, 2};
+static uint32_t gFakeDiag[4] = {0x05000000u, 0x05000000u, 0x05000000u, 0x05000000u};
+static void sampleAmplifiers() {
+    for (unsigned i = 0; i < 4; ++i) {
+        gEng.ampState[i] = 0x8000000Fu | (uint32_t(gFakeOff[i]) << 8);
+        gEng.ampDiag[i] = gFakeDiag[i];
+    }
+}
+static void resetEng(uint64_t id1, uint64_t id2, uint8_t o0, uint8_t o1) {
+    live = true;
+    gEng = Eng{};
+    gEng.swr0.devIdByNum[1] = gEng.swr2.devIdByNum[1] = id1;
+    gEng.swr0.devIdByNum[2] = gEng.swr2.devIdByNum[2] = id2;
+    gFakeOff[0] = gFakeOff[2] = o0;
+    gFakeOff[1] = gFakeOff[3] = o1;
+    for (unsigned i = 0; i < 4; ++i) gFakeDiag[i] = 0x05000000u;
+}
+""", r"""
+int main() {
+    constexpr uint64_t kTweeter = 0x0000000402170221ULL;
+    constexpr uint64_t kWoofer  = 0x0000000402170220ULL;
+    // 1. Yoga 实机反序：dev1=Tweeter(off=2), dev2=Woofer(off=1) 必须校验通过且高低音增益绑定准确
+    resetEng(kTweeter, kWoofer, 2, 1);
+    assert(enableSpeakersHardware() && gEng.speakersActive && gEng.paStarted == 1);
+    assert(gEng.swr0.writtenGain[1] == ((0x0Eu << 1) | 1u));
+    assert(gEng.swr0.writtenGain[2] == ((0x0Cu << 1) | 1u));
+    // 2. 反序设备但写入错误 offset(1,2) 必须拒绝启动
+    resetEng(kTweeter, kWoofer, 1, 2);
+    assert(!enableSpeakersHardware() && !gEng.speakersActive);
+    // 3. 正序设备：dev1=Woofer(off=1), dev2=Tweeter(off=2) 校验通过
+    resetEng(kWoofer, kTweeter, 1, 2);
+    assert(enableSpeakersHardware() && gEng.speakersActive && gEng.paStarted == 1);
+    // 4. 功放 diag 报错时拒绝启动并记录故障状态
+    resetEng(kTweeter, kWoofer, 2, 1);
+    gFakeDiag[2] = 0x05020000u;
+    assert(!enableSpeakersHardware() && gEng.paStartMask == (1u << 2) && gEng.sta1 != 0);
+    puts("PASS enableSpeakersHardware unique_id offset binding (Yoga reversed & normal & mismatch & diag)");
 }
 """)

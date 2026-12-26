@@ -1343,8 +1343,12 @@ static bool enableSpeakersHardware()
     for (unsigned i = 0; i < 4; ++i) {
         const auto state = gEng.ampState[i];
         const auto diag = gEng.ampDiag[i];
+        const SwrMaster &bus = i < 2u ? gEng.swr0 : gEng.swr2;
+        const uint8_t dev = static_cast<uint8_t>(1u + (i & 1u));
+        const bool isWoofer = soundWireSlaveIsWoofer(bus.devIdByNum[1], bus.devIdByNum[2], dev);
+        const uint32_t expectedOff = soundWireSlaveDpOffset(isWoofer, 1u);
         gEng.fsmAt |= ((state >> 16) & 255u) << (8u*i);
-        if (((state >> 8) & 0xffu) != 1u + (i & 1u)) return false;
+        if (((state >> 8) & 0xffu) != expectedOff) return false;
         if (diag & 0x00ffff00u) gEng.paStartMask |= 1u << i;
     }
     if (gEng.paStartMask) {
