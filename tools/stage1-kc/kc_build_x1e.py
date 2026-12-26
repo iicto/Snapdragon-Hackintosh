@@ -15,6 +15,56 @@ SEGADDRS_JSON = Path(os.environ.get("SEGADDRS_JSON", str(ROOT / "build/xnu-x1e/s
 spec = importlib.util.spec_from_file_location("kc_build", DVM / "scripts/kc-build.py")
 source = spec.loader.get_data(spec.origin).decode()
 source = source[: source.rindex("\nmain()")]
+
+# 使用 Best-Fit 替代上游 kc-build.py 的 First-Fit 原生 kext 空槽分配，避免小 kext 切碎大 __DATA 空洞
+_OLD_ALLOC = """        def allocate(segment, size, align):
+            low, high = regions[segment]
+            cursor = low
+            for start, end in sorted(used):
+                if end <= cursor:
+                    continue
+                if start >= cursor + size:
+                    break
+                cursor = (max(cursor, end) + align - 1) // align * align
+            if cursor + size > high:
+                gaps, at = [], low
+                for start, end in sorted(used) + [(high, high)]:
+                    if start > at:
+                        gaps.append(min(start, high) - at)
+                    at = max(at, end)
+                raise SystemExit(f'no room for a {size:#x}-byte native kext {segment} (largest gap {max(gaps, default=0):#x})')
+            used.append((cursor, cursor + size))
+            return NEW_BASE + cursor"""
+
+_NEW_ALLOC = """        def allocate(segment, size, align):
+            low, high = regions[segment]
+            best = None
+            at = low
+            for start, end in sorted(used) + [(high, high)]:
+                gap_end = min(start, high)
+                if gap_end > at:
+                    aligned = (at + align - 1) // align * align
+                    if aligned + size <= gap_end:
+                        gap_len = gap_end - at
+                        if best is None or gap_len < best[0]:
+                            best = (gap_len, aligned)
+                at = max(at, end)
+                if at >= high:
+                    break
+            if best is None:
+                gaps, at = [], low
+                for start, end in sorted(used) + [(high, high)]:
+                    if start > at:
+                        gaps.append(min(start, high) - at)
+                    at = max(at, end)
+                raise SystemExit(f'no room for a {size:#x}-byte native kext {segment} (largest gap {max(gaps, default=0):#x})')
+            cursor = best[1]
+            used.append((cursor, cursor + size))
+            return NEW_BASE + cursor"""
+
+if _OLD_ALLOC in source:
+    source = source.replace(_OLD_ALLOC, _NEW_ALLOC, 1)
+
 module = importlib.util.module_from_spec(spec)
 sys.modules["kc_build"] = module
 sys.path.insert(0, str(DVM / "scripts"))
