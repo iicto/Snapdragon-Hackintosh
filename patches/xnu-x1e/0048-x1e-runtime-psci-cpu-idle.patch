@@ -688,7 +688,7 @@ index 1111111..2222222 100644
  #include <arm/machine_routines.h>
  #include <machine/atomic.h>
  #include <machine/machine_cpc.h>
-@@ -102,9 +108,715 @@
+@@ -266,9 +272,715 @@
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
@@ -1404,7 +1404,7 @@ index 1111111..2222222 100644
 +
  #if HAS_RETENTION_STATE
  extern void arm64_retention_wfi(void);
-@@ -809,11 +1521,15 @@ cpu_idle(void)
+@@ -809,13 +1521,17 @@ cpu_idle(void)
  			os_atomic_inc(&virt_wfi_entries, relaxed);
  			os_atomic_inc(&virt_idle_entries, relaxed);
  			os_atomic_inc(&virt_idle_exit[3], relaxed);
@@ -1422,7 +1422,9 @@ index 1111111..2222222 100644
 +			__builtin_arm_wfi();
  #endif
 -			__builtin_arm_wfi();
-@@ -1247,6 +1961,22 @@ cpu_machine_idle_init(boolean_t from_boot)
+ #endif
+ 			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
+@@ -1435,6 +2151,22 @@ cpu_machine_idle_init(boolean_t from_boot)
  		if (PE_parse_boot_argn("idle-wfe", &idle_wfe, sizeof(idle_wfe))) {
  			idle_wfe_poll = idle_wfe != 0;
  		}
@@ -1449,7 +1451,7 @@ diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 index 1111111..2222222 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -804,6 +804,172 @@
+@@ -802,6 +802,172 @@
  SYSCTL_PROC(_machdep, OID_AUTO, x1e_rpmh_tcs,
      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
      0, 0, sysctl_machdep_x1e_rpmh_tcs, "A",
