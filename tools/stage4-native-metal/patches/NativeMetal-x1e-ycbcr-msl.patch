@@ -15,17 +15,18 @@ index ef2ece3..66cbd02 100644
      NMV2BackendBox *_backendBox;
      NmV2ResourceInfo _res;
      NmV2ResourceInfo _rootRes; // Non-zero only when _res is a sub-view of an owned root IOSurface BO
-@@ -28198,6 +28201,418 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -28198,6 +28201,422 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  }
  @end
  
 +// SPDX-License-Identifier: MIT
-+// Clean-room WindowServer bi-planar YCbCr -> RGB GPU converter.
++// Clean-room bi-planar YCbCr -> RGB GPU converter.
 +// Compiles standard ITU-R BT.601 / BT.709 / BT.2020 / SMPTE 240M MSL at runtime via
 +// [device newLibraryWithSource:options:error:] (zero precompiled shader blobs), matching the
-+// existing inline kClearSrc pattern. Only runs in WindowServer for Apple private bi-planar
-+// YCbCr pixel formats (500..507, 520..523, 540..545), refreshing on IOSurfaceGetSeed changes
-+// or a sparse luma checksum once per command buffer.
++// existing inline kClearSrc pattern. Keeps 500..505 gated on WindowServer so AVFoundation
++// keeps native hardware bindBiPlanarYCbCr, while allowing 506..507, 520..523, and 540..545
++// in all processes (e.g. WallpaperAerialsExtension 543, DisplaysExt 542), refreshing on
++// IOSurfaceGetSeed changes or a sparse luma checksum once per command buffer.
 +struct NMV2YCbCrGpuParams {
 +    float scale[4]; // (y_off, y_scale, c_mid, c_scale)
 +    float mat[4];   // (r_cr, g_cb, g_cr, b_cb)
@@ -271,8 +272,11 @@ index ef2ece3..66cbd02 100644
 +        const char *prog = getprogname();
 +        return prog && strcmp(prog, "WindowServer") == 0;
 +    }();
-+    if (!isWS || !device || !desc || !surface || plane != 0) return nil;
++    if (!device || !desc || !surface || plane != 0) return nil;
 +    const NSUInteger f = (NSUInteger)desc.pixelFormat;
++    // Keep 500..505 gated on WindowServer so AVFoundation uses native hardware bindBiPlanarYCbCr.
++    // Unblock 506..507, 520..523, and 540..545 in all processes (WallpaperAerialsExtension 543, DisplaysExt 542).
++    if (!isWS && f >= 500u && f <= 505u) return nil;
 +    unsigned sub = 3u, bits = 8u;
 +    bool codes = false;
 +    switch (f) {
@@ -434,7 +438,7 @@ index ef2ece3..66cbd02 100644
  @implementation NMV2RenderCommandEncoder
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
  - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
-@@ -29126,6 +29541,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -29126,6 +29545,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -445,7 +449,7 @@ index ef2ece3..66cbd02 100644
      if (_slots->fragmentTextures[index] == t) return;
      _slots->fragmentTextures[index] = t;
      if (index < 64u) _fsTexMaskLo |= (1ULL << index);
-@@ -32995,6 +33414,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -32995,6 +33418,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          return nil;
      }
  
