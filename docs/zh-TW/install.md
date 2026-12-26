@@ -507,6 +507,7 @@ sysctl debug.x1e_dpu_fp16_hw debug.x1e_edr_gamma debug.x1e_edp_pq_nits
 - **隔空投送互相搜尋不到，或要等很久**。先看 `sysctl -b debug.x1e_wifi_awdl_stats` 裡的 `cc=`。驅動依訊號最強的 AP 廣播的國家碼選社交頻道：`US` 以 44 為主，`CN` 只用 149 和 6。AP 廣播的國家碼與所在地不符或經常變動時，Yoga 會和周圍的 Apple 裝置錯開。在啟動項裡加上 `x1e-awdl-cc=CN`（或所在地的國家碼，也可寫成 `awdl-cc=CN`）即可固定；狀態會顯示 `cc=CN(locked)`。預設不加，維持原行為。
 - <a id="airdrop-slow"></a>**AirDrop 能找到裝置，但傳得慢**。保留 `x1e-awdl-dp=4`，再在啟動項裡加上 `x1e-awdl-dpbulk=24`，與[實測設定](benchmarks.md#dec25-airdrop)一致。全部開機參數加起來不能超過 1023 位元組。傳輸期間，`sysctl -b debug.x1e_wifi_awdl_stats` 的 `hwdp:` 一行應顯示 `active=1`。日常使用請移除 `x1e-wifi-debug=1`，詳細日誌會拖慢傳輸（實測）。
 - **已知預期現象（勿誤判為故障）**。冷開機 Wi-Fi 自動連線約需 90–100 秒；開機偶發一次 `locationd` 報告（系統自動重啟）與日誌中的 `MTLAssetUpgraderD` / `akd BAA failed` 皆屬已知背景雜訊，不影響日常使用。
+- **Chromium / Electron 大記憶體保留區自然對齊（39-bit VA）**：補丁 `0047-x1e-large-anon-mmap-natural-align.patch` 預設對 `>= 256 MiB` 的非固定 64 位元 `PROT_NONE` 匿名 `mmap()` 依最大 2 的冪因數（上限 128 GiB）自然對齊，並在碎片化時逐級減半退回原版 16 KiB 對齊，避免 V8 / Oilpan / PartitionAlloc 觸發 2 倍超額保留導致 448 GiB VA 耗盡崩潰。如需暫時退回原版配置策略，可執行 `sudo sysctl -w debug.x1e_mmap_large_align=0`（可用 `sysctl debug.x1e_mmap_large_align_hits` 查看命中次數）。
 - **macOS 卡住或黑畫面**：長按電源鍵關機，再開機就會依原本的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次開機的核心日誌**：macOS 的驅動程式會把日誌寫到 iSC 分割區尾端的 512 KiB 環狀緩衝區。回到 Linux 後執行：
 
