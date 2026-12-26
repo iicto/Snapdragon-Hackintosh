@@ -214,8 +214,6 @@ def cabi_source(text):
 
 
 def bitcode_reader_source(text):
-    if "parse_value_symtab_block" in text:
-        return text
     fn_anchor = "    bool parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err) {"
     sw_anchor = """                    case BLK_FUNCTION:
                         return parse_function_block(saw, sub_end, e);
@@ -268,6 +266,12 @@ def bitcode_reader_source(text):
     }
 
 """
+    existing_hdr = "    bool parse_value_symtab_block(unsigned abbrev_w, size_t end_pos, std::string &err) {"
+    if existing_hdr in text:
+        # PR #106 源码树已含不带 Blob 支持的旧版 parse_value_symtab_block，升级为 PR #125 完整版
+        start = text.index(existing_hdr)
+        end = text.index(fn_anchor, start)
+        return text[:start] + vst_helper + text[end:]
     sw_repl = """                    case BLK_FUNCTION:
                         return parse_function_block(saw, sub_end, e);
                     case BLK_VALUE_SYMTAB:
