@@ -1,13 +1,14 @@
-diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
-index ef2ece3..66cbd02 100644
 --- a/NativeAdrenoMetalV2.mm
 +++ b/NativeAdrenoMetalV2.mm
-@@ -8553,9 +8553,12 @@ static void nm_v2_register_spi_protocols(void);
+@@ -8561,10 +8561,15 @@
+ }
  @property(copy, nullable) NSString *label;
  @end
- 
-+@class NMV2YCbCrConvBox;
 +
++@class NMV2YCbCrConvBox;
++@class NMV2CommandBuffer;
++static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2CommandBuffer *curCb);
+ 
  @interface NMV2Texture : NMV2Object <MTLTexture> {
  @public
      __weak id<MTLDevice> _device;
@@ -15,10 +16,38 @@ index ef2ece3..66cbd02 100644
      NMV2BackendBox *_backendBox;
      NmV2ResourceInfo _res;
      NmV2ResourceInfo _rootRes; // Non-zero only when _res is a sub-view of an owned root IOSurface BO
-@@ -28198,6 +28201,422 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -27093,6 +27098,10 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    NMV2YCbCrConvBox *ycbcrConv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
++    if (__builtin_expect(ycbcrConv != nil, 0)) {
++        nm_v2_refresh_converted_ycbcr_box(ycbcrConv, _cmdBuf);
++    }
+     if (_boundTextures[index] == t) return;
+     _boundTextures[index] = t;
+     if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
+@@ -27222,6 +27231,15 @@
+     }
+ }
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
++    if (resource) {
++        __unsafe_unretained NMV2Texture *yTex = nm_v2_as_texture(resource);
++        if (yTex) {
++            NMV2YCbCrConvBox *ycbcrConv = yTex->_ycbcrConv ?: (yTex->_parentTexture ? yTex->_parentTexture->_ycbcrConv : nil);
++            if (__builtin_expect(ycbcrConv != nil, 0)) {
++                nm_v2_refresh_converted_ycbcr_box(ycbcrConv, _cmdBuf);
++            }
++        }
++    }
+     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
+     const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
+     const uint32_t isWrite = isWriteBool ? 1u : 0u;
+@@ -28579,6 +28597,422 @@
+     }
  }
  @end
- 
++
 +// SPDX-License-Identifier: MIT
 +// Clean-room bi-planar YCbCr -> RGB GPU converter.
 +// Compiles standard ITU-R BT.601 / BT.709 / BT.2020 / SMPTE 240M MSL at runtime via
@@ -434,11 +463,21 @@ index ef2ece3..66cbd02 100644
 +    return retTex;
 +}
 +
-+
+ 
  @implementation NMV2RenderCommandEncoder
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
- - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
-@@ -29126,6 +29545,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -29343,6 +29777,10 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    NMV2YCbCrConvBox *ycbcrConv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
++    if (__builtin_expect(ycbcrConv != nil, 0)) {
++        nm_v2_refresh_converted_ycbcr_box(ycbcrConv, _cmdBuf);
++    }
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
+@@ -29508,6 +29946,10 @@
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -449,7 +488,7 @@ index ef2ece3..66cbd02 100644
      if (_slots->fragmentTextures[index] == t) return;
      _slots->fragmentTextures[index] = t;
      if (index < 64u) _fsTexMaskLo |= (1ULL << index);
-@@ -32995,6 +33418,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -33501,6 +33943,10 @@
          return nil;
      }
  
