@@ -251,14 +251,14 @@ struct BattSnapshot {
     uint32_t limitAckCount;
     bool limitPending;
     bool limitHeld;
+    uint32_t publishCount;
+    uint32_t suppressCount;
+    uint32_t acGlitchAbsorbed;
 };
 
-static inline uint32_t capacityMah(uint32_t value, uint32_t powerUnit, uint32_t designMv = 0u)
+static inline uint32_t capacityMah(uint32_t value, uint32_t powerUnit, uint32_t designMv = kNominalVoltageMv)
 {
-    const uint32_t mv = (designMv >= 5000u) ? designMv : kNominalVoltageMv;
-    return powerUnit == 0u
-        ? static_cast<uint32_t>((static_cast<uint64_t>(value) * 1000ULL) / mv)
-        : value;
+    return x1e_batt_policy::capacityToMah(value, powerUnit, designMv);
 }
 
 static inline bool dictionarySetNumber(OSDictionary *dictionary, const char *key, int64_t value, unsigned bits = 32u)
@@ -291,12 +291,9 @@ static inline OSDictionary *createBatteryData(const BattSnapshot &s)
     if (!data) return nullptr;
     const uint32_t mvNow = (s.voltageMv >= 5000u) ? s.voltageMv :
                            (s.designMv >= 5000u ? s.designMv : kNominalVoltageMv);
-    // powerUnit==0(mWh) 且 designMv==0 时必须使用固定标称电压换算 mAh，
-    // 禁止用实时电压 mvNow 作分母（防止拔电电压跌落导致 mAh 反向虚涨、低估真实耗电）
-    const uint32_t divMv = (s.designMv >= 5000u) ? s.designMv : kNominalVoltageMv;
-    const uint32_t remaining = capacityMah(s.curCap, s.powerUnit, divMv);
-    const uint32_t maximum = capacityMah(s.fullCap, s.powerUnit, divMv);
-    const uint32_t design = capacityMah(s.designCap, s.powerUnit, divMv);
+    const uint32_t remaining = capacityMah(s.curCap, s.powerUnit, s.designMv);
+    const uint32_t maximum = capacityMah(s.fullCap, s.powerUnit, s.designMv);
+    const uint32_t design = capacityMah(s.designCap, s.powerUnit, s.designMv);
     const uint32_t toEmptyMin = x1e_batt_policy::secondsToMinutes(s.times.tteSec);
     bool ok = dictionarySetString(data, "Serial", s.stableSerial[0] ? s.stableSerial : "X1E-BATTERY") &&
         dictionarySetNumber(data, "RemainingCapacity", remaining) &&
@@ -327,6 +324,9 @@ static inline OSDictionary *createBatteryData(const BattSnapshot &s)
 
 class AppleSmartBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(AppleSmartBattery)
+private:
+    bool fHasPublished = false;
+    x1e_batt_policy::PublishDigest fLastDigest{};
 public:
     IOReturn setProperties(OSObject *properties) override;
     void setNum(const char *key, int64_t val) {
@@ -364,7 +364,37 @@ public:
             OSSafeReleaseNULL(sym);
         }
     }
-    void publishSnapshot(const x1e_batt::BattSnapshot &s) {
+    bool publishSnapshot(const x1e_batt::BattSnapshot &s, bool force = false) {
+        const uint32_t tteMinutes = x1e_batt_policy::secondsToMinutes(s.times.tteSec);
+        const uint32_t ttfMinutes = x1e_batt_policy::secondsToMinutes(s.times.ttfSec);
+        const bool limitEnabled = s.limitAckCount > 0u && s.appliedStop < 100u;
+
+        x1e_batt_policy::PublishDigest digest{};
+        digest.external     = s.external;
+        digest.charging     = s.charging;
+        digest.full         = s.full;
+        digest.limitEnabled = limitEnabled;
+        digest.limitHeld    = s.limitHeld;
+        digest.limitPending = s.limitPending;
+        digest.percent      = s.percent;
+        digest.amperageMa   = s.amperageMa;
+        digest.voltageMv    = s.voltageMv;
+        digest.curCap       = s.curCap;
+        digest.fullCap      = s.fullCap;
+        digest.designCap    = s.designCap;
+        digest.cycleCount   = s.infoValid ? s.cycleCount : 0u;
+        digest.tempDeciK    = s.tempDeciK;
+        digest.tteMin       = tteMinutes;
+        digest.ttfMin       = ttfMinutes;
+        digest.chgSource    = s.chgSource;
+        digest.appliedStop  = s.appliedStop;
+        digest.powerUnit    = s.powerUnit;
+
+        if (!force && !x1e_batt_policy::shouldPublishUpdate(fHasPublished, fLastDigest, digest))
+            return false;
+        fLastDigest = digest;
+        fHasPublished = true;
+
         setBatteryInstalled(true);
         setExternalConnected(s.external);
         setExternalChargeCapable(s.external);
@@ -379,12 +409,9 @@ public:
         setFlag("FullyCharged", s.full);
         setFlag("AppleRawExternalConnected", s.external);
         setNum("InstantAmperage", s.amperageMa);
-        const uint32_t mvNow = (s.voltageMv >= 5000u) ? s.voltageMv :
-                               (s.designMv >= 5000u ? s.designMv : x1e_batt::kNominalVoltageMv);
-        const uint32_t divMv = (s.designMv >= 5000u) ? s.designMv : mvNow;
-        uint32_t rawCurMah = x1e_batt::capacityMah(s.curCap, s.powerUnit, divMv);
-        uint32_t rawFullMah = x1e_batt::capacityMah(s.fullCap, s.powerUnit, divMv);
-        uint32_t rawDesMah = x1e_batt::capacityMah(s.designCap, s.powerUnit, divMv);
+        uint32_t rawCurMah = x1e_batt::capacityMah(s.curCap, s.powerUnit, s.designMv);
+        uint32_t rawFullMah = x1e_batt::capacityMah(s.fullCap, s.powerUnit, s.designMv);
+        uint32_t rawDesMah = x1e_batt::capacityMah(s.designCap, s.powerUnit, s.designMv);
         setFlag("built-in", true);
         if (rawFullMah > 0) {
             setNum("AppleRawCurrentCapacity", rawCurMah);
@@ -398,9 +425,12 @@ public:
             const bool lowCap = (rawFullMah * 100u) < (rawDesMah * 80u);
             setNum(kIOPMPSBatteryHealthKey, lowCap ? kIOPMFairValue : kIOPMGoodValue);
         }
-        // X1E80100 BATTMGR_BAT_STATUS.temperature 在本机实测已是 0.01 C，不可再乘以 10
-        if (s.tempDeciK > 0u && s.tempDeciK < 12000u) {
-            setNum(kIOPMPSBatteryTemperatureKey, static_cast<int64_t>(s.tempDeciK));
+        if (x1e_batt_policy::tempCentiCValid(s.tempDeciK)) {
+            // Qualcomm X1E BAT_STATUS.temperature is in centi-Celsius (e.g. 2950 = 29.50 C),
+            // matching Apple Silicon AppleSmartBattery Temperature & VirtualTemperature units.
+            const int64_t centiC = static_cast<int64_t>(x1e_batt_policy::tempCentiC(s.tempDeciK));
+            setNum(kIOPMPSBatteryTemperatureKey, centiC);
+            setNum("VirtualTemperature", centiC);
         }
         clock_sec_t sec = 0;
         clock_usec_t usec = 0;
@@ -408,8 +438,6 @@ public:
         if (sec > 0) {
             setNum("UpdateTime", sec);
         }
-        const uint32_t tteMinutes = x1e_batt_policy::secondsToMinutes(s.times.tteSec);
-        const uint32_t ttfMinutes = x1e_batt_policy::secondsToMinutes(s.times.ttfSec);
         const bool wantFull = s.charging || (s.external && s.full);
         setTimeRemaining(static_cast<int>(wantFull ? ttfMinutes : tteMinutes));
         setNum("AvgTimeToEmpty", tteMinutes);
@@ -493,6 +521,7 @@ public:
             limitData->release();
         }
         updateStatus();
+        return true;
     }
 };
 
