@@ -473,6 +473,10 @@ static inline bool parseVpcCConfig(const uint8_t *p, uint32_t n, DecStreamConfig
     }
     if ((prof != 0u && prof != 2u) || (prof == 0u ? depth != 8u : depth != 10u))
         return fail("vpcc_prof_depth");
+    /* FFmpeg libavcodec/videotoolbox_vp9.c 直接将 AV_LEVEL_UNKNOWN(-99 -> 0x9D) 写入 vpcC.level；
+     * 部分封装器也会写入 0xFF 作为未指定占位符，此处按规范归一化为 0（未指定 level）。 */
+    if (lvlByte == 0x9Du || lvlByte == 0xFFu)
+        lvlByte = 0u;
     if (lvlByte != 0u && (lvlByte < 10u || lvlByte > 62u ||
         (lvlByte % 10u) > (lvlByte >= 50u ? 2u : 1u)))
         return fail("vpcc_lvl");
