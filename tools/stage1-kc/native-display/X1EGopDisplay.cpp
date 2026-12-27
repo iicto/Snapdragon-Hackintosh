@@ -948,7 +948,12 @@ private:
     bool fLatchPending = false, fLatchCompleting = false;
     uint64_t fGpuLateWork = 0;          // R2: main frames whose flip waited on GPU work submitted after swap_submit
     uint64_t fGpuFrameSkips = 0;
+    uint64_t fGpuSlowFrames = 0;        // main frames held for longer than one wait slice
+    uint64_t fGpuGaveUp = 0;            // main frames completed without a flip: the GPU did not finish within the limit
+    uint32_t fGpuSlowMaxUs = 0;
     uint32_t fLatchTicks = 0;
+    uint32_t fLatchHandledTicks = 0;    // VBLs since the copy thread handled the held swap
+    uint64_t fLatchArmed = 0;           // mach time the held swap was handed to the copy thread
     uint64_t fLatchDone = 0, fLatchHist[4] = {}, fLatchTimeouts = 0, fLatchNoFlip = 0, fLatchMaxTicks = 0;
     uint64_t fCopiesSkipped;
     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
@@ -3147,8 +3152,11 @@ static inline x1e_cpugov::Telemetry *x1eCpuTelemetry()
     return n;
 }
 
+static volatile int gX1ECpuGovDeepIdle = 0;
+
 static void x1eWakeCpuGovAsync(void)
 {
+    __atomic_store_n(&gX1ECpuGovDeepIdle, 0, __ATOMIC_RELEASE);
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_RELAXED) == 3)
         thread_call_enter(gX1ECpuGovCall);
 }
@@ -3394,8 +3402,13 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         uint64_t dl = 0;
         const bool boosted = inputBoost || animBoost || ioBoost;
         const bool active = uiActive || (lastTotalBusyPct >= 15u);
+        const bool allAtFloor = (gX1EClusterHwLvl[0] == 0u &&
+                                 gX1EClusterHwLvl[1] == 0u &&
+                                 gX1EClusterHwLvl[2] == 0u);
+        const bool deepIdle = (gov == 3) && !boosted && !active && allAtFloor && (lastTotalBusyPct < 10u);
+        __atomic_store_n(&gX1ECpuGovDeepIdle, deepIdle ? 1 : 0, __ATOMIC_RELEASE);
         uint32_t ms = (gov == 3)
-            ? x1e_cpugov::pollIntervalMs(pwrMode, boosted, active)
+            ? x1e_cpugov::pollIntervalMs(pwrMode, boosted, active, deepIdle)
             : ((gov == 2) ? 500u : 100u);
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ECpuGovCall, dl);
@@ -6205,7 +6218,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vtpv_armio_compat, CTLTYPE_INT | CTLFLAG
 static int x1eVpuStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char out[320];
+    char out[384];
     x1e_vpu33::formatStatus(out, sizeof(out));
     return SYSCTL_OUT(req, out, strlen(out) + 1u);
 }
@@ -8034,7 +8047,8 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
 
     if (gX1ELidPollCall) {
         uint64_t dl = 0;
-        clock_interval_to_deadline(50u, kMillisecondScale, &dl);
+        const bool steady = gX1ELidPublished && (curOpen == gX1ELidReportedState) && (gX1ELidCandStreak == 0u);
+        clock_interval_to_deadline(x1e_cpugov::lidPollIntervalMs(steady), kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ELidPollCall, dl);
     }
 }
@@ -10837,6 +10851,8 @@ void XnuDisplay::program_hardware_gated()
     if (surface && area * 16 >= static_cast<uint64_t>(fRenderWidth) * fRenderHeight) {
         if (!fFrames++ && !fPanel)
             PE_initialize_console(nullptr, kPEDisableScreen);
+        if (__atomic_load_n(&gX1ECpuGovDeepIdle, __ATOMIC_ACQUIRE) != 0)
+            x1eWakeCpuGovAsync();
         uint64_t now = mach_absolute_time(), gap = 0;
         if (fLastFrameTime)
             absolutetime_to_nanoseconds(now - fLastFrameTime, &gap);
@@ -10913,6 +10929,8 @@ void XnuDisplay::program_hardware_gated()
                 fRefreshLeft = kRefreshTicks;
                 fLatchPending = true;
                 fLatchTicks = 0;
+                fLatchHandledTicks = 0;
+                fLatchArmed = mach_absolute_time();
                 return;
             }
         }
@@ -11056,23 +11074,39 @@ void XnuDisplay::copyLoop()
                 }
             }
             const uint32_t rate = fRefreshHz >= 30 && fRefreshHz <= 240 ? fRefreshHz : 60;
-            const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) :
-                                    (seq && rate > 60 ? 6000000000ULL / rate : 100000000ULL);
-            const bool waitedOk = queried && x1e_gpu::waitForScanout(sf, work, budget,
-                [requestedAt]() {
-                    uint64_t elapsed = 0;
-                    absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
-                    return elapsed;
-                },
-                [&](uint64_t target, uint64_t remaining) {
-                    const uint32_t before = frameGpuWaitUs;
-                    const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
-                    if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
-                        ++fGpuLateWork;
-                        frameLateWork = true;
-                    }
-                    return ok;
+            const auto elapsedNs = [requestedAt]() {
+                uint64_t elapsed = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
+                return elapsed;
+            };
+            const auto waitFence = [&](uint64_t target, uint64_t remaining) {
+                const uint32_t before = frameGpuWaitUs;
+                const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
+                if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
+                    ++fGpuLateWork;
+                    frameLateWork = true;
+                }
+                return ok;
+            };
+            bool waitedOk = false;
+            if (queried && !seq) {
+                const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) : 100000000ULL;
+                waitedOk = x1e_gpu::waitForScanout(sf, work, budget, elapsedNs, waitFence);
+            } else if (queried) {
+                const x1e_gpu::SwapWait outcome = x1e_gpu::waitForSwap(sf, work, elapsedNs, waitFence, [&]() {
+                    return !__atomic_load_n(&fCopyStop, __ATOMIC_ACQUIRE) &&
+                           __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
                 });
+                waitedOk = outcome == x1e_gpu::SwapWait::Ready;
+                const uint64_t heldNs = elapsedNs();
+                if (heldNs > x1e_gpu::kSwapWaitSliceNs) {
+                    fGpuSlowFrames++;
+                    if (heldNs / 1000ULL > fGpuSlowMaxUs)
+                        fGpuSlowMaxUs = static_cast<uint32_t>(heldNs / 1000ULL);
+                }
+                if (outcome == x1e_gpu::SwapWait::GaveUp && ++fGpuGaveUp <= 20u)
+                    IOLog("XnuDisplay: frame not drawn after %llu us, completed without a flip\n", heldNs / 1000ULL);
+            }
             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
                 fGpuFrameSkips++;
@@ -11480,10 +11514,12 @@ void XnuDisplay::publishDpuDiagProperties_gated()
     setProperty("X1EDpuHwCursorUpdates", fDpuHwCursorUpdates, 64);
     publishCursorDiag();
     {
-        char lb[192];
-        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu",
+        char lb[320];
+        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu "
+                 "slow=%llu slowmax=%u gaveup=%llu",
                  gX1EPresentLatch, fLatchDone, fLatchHist[1], fLatchHist[2], fLatchHist[3],
-                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork);
+                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork,
+                 fGpuSlowFrames, fGpuSlowMaxUs, fGpuGaveUp);
         setProperty("X1EPresentLatch", lb);
         snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu relbuf=%llu",
                  gX1ESwapWaitRelease, fWaitCalls, fWaitNonBlock, fWaitBusy, fWaitReleased,
@@ -12707,10 +12743,10 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
 // release the previous swap's surfaces to WindowServer without it drawing into the buffer the DPU still scans out.
 void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
 {
-    static constexpr uint32_t kLatchTimeoutTicks = 8;   // GPU hang / lost request: never stall WindowServer for more than ~130 ms
     fLatchTicks++;
     bool ready = false;
     if (__atomic_load_n(&fFlipDoneSeq, __ATOMIC_ACQUIRE) == fLatchSeq) {
+        fLatchHandledTicks++;
         if (!__atomic_load_n(&fFlipDoneHw, __ATOMIC_RELAXED)) {
             fLatchNoFlip++;
             ready = true;
@@ -12722,10 +12758,13 @@ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
                 adrenoScanMark(0, 2u);   // F0-1: the previous buffer is off screen now
         }
     }
-    if (!ready && fLatchTicks < kLatchTimeoutTicks)
-        return;
-    if (!ready)
+    if (!ready) {
+        uint64_t heldNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - fLatchArmed, &heldNs);
+        if (!x1e_gpu::presentLatchExpired(fLatchHandledTicks, heldNs))
+            return;
         fLatchTimeouts++;
+    }
     fLatchDone++;
     fLatchHist[fLatchTicks < 4 ? fLatchTicks : 3]++;
     if (fLatchTicks > fLatchMaxTicks)

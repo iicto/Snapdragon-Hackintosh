@@ -89,8 +89,10 @@ static void testBatteryEfficiencyCurveAndEClusterCap()
     CHECK(decideClusterTarget(1u, in).targetLvl == 0u);
     CHECK(decideClusterTarget(2u, in).targetLvl == 0u);
 
-    // Heavy single-core burst on battery (maxU=84%) still unlocks 3.42 GHz on P-cluster.
+    // Heavy single-core burst on battery: 84% -> 2.98 GHz (lvl 10), >=88% unlocks full 3.42 GHz (lvl 12).
     in.maxU[0] = 84u;
+    CHECK(decideClusterTarget(0u, in).targetLvl == 10u);
+    in.maxU[0] = 90u;
     CHECK(decideClusterTarget(0u, in).targetLvl == 12u);
 
     // Single-cluster UI boost on battery lifts ONLY top1Cluster to 1.67 GHz (lvl 5); c1/c2 stay 0.
@@ -136,9 +138,15 @@ static void testBatteryEfficiencyCurveAndEClusterCap()
     auto efull = decideClusterTarget(2u, bg);
     CHECK(efull.targetLvl == 12u);
 
-    // Battery poll intervals are relaxed when idle.
+    // Battery poll intervals are relaxed when idle and back off further in deep idle.
+    CHECK(pollIntervalMs(kModePerformance, false, false, true) == 16u);
     CHECK(pollIntervalMs(kModeEfficiency, false, false) == 40u);
+    CHECK(pollIntervalMs(kModeEfficiency, false, false, true) == 150u);
     CHECK(pollIntervalMs(kModeEfficiency, true, true) == 16u);
+    CHECK(pollIntervalMs(kModeLowPower, false, false) == 50u);
+    CHECK(pollIntervalMs(kModeLowPower, false, false, true) == 200u);
+    CHECK(lidPollIntervalMs(true) == 150u);
+    CHECK(lidPollIntervalMs(false) == 50u);
     CHECK(holdTicksForRaise(kModeEfficiency, true) == 4u);
     CHECK(holdTicksForRaise(kModeEfficiency, false) == 2u);
 }
@@ -163,25 +171,29 @@ static void testClusterSmootherAntiOscillation()
     sm.filter(kModeEfficiency, rMax0, rSum0, outMax, outSum);
     sm.filter(kModeEfficiency, rMaxSpike, rSumSpike, outMax, outSum);
     CHECK(outMax[0] == 50u); // (10 + 90 + 1) >> 1 = 50
-    // 1st high-demand tick is capped by 2-tick turbo gate (<= lvl 7) & +2 ramp (lvl 6).
+    // Ticks 1..4 are held <= 2.19 GHz (lvl 7) by the 5-tick (~120 ms) sustained-turbo gate.
     CHECK(sm.stepUp(0u, kModeEfficiency, 3u, 12u) == 6u);
-    // 2nd consecutive high-demand tick unlocks ramp (+2 OPPs/tick): 6 -> 8 -> 10 -> 12.
-    CHECK(sm.stepUp(0u, kModeEfficiency, 6u, 12u) == 8u);
-    CHECK(sm.stepUp(0u, kModeEfficiency, 8u, 12u) == 10u);
-    CHECK(sm.stepUp(0u, kModeEfficiency, 10u, 12u) == 12u);
+    CHECK(sm.stepUp(0u, kModeEfficiency, 6u, 12u) == 7u);
+    CHECK(sm.stepUp(0u, kModeEfficiency, 7u, 12u) == 7u);
+    CHECK(sm.stepUp(0u, kModeEfficiency, 7u, 12u) == 7u);
+    // 5th consecutive high-demand tick unlocks ramp (+2 OPPs/tick): 7 -> 9 -> 11 -> 12.
+    CHECK(sm.stepUp(0u, kModeEfficiency, 7u, 12u) == 9u);
+    CHECK(sm.stepUp(0u, kModeEfficiency, 9u, 12u) == 11u);
+    CHECK(sm.stepUp(0u, kModeEfficiency, 11u, 12u) == 12u);
 
     // Instant UI responsiveness up to 1.92 GHz (lvl 6) from 710 MHz (lvl 0).
     CHECK(sm.stepUp(1u, kModeEfficiency, 0u, 5u) == 5u);
     CHECK(sm.stepUp(1u, kModeEfficiency, 0u, 6u) == 6u);
 
-    // Sustained 95% load converges >82% within 3 ticks (~72 ms).
+    // Sustained 95% load converges >= 88% within 4 ticks (~96 ms).
     sm.reset();
     sm.filter(kModeEfficiency, rMax0, rSum0, outMax, outSum);
     uint32_t rSust[3] = { 95u, 0u, 0u }, sSust[3] = { 95u, 0u, 0u };
     sm.filter(kModeEfficiency, rSust, sSust, outMax, outSum); // 53
     sm.filter(kModeEfficiency, rSust, sSust, outMax, outSum); // 74
     sm.filter(kModeEfficiency, rSust, sSust, outMax, outSum); // 85
-    CHECK(outMax[0] >= 82u);
+    sm.filter(kModeEfficiency, rSust, sSust, outMax, outSum); // 90
+    CHECK(outMax[0] >= 88u);
 }
 
 static void testLowPowerAndThermalCap()

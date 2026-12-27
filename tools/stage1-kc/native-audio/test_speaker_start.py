@@ -170,7 +170,7 @@ int main(){
 }
 """)
 
-check("playback", "static void haltOutput()", "static void startInputPath()", r"""
+check("playback", "static void haltOutput()", "// Same reset and setup as at start-up", r"""
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -239,6 +239,7 @@ check("enable_pa", "static bool enableSpeakersHardware()", "// WSA8845 DRE_CTL_1
 #include <cstdint>
 #include <cstdio>
 #include "X1ESoundWireDout.h"
+#include "X1EWsaSupply.h"
 using namespace x1e_audio;
 static bool live = true;
 static bool x1eAudioGlinkIsUp() { return live; }
@@ -262,11 +263,13 @@ struct Eng {
     uint32_t paUnknown = 0, primed = 0, phaseAt = 0;
     uint32_t paGainWooferReg = 0x0Cu, paGainTweeterReg = 0x0Eu;
     uint32_t ampState[4] = {}, ampDiag[4] = {};
+    uint8_t ampSupply[4] = {};
     uint32_t diagValid = 0xFu, irq0 = 0, irq1 = 0, sta1 = 0, fsmAt = 0;
     uint32_t paStartMask = 0, paAckPending = 1, paStarted = 0;
     struct { uintptr_t va = 1; } wsa0Map, wsa2Map;
     SwrMaster swr0, swr2;
 } gEng;
+static void readFaultCauses() { gEng.sta1 = 0x5A5A5A5Au; }
 static bool setSwrPortsForPlayback(SwrMaster &, bool) { return true; }
 static bool primeOutput() { return true; }
 static uint8_t gFakeOff[4] = {1, 2, 1, 2};
@@ -306,5 +309,269 @@ int main() {
     gFakeDiag[2] = 0x05020000u;
     assert(!enableSpeakersHardware() && gEng.paStartMask == (1u << 2) && gEng.sta1 != 0);
     puts("PASS enableSpeakersHardware unique_id offset binding (Yoga reversed & normal & mismatch & diag)");
+}
+""")
+
+# Everything from halting the graph to the per-loop decision, with chips that can
+# refuse to start, latch a fault while playing or never confirm a stop.
+check("recovery", "static void haltOutput()", "static void startInputPath()", r"""
+#include <cassert>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "X1ESpeakerRecovery.h"
+using namespace x1e_audio;
+enum { X1EAudioOutputRunning = 1, X1E_AR_OP_GRAPH_STOP, X1E_AR_OP_GRAPH_PREPARE,
+       X1E_AR_OP_GRAPH_START, kPeriodFrames = 480, kRingFrames = 4800,
+       kOutCh = 2, kDspOutCh = 4, kInFlight = 4 };
+static uint8_t err[4], err1[4];
+static bool busOk = true, link_ = true, stopOk = true, initOk = true;
+static unsigned refuse, starts, resets, pulses, reads;
+struct SwrMaster {
+    unsigned base;
+    bool readReg(uint8_t dev, uint16_t reg, uint8_t *out) {
+        ++reads;
+        const unsigned i = base + dev - 1u;
+        assert(i < 4);
+        *out = reg == 0x3435 ? (err[i] ? 0x20 : 0x2f) : reg == 0x3438 ? err[i] : err1[i];
+        return busOk;
+    }
+};
+struct Control { unsigned state = 0; } control;
+struct Engine {
+    bool spkRunning = false, spkGraphOk = true, outputRejected = false, speakersActive = false;
+    bool outputFenced = false, ampsReady = true, badPlaybackPeriod = false;
+    unsigned routeOff = 0, routePre = 0, paGuardFault = 0, paFault = 0;
+    unsigned paResets = 0, paChecks = 0, paLost = 0;
+    unsigned irq0 = 0, irq1 = 0, sta1 = 0;
+    uint32_t halOut4Ch = 0;
+    int lastErr = 0, stage = 70;
+    uint64_t playNext = 0;
+    struct { unsigned count = 0; } playback;
+    struct { uintptr_t va = 1; } lpiMap;
+    uint32_t ampState[4]{}, ampDiag[4]{};
+    SpeakerRecovery recovery;
+    SwrMaster swr0{0}, swr2{2};
+    Control *ctl = &control;
+    void *outRing = nullptr;
+} gEng;
+static void IOLog(const char *, ...) {}
+static bool x1eAudioGlinkIsUp() { return link_; }
+static unsigned causes;
+static void readFaultCauses() { assert(gEng.speakersActive); ++causes; } // before the stop clears them
+static bool clearStoppedPaLatches() { return true; }
+static uint32_t rxRouteStatus(bool) { return 0; }
+static uint64_t framesNow() { return 480; }
+static void fillPeriods() { gEng.playback.count = kInFlight; }
+static bool enableSpeakersHardware() {
+    ++starts;
+    if (refuse) { --refuse; memset(err, 2, 4); return false; }
+    return gEng.speakersActive = true;
+}
+static bool disableSpeakersHardware() { gEng.speakersActive = false; return true; }
+static bool spkGraphsCmd(unsigned op) { return op != X1E_AR_OP_GRAPH_STOP || stopOk; }
+static void pulseSpeakerReset(uintptr_t) { ++pulses; }
+static void initWsaAndSwr() {
+    assert(pulses == ++resets && !gEng.spkRunning && !gEng.playback.count);
+    gEng.stage = 50;
+    memset(err, 0, 4); memset(err1, 0, 4);
+    if ((gEng.ampsReady = initOk)) gEng.outputRejected = false;
+}
+""", r"""
+static uint64_t now;
+static void init() {
+    gEng = Engine{}; control = {}; memset(err, 0, 4); memset(err1, 0, 4);
+    busOk = link_ = stopOk = initOk = true;
+    refuse = starts = resets = pulses = reads = causes = 0; now = 1000;
+}
+static void run(unsigned ms) { for (uint64_t end = now + ms; now < end; now += 10) serviceOutput(true, now); }
+int main() {
+    init(); run(60000);
+    assert(starts == 1 && !resets && gEng.spkRunning && control.state && gEng.paChecks == 29);
+    serviceOutput(false, now);
+    assert(!gEng.spkRunning && !control.state);
+
+    init(); refuse = 1; run(190); assert(starts == 1 && !gEng.spkRunning && !resets);
+    run(30); assert(starts == 2 && resets == 1 && gEng.spkRunning && gEng.stage == 70 && !err[0]);
+
+    // A chip that never starts: three resets, then quiet until the next request.
+    init(); refuse = 1000; run(20000); assert(starts == 4 && resets == 3 && !gEng.spkRunning);
+    serviceOutput(false, now); run(20000); assert(starts == 8 && resets == 6);
+    init(); initOk = false; refuse = 1; run(20000); assert(starts == 1 && resets == 3 && !gEng.ampsReady);
+
+    for (unsigned i = 0; i < 4; ++i) {
+        init(); run(100); err[i] = 2; run(1950); assert(!gEng.paLost && gEng.spkRunning);
+        run(100); assert(gEng.paLost == 1 && causes == 1 && !gEng.spkRunning && !control.state);
+        assert(gEng.ampDiag[i] == 0x20000u && gEng.ampState[i] == 0x200000u);
+        run(300); assert(gEng.spkRunning && resets == 1 && starts == 2);
+        init(); run(100); err1[i] = 1; run(4000); assert(gEng.paLost == 1);
+    }
+    // One bad reading, or a bus that does not answer, is not a fault.
+    init(); run(100);
+    for (unsigned i = 0; i < 5; ++i) {
+        const unsigned checks = gEng.paChecks;
+        err[0] = 2; while (gEng.paChecks == checks) run(10);
+        err[0] = 0; run(300);
+        assert(gEng.paChecks == checks + 2 && !gEng.paLost && gEng.spkRunning);
+    }
+    init(); run(100); busOk = false; err[0] = 2; run(20000); assert(!gEng.paLost && gEng.spkRunning);
+    init(); run(100); err[0] = 2; link_ = false; run(20000); assert(!gEng.paLost);
+
+    // Faults that keep coming back stop after three resets; a steady 30 s starts over.
+    init(); for (int i = 0; i < 8; ++i) { run(3000); memset(err, 2, 4); run(5000); }
+    assert(resets == 3 && gEng.paLost == 4 && !gEng.spkRunning);
+    init(); for (int i = 0; i < 8; ++i) { run(33000); memset(err, 2, 4); run(5000); }
+    assert(resets == 8 && gEng.spkRunning);
+
+    // DMA slots stay untouched until the DSP confirms the stop.
+    init(); refuse = 1; stopOk = false; run(500);
+    assert(gEng.outputFenced && !resets && gEng.playback.count == kInFlight);
+    stopOk = true; run(2000); assert(!gEng.outputFenced && resets == 1 && gEng.spkRunning);
+    init(); run(100); stopOk = false; serviceOutput(false, now); assert(gEng.outputFenced);
+    stopOk = true; run(150); assert(!resets); run(100); assert(resets == 1 && gEng.spkRunning);
+
+    init(); refuse = 1; gEng.lpiMap.va = 0; run(5000); assert(!resets && !pulses);
+    init(); gEng.spkGraphOk = false; run(5000); assert(!starts && !resets && !gEng.recovery.tries);
+    puts("PASS steady playback, retry limits, fault while playing, bus errors, DMA fence, powered-off guards");
+}
+""")
+
+# Chip setup and start-up on a bus that keeps registers and can fail at any access.
+BUS = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include "X1ESpeakerRecovery.h"
+#include "X1EWsaSupply.h"
+using namespace x1e_audio;
+static bool link_ = true;
+static unsigned access_, failAt, slept;
+static bool x1eAudioGlinkIsUp() { return link_; }
+static void IOSleep(unsigned ms) { slept += ms; }
+struct SwrMaster {
+    struct { uintptr_t va = 1; } mmio;
+    uint32_t devStatus = 0x14;
+    uint64_t devIdByNum[3] = { 0, 0x21, 0x20 };
+    std::map<uint16_t, uint8_t> reg[3];
+    std::map<uint16_t, unsigned> at[3]; // last write, in bus order
+    bool cleared[3] = {};
+    unsigned supplyReads = 0, supplyValidAfter = 0;
+    bool step() { return ++access_ != failAt; }
+    bool readReg(uint8_t dev, uint16_t r, uint8_t *out) {
+        assert(dev >= 1 && dev <= 2);
+        if (!step()) return false;
+        *out = r == kWsaVphxStatus && supplyReads++ < supplyValidAfter ? 0x21 : reg[dev][r];
+        return true;
+    }
+    bool writeReg(uint8_t dev, uint16_t r, uint8_t v) {
+        assert(dev >= 1 && dev <= 2);
+        if (!step()) return false;
+        if (r == 0x3585 || r == 0x3586) cleared[dev] = v == 0 && reg[dev][r] == 0xff;
+        reg[dev][r] = v; at[dev][r] = access_;
+        return true;
+    }
+    bool updateReg(uint8_t dev, uint16_t r, uint8_t mask, uint8_t val) {
+        uint8_t cur = 0;
+        return readReg(dev, r, &cur) && writeReg(dev, r, (uint8_t)((cur & ~mask) | (val & mask)));
+    }
+};
+"""
+
+check("chip", "static bool initWsa884xChip", "static bool setSwrPortsForPlayback", BUS, r"""
+static SwrMaster bus;
+static uint8_t otp, supply, raw;
+static bool run(uint8_t status, uint8_t known, unsigned after = 0) {
+    bus = SwrMaster{}; access_ = slept = 0; link_ = true; supply = known; raw = 0xee;
+    bus.reg[1] = { { 0x3880, 5 }, { 0x3430, 1 }, { 0x348b, 1 }, { 0x3040, 0xd3 }, { 0x304c, 0xc6 }, { kWsaVphxStatus, status } };
+    bus.supplyValidAfter = after;
+    return initWsa884xChip(bus, 1, otp, supply, raw);
+}
+int main() {
+    unsigned total = 0;
+    for (uint8_t s = 0; s <= 4; ++s) {
+        failAt = 0;
+        assert(run(s, 0));
+        auto &r = bus.reg[1];
+        const bool named = s >= 1 && s <= 3;
+        assert(otp == 5 && raw == s && supply == (named ? s : 0) && bus.reg[2].empty());
+        assert(!(r[0x3430] & 1) && !(r[0x348b] & 1) && r[0x304c] == 0xc6); // amplifier off, overcurrent limit kept
+        assert(r[0x3504] == (named ? 0xdd : 0x1d));
+        assert(r.count(0x3005) == named && r.count(0x3045) == (s == 2));
+        // The per-supply thresholds come after the single-cell table.
+        assert(r[0x34e1] == wsaClshVth(supply, 0) && r[0x34ef] == wsaClshVth(supply, 14));
+        assert(bus.supplyReads == (named ? 1u : 5u) && slept == (named ? 0u : 5u));
+        total = access_;
+        for (failAt = 1; failAt <= total; ++failAt) assert(!run(s, 0));
+    }
+    failAt = 0;
+    assert(run(3, 0, 2) && supply == 3 && raw == 3 && bus.supplyReads == 3);
+    assert(run(0x21, 2) && supply == 2 && raw == 0x21 && bus.reg[1][0x3504] == 0xdd && bus.supplyReads == 1);
+    puts("PASS supply detection, retained after a bus reset, every bus failure");
+}
+""")
+
+check("enable", "static bool enableSpeakersHardware()", "// WSA8845 DRE_CTL_1", BUS + r"""
+struct Map { uintptr_t va = 0; };
+struct Engine {
+    bool speakersActive = false, ampsReady = true;
+    unsigned paUnknown = 0, primed = 0, phaseAt = 0, irq0 = 0, irq1 = 0, sta1 = 0, fsmAt = 0;
+    unsigned paStartMask = 0, paAckPending = 7, paStarted = 0;
+    uint32_t paGainWooferReg = 0x0Cu, paGainTweeterReg = 0x0Eu;
+    uint32_t diagValid = 0xf, ampState[4]{}, ampDiag[4]{};
+    uint8_t ampSupply[4]{};
+    Map wsa0Map, wsa2Map;
+    SwrMaster swr0, swr2;
+} gEng;
+static uint64_t nowMs() { return 1; }
+static void wr32(uintptr_t, uint32_t, uint32_t) {}
+static bool setSwrPortsForPlayback(SwrMaster &, bool) { return true; }
+static bool primeOutput() { return true; }
+static bool soundWireSlaveIsWoofer(uint64_t, uint64_t, uint8_t dev) { return dev == 2; }
+static uint32_t soundWireSlaveDpOffset(bool woofer, unsigned) { return woofer ? 1u : 2u; }
+static unsigned badMask, causes;
+static void readFaultCauses() { ++causes; }
+static void sampleAmplifiers() {
+    for (unsigned i = 0; i < 4; ++i) {
+        gEng.ampState[i] = 0x802f000fu | (soundWireSlaveDpOffset(i & 1, 1) << 8);
+        gEng.ampDiag[i] = 0x050000b0u | (badMask >> i & 1 ? 0x20000u : 0u);
+    }
+}
+""", r"""
+static bool run(uint8_t supply) {
+    gEng = Engine{}; access_ = causes = 0; link_ = true;
+    for (auto &s : gEng.ampSupply) s = supply;
+    return enableSpeakersHardware();
+}
+int main() {
+    const uint8_t want[4] = { 0xd4, 0xd4, 0xc4, 0xb4 };
+    unsigned total = 0;
+    for (uint8_t supply = 0; supply < 4; ++supply) {
+        failAt = 0; badMask = 0;
+        assert(run(supply) && gEng.speakersActive && gEng.paStarted == 1 && !causes);
+        for (SwrMaster *bus : { &gEng.swr0, &gEng.swr2 })
+            for (unsigned dev = 1; dev <= 2; ++dev) {
+                auto &at = bus->at[dev];
+                const uint8_t wantGain = dev == 2 ? ((0x0Cu << 1) | 1u) : ((0x0Eu << 1) | 1u);
+                assert(bus->reg[dev][0x3091] == want[supply] && bus->reg[dev][0x34b1] == wantGain);
+                assert(bus->reg[dev][0x3430] == 1 && bus->cleared[dev]);
+                for (uint16_t reg : { 0x3091, 0x3585, 0x3586, 0x348b, 0x34b1 }) assert(at[reg] && at[reg] < at[0x3430]);
+            }
+        total = access_;
+        for (failAt = 1; failAt <= total; ++failAt) assert(!run(supply) && !gEng.speakersActive && gEng.paUnknown);
+    }
+    failAt = 0;
+    for (uint8_t i = 0; i < 4; ++i) { // each amplifier uses its own limit
+        gEng = Engine{}; access_ = 0;
+        gEng.ampSupply[i] = 2;
+        assert(enableSpeakersHardware());
+        for (unsigned j = 0; j < 4; ++j)
+            assert((j < 2 ? gEng.swr0 : gEng.swr2).reg[1 + (j & 1)][0x3091] == (i == j ? 0xc4 : 0xd4));
+        badMask = 1u << i;
+        assert(!run(2) && !gEng.speakersActive && causes == 1 && gEng.paStartMask == badMask);
+        badMask = 0;
+    }
+    puts("PASS current limits, fault status cleared before the start, every bus failure");
 }
 """)

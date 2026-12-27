@@ -23,8 +23,8 @@ enabled = true
 # Optional DPU 9.2 zero-copy FP16 ('RGhA') scanout: x1e-dpu-fp16-hw=1 (default 0, preserves CPU LUT->AR30 path).
 # Optional Stage 3 native eDP HDR/XDR EDR pipeline: x1e-hdr=1 (default 0; auto-enables x1e-dpu-fp16-hw=1 and
 # requires a parametric TRC ICC profile + omitting x1e-fb-bgra=1 for deep framebuffers; see docs/<lang>/install.md).
-# Experimental only, default off. x1e-gpu-raw=1 enables cross-ring dependency waits.
-# Under load these waits can time out and reject a submission. Use a separate test entry.
+# x1e-gpu-raw (default 1): a submission waits for the other GPU ring to finish the shared pages it reads.
+# The wait is bounded and never rejects a submission. x1e-gpu-raw=0 turns it off for comparison.
 # Deep sleep (X1E-78-100, see docs/<lang>/sleep.md): append x1e-sleep=1 x1e-gpu-slumber=1 to enable
 # native PSCI_CPU_OFF + PSCI_CPU_SUSPEND(0x4200c354)/SYSTEM_SUSPEND (default pd_mode=4, rpmh_mask=0x546,
 # pdc_mode=3, OLED EL_ON3+GPIO70 cold power-off, GPU RSCC+CX_GDSC, DISPCC gate, ADSP SMP2P/Power-Limits).

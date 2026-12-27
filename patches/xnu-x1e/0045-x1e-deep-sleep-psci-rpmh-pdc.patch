@@ -6622,7 +6622,7 @@
  	}
  	uint32_t max_s = 0u;
  	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
-@@ -849,13 +3866,58 @@
+@@ -849,13 +3866,64 @@
  	}
  	PE_parse_boot_argn("x1e-sleep-kbd", &x1e_sleep_kbd_wake, sizeof(x1e_sleep_kbd_wake));
  	PE_parse_boot_argn("x1e-sleep-wdt", &x1e_sleep_wdt_en, sizeof(x1e_sleep_wdt_en));
@@ -6682,8 +6682,14 @@
 +	    x1e_sleep_mask_irq, x1e_sleep_psci, x1e_sleep_psci_osi, x1e_sleep_psci_state);
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, x1e_sleep_init);
++
++bool
++x1e_s2idle_osi_is_active(void)
++{
++	return x1e_psci_osi_active;
++}
  
-@@ -871,5 +3933,36 @@
+@@ -871,5 +3939,37 @@
  bool x1e_s2idle_take_wake_utc(unsigned long *secs __unused, unsigned int *usecs __unused) { return false; }
  void x1e_sleep_system_up(void) {}
  size_t x1e_sleep_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
@@ -6718,6 +6724,7 @@
 +uint32_t x1e_sleep_get_pd_test_last(void) { return 0u; }
 +int  x1e_sleep_run_pd_test(uint32_t kind __unused) { return ENOTSUP; }
 +size_t x1e_rpmh_tcs_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported\n") : 0u; }
++bool x1e_s2idle_osi_is_active(void) { return false; }
  
  #endif /* defined(__arm64__) && defined(BCM2837) */
 --- a/osfmk/arm64/x1e_s2idle.h
@@ -6730,7 +6737,7 @@
  
  bool x1e_sleep_enabled(void);
  int  x1e_sleep_set_enabled(int enable);
-@@ -61,6 +62,35 @@
+@@ -61,6 +62,36 @@
  bool x1e_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs);
  void x1e_sleep_system_up(void);
  size_t x1e_sleep_format(char *buf, size_t len);
@@ -6763,6 +6770,7 @@
 +uint32_t x1e_sleep_get_pd_test_last(void);
 +int  x1e_sleep_run_pd_test(uint32_t kind);
 +size_t x1e_rpmh_tcs_format(char *buf, size_t len);
++bool x1e_s2idle_osi_is_active(void);
  
  __END_DECLS
  

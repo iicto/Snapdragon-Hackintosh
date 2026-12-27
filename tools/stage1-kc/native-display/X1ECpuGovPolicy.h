@@ -127,7 +127,7 @@ static inline ClusterDecision decideClusterTarget(uint32_t d, const GovInputs &i
         // Battery / Efficiency profile: smooth progressive curve with 12-core aware
         // thresholds so light browsing/video stays in 0.71-1.92 GHz while genuine
         // sustained or chip-wide multi-core workloads still unlock full 3.42 GHz.
-        if (mU >= 82u || sU >= 220u || (in.totalBusyPct >= 450u && d == in.busiestCluster)) {
+        if (mU >= 88u || sU >= 220u || (in.totalBusyPct >= 450u && d == in.busiestCluster)) {
             lvl = 12u; // 3417600 kHz
         } else if (mU >= 70u || sU >= 165u) {
             lvl = 10u; // 2976000 kHz
@@ -221,13 +221,21 @@ static inline ClusterDecision decideClusterTarget(uint32_t d, const GovInputs &i
     return out;
 }
 
-static inline uint32_t pollIntervalMs(x1e_power::EffectiveMode mode, bool boosted, bool active)
+static inline uint32_t pollIntervalMs(x1e_power::EffectiveMode mode,
+                                      bool boosted,
+                                      bool active,
+                                      bool deepIdle = false)
 {
     if (mode == x1e_power::kModePerformance)
         return boosted ? 8u : 16u;
     if (mode == x1e_power::kModeEfficiency)
-        return boosted ? 16u : (active ? 24u : 40u);
-    return boosted ? 24u : 50u;
+        return boosted ? 16u : (active ? 24u : (deepIdle ? 150u : 40u));
+    return boosted ? 24u : (active ? 40u : (deepIdle ? 200u : 50u));
+}
+
+static inline uint32_t lidPollIntervalMs(bool steady)
+{
+    return steady ? 150u : 50u;
 }
 
 static inline uint32_t holdTicksForRaise(x1e_power::EffectiveMode mode, bool uiBoost)
@@ -289,11 +297,12 @@ struct ClusterSmoother {
     uint32_t stepUp(uint32_t d, x1e_power::EffectiveMode mode, uint32_t curLvl, uint32_t wantLvl) {
         if (d >= kNumClusters || mode == x1e_power::kModePerformance)
             return wantLvl;
-        // Require >= 2 consecutive high-demand ticks before crossing 2.19 GHz into turbo.
+        // Require >= 5 consecutive high-demand ticks (~120 ms) before crossing 2.19 GHz into
+        // Oryon's high-voltage turbo cliff, damping short foreground/telemetry bursts on battery.
         if (wantLvl > kNonTurboCapLvl) {
             if (turboStreak[d] < 255u)
                 ++turboStreak[d];
-            if (turboStreak[d] < 2u)
+            if (turboStreak[d] < 5u)
                 wantLvl = kNonTurboCapLvl;
         } else {
             turboStreak[d] = 0u;
