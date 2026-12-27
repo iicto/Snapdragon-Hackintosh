@@ -208,8 +208,24 @@ def lowering_source(text):
 
 def cabi_source(text):
     assert "fc_cache.map.size() >= 512u" in text
+    # B4: Mesa ir3_compiler_create() 对 gen>=5 默认把 max_workgroup_count[0..2] 设为 65535，
+    # 会诱发 NIR 将 workgroup_id 乘数降为 16-bit 导致 >65535 threadgroups 派发静默截断覆写。
+    # 统一清零全部 6 个 ir3_compiler* 实例，并升级着色器缓存版本号后缀（+wg32）强制失效旧 .nmir3 缓存。
+    text = replace_once(
+        text,
+        "    if (ctx->ir3->gen >= 7) {",
+        """    for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx, ctx->ir3_gfx_safe,
+                                   ctx->ir3_nosalu, ctx->ir3_nosalu_safe}) {
+        if (c) {
+            c->nir_options.max_workgroup_count[0] = 0;
+            c->nir_options.max_workgroup_count[1] = 0;
+            c->nir_options.max_workgroup_count[2] = 0;
+        }
+    }
+    if (ctx->ir3->gen >= 7) {""",
+    )
     return replace_once(text, "    return sRev.c_str();", """
-    static const std::string sYogaRev = sRev + "+x1e-depth2-ordered-mips+loopfmad1";
+    static const std::string sYogaRev = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32";
     return sYogaRev.c_str();""")
 
 

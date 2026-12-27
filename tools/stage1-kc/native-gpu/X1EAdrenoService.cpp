@@ -1959,6 +1959,20 @@ static int x1eGpuPreemptAgingSysctl(struct sysctl_oid *oidp, void *arg1, int arg
     return 0;
 }
 
+static int x1eGpuPreemptIb1ListSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int value = x1eGpuGetPreemptIb1List() ? 1 : 0;
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (value < 0 || value > 1)
+        return EINVAL;
+    x1eGpuSetPreemptIb1List(value != 0);
+    return 0;
+}
+
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0,
@@ -1969,6 +1983,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_aging_us,
                   nullptr, 0,
                   x1eGpuPreemptAgingSysctl, "I",
                   "X1E 4.52: Ring 1 anti-starvation aging threshold in us (1000..500000)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_ib1list,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuPreemptIb1ListSysctl, "I",
+                  "X1E A6: mid-submission IB1LIST_START/END preemption on non-desktop ring (0=off, 1=on)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ddr_bw_floor,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EDdrBwFloor), (0 << 16) | 1,
@@ -2348,6 +2367,7 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_lpm_max_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt_aging_us);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt_ib1list);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_r1_depth);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_r1_pace_ms);
         sysctl_register_oid(&sysctl__debug_x1e_ddr_bw_floor);
@@ -2497,8 +2517,9 @@ void x1eAdrenoServiceRefreshTelemetry()
     x1eGpuGetPreemptStats(&ps);
     char pb[256];
     snprintf(pb, sizeof(pb),
-             "mode=%u active=%u dead=%u aperture=%#x/%#x r0=%llu r1=%llu trig=%llu comp=%llu nudge=%llu tmo=%llu cpSw=%llu lastUs=%u",
-             ps.mode, ps.active ? 1u : 0u, ps.dead ? 1u : 0u, ps.apertureAvail, ps.apertureRet,
+             "mode=%u active=%u dead=%u ib1=%u aperture=%#x/%#x r0=%llu r1=%llu trig=%llu comp=%llu nudge=%llu tmo=%llu cpSw=%llu lastUs=%u",
+             ps.mode, ps.active ? 1u : 0u, ps.dead ? 1u : 0u, ps.ib1List ? 1u : 0u,
+             ps.apertureAvail, ps.apertureRet,
              static_cast<unsigned long long>(ps.ringSubmits[0]),
              static_cast<unsigned long long>(ps.ringSubmits[1]),
              static_cast<unsigned long long>(ps.triggers),

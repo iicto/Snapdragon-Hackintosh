@@ -284,6 +284,7 @@ static volatile int32_t gX1EGpuLlcc = 1;
 static volatile int32_t gX1EGpuPtWb = 1;
 static volatile int32_t gX1EGpuTlbVa = 1;
 static volatile int32_t gX1EGpuTlbBatch = 1;
+static volatile int32_t gX1EGpuPreemptIb1List = 1;
 
 struct IoMdSegProvider {
     IOMemoryDescriptor *desc = nullptr;
@@ -2035,8 +2036,12 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
     PE_parse_boot_argn("x1e-gpu-tlb-batch", &tlbBatchArg, sizeof(tlbBatchArg));
     __atomic_store_n(&gX1EGpuTlbBatch, tlbBatchArg ? 1 : 0, __ATOMIC_RELEASE);
 
-    IOLog("[x1e-gpu] === Stage 4.3b GPU CP/SQE/PM4 Bring-up (sqe=%u zap=%u preempt=%u pages2m=%d llcc=%d ptWb=%d tlbVa=%d tlbBatch=%d) ===\n",
-          x1e_sqe_fw_size, x1e_zap_fw_size, preemptArg, gX1EGpu2mPages, gX1EGpuLlcc, gX1EGpuPtWb, gX1EGpuTlbVa, gX1EGpuTlbBatch);
+    uint32_t preemptIb1ListArg = 1u;
+    PE_parse_boot_argn("x1e-gpu-preempt-ib1list", &preemptIb1ListArg, sizeof(preemptIb1ListArg));
+    __atomic_store_n(&gX1EGpuPreemptIb1List, preemptIb1ListArg ? 1 : 0, __ATOMIC_RELEASE);
+
+    IOLog("[x1e-gpu] === Stage 4.3b GPU CP/SQE/PM4 Bring-up (sqe=%u zap=%u preempt=%u ib1list=%d pages2m=%d llcc=%d ptWb=%d tlbVa=%d tlbBatch=%d) ===\n",
+          x1e_sqe_fw_size, x1e_zap_fw_size, preemptArg, gX1EGpuPreemptIb1List, gX1EGpu2mPages, gX1EGpuLlcc, gX1EGpuPtWb, gX1EGpuTlbVa, gX1EGpuTlbBatch);
     if (x1e_sqe_fw_size < 64u || x1e_sqe_fw_size > kSizeSqe) {
         IOLog("[x1e-gpu] Invalid SQE firmware size %u\n", x1e_sqe_fw_size);
         return false;
@@ -2492,7 +2497,7 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     uint32_t r = 0u;
 
     constexpr uint32_t kRingDwords = kSizeRing / 4u;
-    const uint64_t needed = (usePreempt ? 72u : 28u) + count * 4ULL;
+    const uint64_t needed = x1e_gpu::ringSubmitBudgetDwords(usePreempt, count);
     if (needed >= kRingDwords) {
         IOLockUnlock(gCp.lock);
         return kIOReturnNoSpace;
@@ -2659,6 +2664,8 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
 
     const uint64_t mIova = (r == 0u) ? kIovaMemptrs0 : kIovaMemptrs1;
     const uint64_t recIova = (r == 0u) ? kIovaPreemptRec0 : kIovaPreemptRec1;
+    const bool allowMidPreempt = x1e_gpu::allowMidSubmissionPreempt(
+        usePreempt, r, __atomic_load_n(&gX1EGpuPreemptIb1List, __ATOMIC_ACQUIRE) != 0);
 
     // Prologue: BR sync + UCHE flush/invalidate + WFI (+ preemption pseudo-regs & amble) + BOTH threads + IFPC disable
     uint32_t prologue[11] = {
@@ -2687,8 +2694,25 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         ringEmitOn(r, prologue, 11u);
     }
 
+    // A6: 非桌面环开启中段抢占区间（RM6_IB1LIST_START）；每段 IB1 开头会切 BR/BV 线程，多段之间须先退出抢占并汇合 BR/BV。
+    if (allowMidPreempt) {
+        const uint32_t startMarker[2] = {
+            pm4Type7(0x65u, 1u), x1e_gpu::kCpSetMarkerIb1ListStart,
+        };
+        ringEmitOn(r, startMarker, 2u);
+    }
+
     // Emit each user IB1
     for (uint32_t i = 0; i < count; i++) {
+        if (i > 0u && allowMidPreempt) {
+            const uint32_t betweenIbs[8] = {
+                pm4Type7(0x65u, 1u), x1e_gpu::kCpSetMarkerIb1ListEnd,   // CP_SET_MARKER RM6_IB1LIST_END
+                pm4Type7(0x17u, 1u), (1u << 31) | 1u,                   // CP_THREAD_CONTROL SYNC|BR
+                pm4Type7(0x17u, 1u), 3u,                                // CP_THREAD_CONTROL BOTH
+                pm4Type7(0x65u, 1u), x1e_gpu::kCpSetMarkerIb1ListStart, // CP_SET_MARKER RM6_IB1LIST_START
+            };
+            ringEmitOn(r, betweenIbs, 8u);
+        }
         uint32_t ib[4] = {
             pm4Type7(0x3Fu, 3u),
             static_cast<uint32_t>(iovas[i]),
@@ -2696,6 +2720,13 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
             dwords[i],
         };
         ringEmitOn(r, ib, 4u);
+    }
+
+    if (allowMidPreempt) {
+        const uint32_t endMarker[2] = {
+            pm4Type7(0x65u, 1u), x1e_gpu::kCpSetMarkerIb1ListEnd,
+        };
+        ringEmitOn(r, endMarker, 2u);
     }
 
     // Epilogue: sync BR + CACHE_CLEAN timestamp fence to memptrs[r]+4 + marker restore (+ yield)
@@ -3093,6 +3124,7 @@ void x1eGpuGetPreemptStats(X1EGpuPreemptStats *out)
     out->allocated      = gCp.preemptAllocated;
     out->active         = gCp.preemptReady && !gCp.preempt.dead && (out->mode > 0u);
     out->dead           = gCp.preempt.dead;
+    out->ib1List        = (__atomic_load_n(&gX1EGpuPreemptIb1List, __ATOMIC_ACQUIRE) != 0);
     out->loadedRing     = gCp.preempt.loadedRing;
     out->armed          = gCp.preempt.armed;
     out->agingUs        = gCp.preempt.agingUs;
@@ -3136,6 +3168,16 @@ void x1eGpuSetPreemptAgingUs(uint32_t us)
 uint32_t x1eGpuGetPreemptAgingUs()
 {
     return gCp.preempt.agingUs;
+}
+
+void x1eGpuSetPreemptIb1List(bool enable)
+{
+    __atomic_store_n(&gX1EGpuPreemptIb1List, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+bool x1eGpuGetPreemptIb1List()
+{
+    return __atomic_load_n(&gX1EGpuPreemptIb1List, __ATOMIC_ACQUIRE) != 0;
 }
 
 void x1eGpuSetScanoutUbwcEnabled(bool enabled)

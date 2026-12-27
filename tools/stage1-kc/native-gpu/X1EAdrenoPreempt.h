@@ -23,6 +23,24 @@ static constexpr uint32_t kPreemptNudge1Us        = 10000u;    // 10 ms
 static constexpr uint32_t kPreemptNudge2Us        = 50000u;    // 50 ms
 static constexpr uint32_t kPreemptSwitchTimeoutUs = 1000000u;  // 1 s
 
+// A6: CP_SET_MARKER render-mode values (MARKER_MODE=0, adreno_pm4.xml A6XX-A7XX)
+static constexpr uint32_t kCpSetMarkerIb1ListStart = 0x0Du;    // RM6_IB1LIST_START
+static constexpr uint32_t kCpSetMarkerIb1ListEnd   = 0x0Eu;    // RM6_IB1LIST_END
+
+// A6: 仅在非桌面环 (ring != 0) 启用中段抢占，防止低优负载打断 WindowServer 合成。
+inline bool allowMidSubmissionPreempt(bool usePreempt, uint32_t ring, bool ib1ListEnabled)
+{
+    return usePreempt && (ring != 0u) && ib1ListEnabled;
+}
+
+// A6: 计算单次提交所需的环形缓冲区最坏容量（覆盖 IB1LIST_START/END 及多 IB1 间 8-dword BR/BV 同步）。
+inline uint64_t ringSubmitBudgetDwords(bool usePreempt, uint32_t count)
+{
+    const uint64_t ibWords = static_cast<uint64_t>(count) * 4ULL +
+                             ((usePreempt && count > 1u) ? (static_cast<uint64_t>(count) - 1ULL) * 8ULL : 0ULL);
+    return (usePreempt ? 76ULL : 28ULL) + ibWords;
+}
+
 // XNU bsd/sys/resource_private.h PRIO_DARWIN_GPU_* values
 static constexpr int32_t kGpuRoleDeny       = 2;
 static constexpr int32_t kGpuRoleBackground = 3;

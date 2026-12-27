@@ -112,6 +112,7 @@ struct X1EGpuPreemptStats {
     bool     allocated;
     bool     active;
     bool     dead;
+    bool     ib1List;
     uint32_t loadedRing;
     bool     armed;
     uint32_t agingUs;
@@ -130,6 +131,8 @@ void     x1eGpuSetPreemptMode(uint32_t mode);
 uint32_t x1eGpuGetPreemptMode();
 void     x1eGpuSetPreemptAgingUs(uint32_t us);
 uint32_t x1eGpuGetPreemptAgingUs();
+void     x1eGpuSetPreemptIb1List(bool enable);
+bool     x1eGpuGetPreemptIb1List();
 void     x1eGpuSetScanoutUbwcEnabled(bool enabled);
 bool     x1eGpuGetScanoutUbwcEnabled();
 void     x1eGpuGetPtStats(uint32_t *outUsed, uint32_t *outMax, uint64_t *outL2Blocks);
