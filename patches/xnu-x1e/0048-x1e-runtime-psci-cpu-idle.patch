@@ -688,11 +688,7 @@ index 1111111..2222222 100644
  #include <arm/machine_routines.h>
  #include <machine/atomic.h>
  #include <machine/machine_cpc.h>
-@@ -266,9 +272,719 @@
- extern void arm64_force_wfi_clock_gate(void);
- #if defined(APPLETYPHOON)
- // <rdar://problem/15827409>
- extern void typhoon_prepare_for_wfi(void);
+@@ -270,6 +276,716 @@
  extern void typhoon_return_from_wfi(void);
  #endif
  
@@ -1408,12 +1404,8 @@ index 1111111..2222222 100644
 +
  #if HAS_RETENTION_STATE
  extern void arm64_retention_wfi(void);
-@@ -809,13 +1525,17 @@ cpu_idle(void)
- 			os_atomic_inc(&virt_wfi_entries, relaxed);
- 			os_atomic_inc(&virt_idle_entries, relaxed);
- 			os_atomic_inc(&virt_idle_exit[3], relaxed);
- #if HAS_RETENTION_STATE
- 			arm64_retention_wfi();
+ #endif
+@@ -814,9 +1530,13 @@ cpu_idle(void)
  #else
  #if defined(__arm64__) && defined(BCM2837)
  			extern bool x1e_cpuidle_wait(int cpu, uint64_t now_abs, uint64_t rtc_pop);
@@ -1428,6 +1420,7 @@ index 1111111..2222222 100644
 -			__builtin_arm_wfi();
  #endif
  			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
+ 		}
 @@ -1435,6 +2155,22 @@ cpu_machine_idle_init(boolean_t from_boot)
  		if (PE_parse_boot_argn("idle-wfe", &idle_wfe, sizeof(idle_wfe))) {
  			idle_wfe_poll = idle_wfe != 0;
