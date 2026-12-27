@@ -44,8 +44,10 @@ static inline uint64_t x1e_thermal_pressure_from_state(int64_t state)
     if (state == 1)
         return X1E_OSX_THERMAL_PRESSURE_MODERATE;
     if (state == 2)
-        return X1E_OSX_THERMAL_PRESSURE_TRAPPING;
-    return X1E_OSX_THERMAL_PRESSURE_SLEEPING;
+        return X1E_OSX_THERMAL_PRESSURE_HEAVY;
+    // Wave 3A: 4-stage envelope (0=Nominal, 1=Fair, 2=Serious, 3=Critical) caps at TRAPPING(3);
+    // NEVER emit SLEEPING(4), which triggers macOS forced thermal sleep.
+    return X1E_OSX_THERMAL_PRESSURE_TRAPPING;
 }
 
 static inline bool x1e_thermal_pressure_should_post(uint64_t last, uint64_t next)

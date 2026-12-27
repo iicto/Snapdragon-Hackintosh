@@ -22,7 +22,7 @@ static constexpr uint32_t kTxMboxCmd0Off   = 0x104u; // 0x100 + chan(0)*8 + 0x4
 static constexpr uint32_t kRxMboxStatOff   = 0x4400u;
 static constexpr uint32_t kRxMboxClearOff  = 0x4800u;
 
-// ARM SCMI Shared Memory layout (polling mode, flags=0)
+// ARM SCMI Shared Memory layout (polling mode, flags=0, 0x200 B window -> 121 payload words)
 struct ScmiShmem {
     volatile uint32_t reserved;
     volatile uint32_t channel_status; // bit 0: CHANNEL_FREE, bit 1: CHANNEL_ERROR
@@ -30,27 +30,73 @@ struct ScmiShmem {
     volatile uint32_t flags;          // bit 0: INTR_ENABLED (0 = polling)
     volatile uint32_t length;         // 4 (header) + payload bytes
     volatile uint32_t msg_header;
-    volatile uint32_t msg_payload[64];
+    volatile uint32_t msg_payload[121];
 };
 
-static constexpr uint32_t kChanFree        = (1u << 0);
-static constexpr uint32_t kChanError       = (1u << 1);
+static constexpr uint32_t kChanFree          = (1u << 0);
+static constexpr uint32_t kChanError         = (1u << 1);
 
-static constexpr uint8_t  kProtoPerf       = 0x13u;
-static constexpr uint8_t  kMsgVersion      = 0x00u;
-static constexpr uint8_t  kMsgDomAttrs     = 0x03u;
-static constexpr uint8_t  kMsgDescLevels   = 0x05u;
-static constexpr uint8_t  kMsgLevelSet     = 0x07u;
-static constexpr uint8_t  kMsgLevelGet     = 0x08u;
+static constexpr uint8_t  kProtoPerf         = 0x13u;
+static constexpr uint8_t  kMsgVersion        = 0x00u;
+static constexpr uint8_t  kMsgDomAttrs       = 0x03u;
+static constexpr uint8_t  kMsgDescLevels     = 0x04u; // ARM DEN0056 PERFORMANCE_DESCRIBE_LEVELS
+static constexpr uint8_t  kMsgLimitsSet      = 0x05u; // ARM DEN0056 PERFORMANCE_LIMITS_SET
+static constexpr uint8_t  kMsgLevelSet       = 0x07u;
+static constexpr uint8_t  kMsgLevelGet       = 0x08u;
 
-static constexpr uint32_t kNumDomains      = 3u;
+static constexpr uint32_t kDomLevelIndexing  = (1u << 25); // SCMI Perf v4.0 level_index_mode
+static constexpr uint32_t kMaxRxWords        = 120u;
+static constexpr uint32_t kNumDomains        = 3u;
 
 struct XferResult {
     int rc;             // 0 = OK, negative = transport error, >0 = SCMI error (negated)
     int32_t scmiStatus; // 0 = SCMI_SUCCESS
     uint32_t rxWords;   // payload words excluding status
-    uint32_t rx[32];
+    uint32_t rx[kMaxRxWords];
 };
+
+static inline uint32_t perfLevelStrideWords(uint32_t perfVer, uint32_t numRet, uint32_t rxWords)
+{
+    if (perfVer >= 0x40000u)
+        return 5u; // SCMI Perf v4.0: value, power_cost, attributes, indicative_freq_khz, level_index
+    if (perfVer != 0u)
+        return 3u; // SCMI Perf v1..v3: value, power_cost, attributes
+    if (numRet > 0u && rxWords > 1u && ((rxWords - 1u) / numRet) >= 5u)
+        return 5u;
+    return 3u;
+}
+
+static inline uint32_t parseDescribeLevels(uint32_t perfVer, bool levelIndexing,
+                                           const uint32_t *rx, uint32_t rxWords,
+                                           uint32_t *outLevels, uint32_t *outIndicativeKhz,
+                                           uint32_t maxOut, uint32_t *outNumRet,
+                                           uint32_t *outNumRem)
+{
+    if (outNumRet) *outNumRet = 0u;
+    if (outNumRem) *outNumRem = 0u;
+    if (!rx || rxWords < 1u)
+        return 0u;
+    const uint32_t numRet = rx[0] & 0xFFFu;
+    const uint32_t numRem = (rx[0] >> 16) & 0xFFFFu;
+    if (outNumRet) *outNumRet = numRet;
+    if (outNumRem) *outNumRem = numRem;
+    if (numRet == 0u)
+        return 0u;
+
+    const uint32_t stride = perfLevelStrideWords(perfVer, numRet, rxWords);
+    uint32_t parsed = 0u;
+    for (uint32_t j = 0u; j < numRet && parsed < maxOut; ++j) {
+        const uint32_t base = 1u + j * stride;
+        if (base + stride > rxWords)
+            break;
+        const uint32_t levelKey = (stride == 5u && levelIndexing) ? rx[base + 4u] : rx[base + 0u];
+        const uint32_t indKhz   = (stride == 5u) ? rx[base + 3u] : 0u;
+        if (outLevels)        outLevels[parsed]        = levelKey;
+        if (outIndicativeKhz) outIndicativeKhz[parsed] = indKhz;
+        ++parsed;
+    }
+    return parsed;
+}
 
 static inline uint32_t makeHeader(uint8_t proto, uint8_t msgId, uint16_t token)
 {
@@ -86,10 +132,11 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     }
 
     // 2. Populate SCMI shared memory in polling mode (flags = 0)
+    const uint32_t expectedHdr = makeHeader(proto, msgId, token);
     shm->channel_status = 0u;
     shm->flags = 0u;
     shm->length = 4u + txCount * 4u;
-    shm->msg_header = makeHeader(proto, msgId, token);
+    shm->msg_header = expectedHdr;
     for (uint32_t i = 0; i < txCount; ++i) {
         shm->msg_payload[i] = txWords[i];
     }
@@ -119,6 +166,10 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     }
 
     __asm__ volatile("dmb sy" ::: "memory");
+    if (shm->msg_header != expectedHdr) {
+        r.rc = -7; // stale or mismatched SCMI header
+        return r;
+    }
     uint32_t len = shm->length;
     if (len < 8u) {
         r.rc = -5;
@@ -127,7 +178,7 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     r.scmiStatus = static_cast<int32_t>(shm->msg_payload[0]);
     uint32_t dataBytes = len - 8u;
     uint32_t words = (dataBytes + 3u) / 4u;
-    if (words > 32u) words = 32u;
+    if (words > kMaxRxWords) words = kMaxRxWords;
     r.rxWords = words;
     for (uint32_t i = 0; i < words; ++i) {
         r.rx[i] = shm->msg_payload[1u + i];

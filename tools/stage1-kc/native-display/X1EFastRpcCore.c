@@ -70,8 +70,10 @@ int x1e_frpc_pack_invoke(uint8_t *dma_va, uint64_t dma_iova, uint32_t dma_cap,
                              + X1E_FRPC_MAX_CRCLIST * 4u + 4u;
 
     uint32_t cur = align_up(metalen, X1E_FRPC_ALIGN);
+    if (cur < metalen || cur > dma_cap) return -12;
     for (uint32_t i = 0; i < n; ++i) {
         if (args[i].len > 0u) {
+            if (cur > UINT32_MAX - (X1E_FRPC_ALIGN - 1u)) return -12;
             cur = align_up(cur, X1E_FRPC_ALIGN);
             out_layout->arg_off[i] = cur;
             out_layout->arg_len[i] = args[i].len;
@@ -79,6 +81,7 @@ int x1e_frpc_pack_invoke(uint8_t *dma_va, uint64_t dma_iova, uint32_t dma_cap,
             cur += args[i].len;
         }
     }
+    if (cur > UINT32_MAX - 4095u) return -12;
     const uint32_t aligned_sz = align_up(cur, 4096u);
     if (aligned_sz > dma_cap) return -12;
 
@@ -151,13 +154,17 @@ int x1e_frpc_decode_inbufs(uint32_t n_inbufs, const uint8_t *wire, uint32_t wire
 
     uint32_t pos = 0u;
     for (uint32_t i = 0; i < n_inbufs; ++i) {
-        if (pos + 4u > wire_len) return -71;
+        if (pos > wire_len || 4u > wire_len - pos) return -71;
         const uint32_t sz = fr_rd32(wire + pos);
         pos += 4u;
         if (sz > 0u) {
             const uint32_t rem = pos & 7u;
-            if (rem) pos += (8u - rem);
-            if (sz > wire_len || pos > wire_len - sz) return -71;
+            if (rem) {
+                const uint32_t pad = 8u - rem;
+                if (pad > wire_len - pos) return -71;
+                pos += pad;
+            }
+            if (sz > wire_len - pos) return -71;
             out_bufs[i].ptr = wire + pos;
             out_bufs[i].len = sz;
             pos += sz;
@@ -176,7 +183,7 @@ uint32_t x1e_frpc_encode_outbufs(uint32_t n_outbufs, const X1EFrpcOutBuf *out_bu
 
     uint32_t pos = 0u;
     for (uint32_t i = 0; i < n_outbufs; ++i) {
-        if (pos + 4u > dst_cap) return 0u;
+        if (pos > dst_cap || 4u > dst_cap - pos) return 0u;
         const uint32_t sz = out_bufs[i].len;
         fr_wr32(dst + pos, sz);
         pos += 4u;
@@ -184,11 +191,11 @@ uint32_t x1e_frpc_encode_outbufs(uint32_t n_outbufs, const X1EFrpcOutBuf *out_bu
             const uint32_t rem = pos & 7u;
             if (rem) {
                 const uint32_t pad = 8u - rem;
-                if (pos + pad > dst_cap) return 0u;
+                if (pad > dst_cap - pos) return 0u;
                 memset(dst + pos, 0, pad);
                 pos += pad;
             }
-            if (sz > dst_cap || pos > dst_cap - sz) return 0u;
+            if (sz > dst_cap - pos) return 0u;
             if (out_bufs[i].ptr) memcpy(dst + pos, out_bufs[i].ptr, sz);
             else memset(dst + pos, 0, sz);
             pos += sz;

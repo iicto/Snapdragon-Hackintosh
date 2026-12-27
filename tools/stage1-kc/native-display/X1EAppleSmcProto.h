@@ -31,6 +31,7 @@ static constexpr uint32_t kKeyChls                   = 0x43484c53u; // 'CHLS'
 static constexpr uint32_t kKeyBsec                   = 0x42534543u; // 'BSEC'
 static constexpr uint32_t kKeyBscl                   = 0x4253434cu; // 'BSCL'
 static constexpr uint32_t kKeyBsei                   = 0x42534549u; // 'BSEI'
+static constexpr uint32_t kKeyMshp                   = 0x4d534850u; // 'MSHP' (High Power Mode capability)
 
 static constexpr uint32_t kTypeHex                   = 0x6865785fu; // 'hex_'
 static constexpr uint32_t kTypeUi8                   = 0x75693820u; // 'ui8 '
@@ -68,6 +69,7 @@ struct SmcState {
     uint8_t chlsFlags;
     bool    shipEnabled;
     bool    shipHeld;
+    bool    mshpEnabled = true;
 };
 
 enum class SmcIoStatus : uint8_t {
@@ -223,6 +225,26 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
                 // Metadata only.
             } else if (in.data8 == kCmdReadKey) {
                 plan.out.bytes[0] = state.shipEnabled ? (state.shipHeld ? 2u : 1u) : 0u;
+            } else if (in.data8 == kCmdWriteKey) {
+                plan.ioStatus = SmcIoStatus::NotWritable;
+            } else {
+                plan.ioStatus = SmcIoStatus::Unsupported;
+            }
+            break;
+
+        case kKeyMshp:
+            if (!state.mshpEnabled) {
+                plan.knownKey   = false;
+                plan.out.result = kSmcKeyNotFound;
+                break;
+            }
+            plan.out.dataSize       = 1u;
+            plan.out.dataType       = kTypeUi8;
+            plan.out.dataAttributes = kAttrRead;
+            if (in.data8 == kCmdGetKeyInfo) {
+                // Metadata only.
+            } else if (in.data8 == kCmdReadKey) {
+                plan.out.bytes[0] = 1u;
             } else if (in.data8 == kCmdWriteKey) {
                 plan.ioStatus = SmcIoStatus::NotWritable;
             } else {

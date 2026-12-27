@@ -274,6 +274,50 @@ void testUnknownKeyAndFourCC()
     assert(strcmp(fourcc, "A??B") == 0);
 }
 
+void testMshpKey()
+{
+    using namespace x1e_smc;
+    SmcState enabledState{80u, 0u, false, false, true};
+    SmcState disabledState{80u, 0u, false, false, false};
+
+    uint8_t inBuf[168] = {};
+    uint8_t outBuf[168] = {};
+    memset(outBuf, 0xCC, sizeof(outBuf));
+
+    // GetKeyInfo when enabled
+    SmcParam80 req{};
+    req.key   = kKeyMshp;
+    req.data8 = kCmdGetKeyInfo;
+    memcpy(inBuf, &req, sizeof(req));
+    auto plan = evaluateStructCall(inBuf, 168u, outBuf, 168u, enabledState, false);
+    assert(plan.ioStatus == SmcIoStatus::Success && plan.knownKey && plan.smcResult == kSmcSuccess);
+    SmcParam80 rep{};
+    memcpy(&rep, outBuf, sizeof(rep));
+    assert(rep.dataSize == 1u && rep.dataType == kTypeUi8 && rep.dataAttributes == kAttrRead);
+    for (size_t i = kStructSize80; i < kStructSize168; ++i) assert(outBuf[i] == 0u);
+
+    // ReadKey returns 1 when enabled
+    req.data8 = kCmdReadKey;
+    plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), enabledState, false);
+    assert(plan.ioStatus == SmcIoStatus::Success && plan.knownKey && rep.result == kSmcSuccess && rep.bytes[0] == 1u);
+
+    // WriteKey rejected as NotWritable
+    req.data8 = kCmdWriteKey;
+    plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), enabledState, true);
+    assert(plan.ioStatus == SmcIoStatus::NotWritable);
+
+    // Disabled -> kSmcKeyNotFound (0x84), never 0x00
+    req.data8 = kCmdReadKey;
+    plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), disabledState, false);
+    assert(plan.ioStatus == SmcIoStatus::Success && !plan.knownKey && rep.result == kSmcKeyNotFound);
+
+    // cmd 8 (GET_KEY_FROM_INDEX) with residual 'MSHP' key still returns 0xb8
+    req.key   = kKeyMshp;
+    req.data8 = kCmdGetKeyFromIndex;
+    plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), enabledState, false);
+    assert(plan.ioStatus == SmcIoStatus::Success && plan.isKeyEnum && rep.result == kSmcKeyIndexOutOfBounds);
+}
+
 } // namespace
 
 int main()
@@ -282,6 +326,7 @@ int main()
     testKeyEnumAndTailZeroing();
     testChlsAndBatteryKeys();
     testUnknownKeyAndFourCC();
-    puts("PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified");
+    testMshpKey();
+    puts("PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, CHLS/BSEC/BSCL/BSEI, and MSHP verified");
     return 0;
 }

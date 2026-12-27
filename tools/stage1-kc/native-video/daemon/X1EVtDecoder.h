@@ -21,8 +21,16 @@ constexpr uint32_t kAsyncReplyCap   = 4u;
 constexpr uint32_t kMaxDecAuBytes   = 4u * 1024u * 1024u;
 constexpr int32_t  kVtInvCancelled  = -12911;
 
+static inline constexpr bool isHevcFourcc(uint32_t f) {
+    return f == cc("hvc1") || f == cc("hev1");
+}
+
+static inline constexpr uint32_t canonicalCodecFourcc(uint32_t f) {
+    return (f == cc("hev1")) ? cc("hvc1") : f;
+}
+
 struct DecStreamConfig {
-    uint32_t codecFourcc = 0; /* 'avc1', 'hvc1', 'vp09', 'av01' */
+    uint32_t codecFourcc = 0; /* 'avc1', 'hvc1', 'hev1', 'vp09', 'av01' */
     uint32_t width       = 0;
     uint32_t height      = 0;
     uint32_t codedW      = 0;
@@ -47,7 +55,7 @@ struct DecStreamConfig {
     }
 
     bool sameParams(const DecStreamConfig &o) const {
-        if (codecFourcc != o.codecFourcc ||
+        if (canonicalCodecFourcc(codecFourcc) != canonicalCodecFourcc(o.codecFourcc) ||
             bitDepth != o.bitDepth ||
             nalLenSize != o.nalLenSize ||
             rawCfgAtom != o.rawCfgAtom) {
@@ -56,7 +64,7 @@ struct DecStreamConfig {
         // Wave 1 (A5): For H.264/HEVC, SPS parameter sets decide the coded dimensions;
         // container sample descriptions may report 1080 vs 1088 for the same stream.
         // VP9/AV1 configuration atoms carry no dimensions, so container width/height still count.
-        if (codecFourcc == cc("avc1") || codecFourcc == cc("hvc1")) {
+        if (codecFourcc == cc("avc1") || isHevcFourcc(codecFourcc)) {
             return codedW == o.codedW && codedH == o.codedH;
         }
         return width == o.width && height == o.height;
@@ -588,7 +596,7 @@ static inline bool parseFdsParam(const uint8_t *msg, uint32_t len, uint32_t expe
     const uint32_t fourcc = be32(pFds.value + 4);
     const uint32_t w = be16(pFds.value + 32);
     const uint32_t h = be16(pFds.value + 34);
-    if (fourcc != expectCodec || !w || !h || ((w | h) & 1u)) return fail("codec_or_dims");
+    if (canonicalCodecFourcc(fourcc) != canonicalCodecFourcc(expectCodec) || !w || !h || ((w | h) & 1u)) return fail("codec_or_dims");
 
     const uint8_t *extAt = pFds.value + 86u;
     const uint8_t *extEnd = pFds.value + declSize;
@@ -600,7 +608,7 @@ static inline bool parseFdsParam(const uint8_t *msg, uint32_t len, uint32_t expe
         if (!nextAtom(extAt, extEnd, a)) return fail("ext_atom_layout");
         if (a.type == cc("sinf")) return fail("drm_sinf"); /* 拒绝 DRM 保护流，回退 Apple 路径 */
         if ((fourcc == cc("avc1") && a.type == cc("avcC")) ||
-            (fourcc == cc("hvc1") && a.type == cc("hvcC")) ||
+            (isHevcFourcc(fourcc) && a.type == cc("hvcC")) ||
             (fourcc == cc("vp09") && a.type == cc("vpcC")) ||
             (fourcc == cc("av01") && a.type == cc("av1C"))) {
             cfgBytes = a.body;
@@ -615,7 +623,7 @@ static inline bool parseFdsParam(const uint8_t *msg, uint32_t len, uint32_t expe
     cfg.height = h;
     if (fourcc == cc("avc1")) {
         if (!parseAvcCConfig(cfgBytes, cfgLen, cfg)) return fail("parseAvcC");
-    } else if (fourcc == cc("hvc1")) {
+    } else if (isHevcFourcc(fourcc)) {
         const char *hwhy = "parseHvcC";
         if (!parseHvcCConfig(cfgBytes, cfgLen, cfg, &hwhy)) return fail(hwhy);
     } else if (fourcc == cc("vp09")) {
@@ -645,7 +653,7 @@ static inline bool parseSampleFdsc(const uint8_t *fdscBody, uint32_t fdscSize,
         else if (a.type == cc("vdim") && a.size == 8u) { w = le32(a.body); h = le32(a.body + 4); }
         else if (a.type == cc("extn")) { extnBody = a.body; extnSize = a.size; }
     }
-    if (mdia != cc("vide") || cod != expectCodec || !w || !h || !extnBody) return false;
+    if (mdia != cc("vide") || canonicalCodecFourcc(cod) != canonicalCodecFourcc(expectCodec) || !w || !h || !extnBody) return false;
 
     Atom dictAtom;
     const uint8_t *ea = extnBody, *ee = extnBody + extnSize;
@@ -676,8 +684,8 @@ static inline bool parseSampleFdsc(const uint8_t *fdscBody, uint32_t fdscSize,
     const uint8_t *sa = sdeaDict.body, *se = sdeaDict.body + sdeaDict.size;
     const uint8_t *cfgBytes = nullptr;
     uint32_t cfgLen = 0;
-    const uint16_t wantIdx = (expectCodec == cc("hvc1")) ? 112u : (expectCodec == cc("avc1")) ? 105u : 0xFFFFu;
-    const char *wantName = (expectCodec == cc("hvc1")) ? "hvcC"
+    const uint16_t wantIdx = isHevcFourcc(expectCodec) ? 112u : (expectCodec == cc("avc1")) ? 105u : 0xFFFFu;
+    const char *wantName = isHevcFourcc(expectCodec) ? "hvcC"
                          : (expectCodec == cc("avc1")) ? "avcC"
                          : (expectCodec == cc("vp09")) ? "vpcC" : "av1C";
     uint32_t matchCount = 0u;
@@ -723,7 +731,7 @@ static inline bool parseSampleFdsc(const uint8_t *fdscBody, uint32_t fdscSize,
     cfg.width = w;
     cfg.height = h;
     if (expectCodec == cc("avc1")) return parseAvcCConfig(cfgBytes, cfgLen, cfg);
-    if (expectCodec == cc("hvc1")) return parseHvcCConfig(cfgBytes, cfgLen, cfg);
+    if (isHevcFourcc(expectCodec)) return parseHvcCConfig(cfgBytes, cfgLen, cfg);
     if (expectCodec == cc("vp09")) return parseVpcCConfig(cfgBytes, cfgLen, cfg);
     if (expectCodec == cc("av01")) return parseAv1CConfig(cfgBytes, cfgLen, cfg);
     return false;
@@ -1531,7 +1539,7 @@ static inline NSArray *buildDecoderInventory() {
     };
     return @[
         @{
-            @"VTCodecType" : @[@"hvc1"],
+            @"VTCodecType" : @[@"hvc1", @"hev1"],
             @"CMClassImplementationName" : @"X1E Paravirt HEVC Decoder",
             @"IsPreferredInternalPlugin" : @NO,
             @"VTRating" : @(400),
@@ -1590,7 +1598,7 @@ static inline NSArray *buildDecoderInventory() {
 }
 
 static inline NSDictionary *buildDecoderCapabilities(uint32_t codec) {
-    if (codec == cc("hvc1")) {
+    if (isHevcFourcc(codec)) {
         NSDictionary *s = @{
             @"VTIsHardwareAccelerated" : @YES,
             @"VTMaxDecodeLevel" : @(183),

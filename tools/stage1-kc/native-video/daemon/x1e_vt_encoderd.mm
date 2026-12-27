@@ -3110,7 +3110,7 @@ static void handleGuestPacket(const X1EVtHostPacketHeader *hdr, const uint8_t *p
             return;
         }
         const uint32_t codec = be32(pCod.value);
-        if (codec != cc("hvc1") && codec != cc("avc1") &&
+        if (codec != cc("hvc1") && codec != cc("hev1") && codec != cc("avc1") &&
             codec != cc("vp09") && codec != cc("av01")) {
             WireBuilder w(h.type, kFlagReply, h.uuid, h.request);
             w.s32(cc(",err"), kVtUnsupported);
@@ -3138,7 +3138,7 @@ static void handleGuestPacket(const X1EVtHostPacketHeader *hdr, const uint8_t *p
             gDecSessions[key] = ds;
         }
         if (oldDec) oldDec->stopSession();
-        NSString *hostVer = (codec == cc("hvc1")) ? @"X1E VPU33 HEVC"
+        NSString *hostVer = (codec == cc("hvc1") || codec == cc("hev1")) ? @"X1E VPU33 HEVC"
                           : (codec == cc("avc1")) ? @"X1E VPU33 AVC"
                           : (codec == cc("vp09")) ? @"X1E VPU33 VP9"
                                                   : @"X1E VPU33 AV1";

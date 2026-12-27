@@ -67,6 +67,10 @@ struct X1EPlatformShared {
     // Sleep IRQ quiescing for PCIe4 Wi-Fi MSI (INTID 173 / SPI 141)（尾部追加，保持既有偏移兼容）
     void (*volatile wifiPreSleepFn)(void);
     void (*volatile wifiPostWakeFn)(void);
+
+    // Wave 3A: ThermalEnvelope -> GPU DCVS 跨 kext 热压桥接（仅尾部追加，保持既有偏移兼容）
+    volatile uint32_t gpuThermalPressure;
+    volatile int32_t  gpuTempDeciC;
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

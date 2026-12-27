@@ -55,6 +55,7 @@
 #include "X1ECpuGovPolicy.h"
 #include "X1EMemlat.h"
 #include "X1ETsens.h"
+#include "X1EThermalEnvelope.h"
 #include "X1EYogaEC.h"
 #include "X1EAdspSurvey.h"
 #include "X1EBattery.h"
@@ -2762,10 +2763,25 @@ static IOLock *gX1ETsensLock = nullptr;
 static IOMemoryMap *gX1ETsensMaps[x1e_tsens::kNumControllers] = {};
 static volatile uint8_t *gX1ETsensBases[x1e_tsens::kNumControllers] = {};
 static bool gX1ETsensMapFailed = false;
+static uint32_t gX1ETsensSavedUpLowMask[x1e_tsens::kNumControllers] = {};
+static volatile uint32_t gX1ETsensSuspendState = 0u; // 0=active, 1=masked for sleep
 static x1e_tsens::Snapshot gX1ETsensLastSnap = {};
 static volatile int32_t gX1EThermalLimitC = 95;
-static volatile int32_t gX1EThermalState = 0; // 0=normal, 1=soft(2.52GHz), 2=crit(806MHz+GPU390)
+static volatile int32_t gX1EThermalState = 0; // 0=Nominal, 1=Fair, 2=Serious, 3=Critical
 static volatile uint32_t gX1EThermalMaxLvl = 12u;
+static volatile uint32_t gX1EThermalClusterMaxLvl[3] = { 12u, 12u, 12u };
+static x1e_thermal::DomainEnvelope gX1ECpuEnv[3] = {};
+static x1e_thermal::DomainEnvelope gX1EGpuEnv = {};
+static x1e_thermal::BoardThermalState gX1EBoardEnv = {};
+static IOLock *gX1EEcLock = nullptr;
+static int gX1EEcTempC = -1;
+static IOMemoryMap *gX1EEcI2c5Map = nullptr;
+static volatile uint8_t *gX1EEcI2c5Base = nullptr;
+static uint64_t gX1EEcLastSampleNs = 0ULL;
+static uint8_t gX1EEcCachedTemps[6] = {};
+static bool gX1EEcCachedTempsValid = false;
+static uint32_t gX1EIopmLastWarnLevel = 0xFFFFFFFFu;
+static uint32_t gX1EIopmLastCpuPct = 0xFFFFFFFFu;
 
 static bool x1eCpuFreqEnsureMappedLocked()
 {
@@ -2839,15 +2855,17 @@ static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
     uint32_t ver = (rv.rc == 0 && rv.rxWords >= 1u) ? rv.rx[0] : 0u;
 
     uint32_t dom0 = 0u;
+    bool domLevelIndexing = false;
     auto ra = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                     x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgDomAttrs,
                                     &dom0, 1, gX1EScmiToken++, x1eAuxDelayUs);
     if (ra.rc == 0 && ra.rxWords >= 4u) {
+        domLevelIndexing = (ra.rx[0] & x1e_cpufreq::kDomLevelIndexing) != 0u;
         gX1ECpuSustainedKhz = ra.rx[2];
         gX1ECpuSustainedLvl = ra.rx[3];
     }
 
-    // Enumerate OPPs for domain 0
+    // Enumerate OPPs for domain 0 (SCMI Perf v4.0 uses 5-word entries, v1..v3 uses 3-word entries)
     gX1ECpuLevelCount = 0u;
     uint32_t idx = 0u;
     for (int page = 0; page < 4 && gX1ECpuLevelCount < 32u; ++page) {
@@ -2857,17 +2875,12 @@ static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
                                         req, 2, gX1EScmiToken++, x1eAuxDelayUs);
         if (rl.rc != 0 || rl.rxWords < 1u)
             break;
-        uint32_t numRet = rl.rx[0] & 0xFFFu;
-        uint32_t numRem = (rl.rx[0] >> 16) & 0xFFFFu;
-        // Each level entry is 3 words (12 bytes): perf_level, power_cost, attrs
-        // In SCMI v3.2 (>= 0x40000), entry is 6 words (24 bytes); detect from rxWords!
-        uint32_t stride = (numRet > 0u && ((rl.rxWords - 1u) / numRet) >= 6u) ? 6u : 3u;
-        for (uint32_t j = 0; j < numRet && gX1ECpuLevelCount < 32u; ++j) {
-            uint32_t wOff = 1u + j * stride;
-            if (wOff < rl.rxWords) {
-                gX1ECpuLevels[gX1ECpuLevelCount++] = rl.rx[wOff];
-            }
-        }
+        uint32_t numRet = 0u, numRem = 0u;
+        uint32_t parsed = x1e_cpufreq::parseDescribeLevels(
+            ver, domLevelIndexing, rl.rx, rl.rxWords,
+            &gX1ECpuLevels[gX1ECpuLevelCount], nullptr,
+            32u - gX1ECpuLevelCount, &numRet, &numRem);
+        gX1ECpuLevelCount += parsed;
         idx += numRet;
         if (numRem == 0u || numRet == 0u)
             break;
@@ -3033,81 +3046,225 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW | 
 extern "C" uint32_t avenrun[3];
 extern "C" uint32_t sched_load_average;
 
+static bool x1eTsensEnsureMappedLocked()
+{
+    if (gX1ETsensBases[0] != nullptr)
+        return true;
+    if (gX1ETsensMapFailed)
+        return false;
+    bool allOk = true;
+    for (uint32_t c = 0; c < x1e_tsens::kNumControllers; ++c) {
+        IODeviceMemory *m = IODeviceMemory::withRange(x1e_tsens::kTmPhys[c], x1e_tsens::kTmSize);
+        if (!m) {
+            allOk = false;
+            break;
+        }
+        gX1ETsensMaps[c] = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+        m->release();
+        if (!gX1ETsensMaps[c]) {
+            allOk = false;
+            break;
+        }
+        gX1ETsensBases[c] = reinterpret_cast<volatile uint8_t *>(gX1ETsensMaps[c]->getVirtualAddress());
+    }
+    if (!allOk) {
+        gX1ETsensMapFailed = true;
+        for (uint32_t c = 0; c < x1e_tsens::kNumControllers; ++c) {
+            gX1ETsensBases[c] = nullptr;
+            if (gX1ETsensMaps[c]) {
+                gX1ETsensMaps[c]->release();
+                gX1ETsensMaps[c] = nullptr;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+static void x1eTsensSuspendPrepare()
+{
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gX1ETsensSuspendState, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    if (!gX1ETsensLock) gX1ETsensLock = IOLockAlloc();
+    if (gX1ETsensLock) IOLockLock(gX1ETsensLock);
+    if (x1eTsensEnsureMappedLocked()) {
+        for (uint32_t c = 0; c < x1e_tsens::kNumControllers; ++c) {
+            (void)x1e_tsens::applySuspendMask(gX1ETsensBases[c], &gX1ETsensSavedUpLowMask[c],
+                                              x1e_tsens::kSensorsPerController, true);
+        }
+    }
+    if (gX1ETsensLock) IOLockUnlock(gX1ETsensLock);
+}
+
+static void x1eTsensSuspendFinish()
+{
+    uint32_t expected = 1u;
+    if (!__atomic_compare_exchange_n(&gX1ETsensSuspendState, &expected, 0u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    if (gX1ETsensLock) IOLockLock(gX1ETsensLock);
+    for (uint32_t c = 0; c < x1e_tsens::kNumControllers; ++c) {
+        if (gX1ETsensBases[c])
+            x1e_tsens::restoreSuspendMask(gX1ETsensBases[c], gX1ETsensSavedUpLowMask[c]);
+    }
+    if (gX1ETsensLock) IOLockUnlock(gX1ETsensLock);
+}
+
+static volatile uint8_t *x1eEcEnsureI2c5MappedLocked()
+{
+    if (gX1EEcI2c5Base)
+        return gX1EEcI2c5Base;
+    if (IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize)) {
+        gX1EEcI2c5Map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+        m->release();
+        if (gX1EEcI2c5Map)
+            gX1EEcI2c5Base = reinterpret_cast<volatile uint8_t *>(gX1EEcI2c5Map->getVirtualAddress());
+    }
+    return gX1EEcI2c5Base;
+}
+
+static void x1eThermalPublishIopm(x1e_thermal::Stage overallStage, uint32_t minCpuPermille)
+{
+    const uint32_t warnLevel = x1e_thermal::iopmWarningLevelForStage(overallStage);
+    const uint32_t cpuPct    = x1e_thermal::cpuSpeedPercentFromPermille(minCpuPermille);
+    if (warnLevel == gX1EIopmLastWarnLevel && cpuPct == gX1EIopmLastCpuPct)
+        return;
+    IOPMrootDomain *rd = IOService::getPMRootDomain();
+    if (!rd)
+        return;
+    gX1EIopmLastWarnLevel = warnLevel;
+    gX1EIopmLastCpuPct    = cpuPct;
+    if (const OSSymbol *warnSym = OSSymbol::withCString("ThermalWarning")) {
+        if (OSNumber *num = OSNumber::withNumber(static_cast<unsigned long long>(warnLevel), 32u)) {
+            rd->setProperty(warnSym, num);
+            num->release();
+        }
+        warnSym->release();
+    }
+    if (OSDictionary *dict = OSDictionary::withCapacity(3u)) {
+        if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(cpuPct), 32u)) {
+            dict->setObject("CPU_Speed_Limit", n);
+            n->release();
+        }
+        if (OSNumber *n = OSNumber::withNumber(12ULL, 32u)) {
+            dict->setObject("CPU_Available_CPUs", n);
+            n->release();
+        }
+        if (OSNumber *n = OSNumber::withNumber(100ULL, 32u)) {
+            dict->setObject("CPU_Scheduler_Limit", n);
+            n->release();
+        }
+        rd->setProperty("CPUPowerLimits", dict);
+        dict->release();
+    }
+}
+
 static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
 {
+    // Sample Yoga IT8987 EC 6-channel board thermistors at 2000 ms cadence OUTSIDE gX1ETsensLock
+    // (lock order invariant: never acquire gX1EEcLock while holding gX1ETsensLock).
+    uint8_t ecTemps[6] = {};
+    bool haveEc = false;
+    if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) == 0) {
+        uint64_t nowNs = 0ULL;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        if (!gX1EEcLastSampleNs || nowNs < gX1EEcLastSampleNs || (nowNs - gX1EEcLastSampleNs) >= 2000000000ULL) {
+            if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
+            if (gX1EEcLock && IOLockTryLock(gX1EEcLock)) {
+                gX1EEcLastSampleNs = nowNs;
+                if (volatile uint8_t *base = x1eEcEnsureI2c5MappedLocked()) {
+                    auto tr = x1e_yoga_ec::readAllTemps(base, x1eAuxDelayUs);
+                    if (tr.rc == 0) {
+                        memcpy(gX1EEcCachedTemps, tr.temps, 6u);
+                        gX1EEcCachedTempsValid = true;
+                        gX1EEcTempC = static_cast<int>(tr.temps[0]);
+                    }
+                }
+                if (gX1EEcCachedTempsValid) {
+                    memcpy(ecTemps, gX1EEcCachedTemps, 6u);
+                    haveEc = true;
+                }
+                IOLockUnlock(gX1EEcLock);
+            }
+        } else if (gX1EEcCachedTempsValid) {
+            memcpy(ecTemps, gX1EEcCachedTemps, 6u);
+            haveEc = true;
+        }
+    }
+
     if (!gX1ETsensLock)
         gX1ETsensLock = IOLockAlloc();
     if (gX1ETsensLock)
         IOLockLock(gX1ETsensLock);
 
-    bool ready = (gX1ETsensBases[0] != nullptr);
-    if (!ready && !gX1ETsensMapFailed) {
-        bool allOk = true;
-        for (uint32_t c = 0; c < x1e_tsens::kNumControllers; ++c) {
-            IODeviceMemory *m = IODeviceMemory::withRange(x1e_tsens::kTmPhys[c], x1e_tsens::kTmSize);
-            if (!m) {
-                allOk = false;
-                break;
-            }
-            gX1ETsensMaps[c] = m->map(kIOMapAnywhere | kIOMapInhibitCache);
-            m->release();
-            if (!gX1ETsensMaps[c]) {
-                allOk = false;
-                break;
-            }
-            gX1ETsensBases[c] = reinterpret_cast<volatile uint8_t *>(gX1ETsensMaps[c]->getVirtualAddress());
-        }
-        if (!allOk) {
-            gX1ETsensMapFailed = true;
-            for (uint32_t c = 0; c < x1e_tsens::kNumControllers; ++c) {
-                gX1ETsensBases[c] = nullptr;
-                if (gX1ETsensMaps[c]) {
-                    gX1ETsensMaps[c]->release();
-                    gX1ETsensMaps[c] = nullptr;
-                }
-            }
-        }
-    }
+    (void)x1eTsensEnsureMappedLocked();
 
     x1e_tsens::Snapshot snap = x1e_tsens::sampleAll(gX1ETsensBases);
+    x1e_thermal::Stage publishStage = x1e_thermal::Stage::Nominal;
+    uint32_t publishCpuPermille = 1000u;
+    bool shouldPublishIopm = false;
     if (snap.valid) {
         gX1ETsensLastSnap = snap;
-        int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
-        if (limitC < 70) limitC = 70;
-        if (limitC > 105) limitC = 105;
-        int32_t prev = __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED);
-        int32_t next = prev;
-        if (snap.overallMaxMc >= (limitC + 5) * 1000) {
-            next = 2;
-        } else if (snap.overallMaxMc >= limitC * 1000) {
-            next = (prev == 2) ? 1 : 1;
-        } else if (snap.overallMaxMc <= (limitC - 5) * 1000) {
-            next = 0;
-        } else if (prev == 2) {
-            next = 1;
+        if (haveEc)
+            gX1EBoardEnv.update(ecTemps);
+
+        const int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
+        const auto cpuCfg = x1e_thermal::cpuConfigForLimitC(limitC);
+        const auto gpuCfg = x1e_thermal::gpuConfigForLimitC(limitC);
+        const uint32_t boardCpuPerm = gX1EBoardEnv.valid ? gX1EBoardEnv.cpuCeilingPermille() : 1000u;
+
+        for (uint32_t c = 0; c < 3u; ++c) {
+            const int32_t mc = (snap.clusterMaxMc[c] > -50000) ? snap.clusterMaxMc[c] : snap.overallMaxMc;
+            gX1ECpuEnv[c].update(mc / 100, cpuCfg);
         }
+        const int32_t gpuMc = (snap.gpuMaxMc > -50000) ? snap.gpuMaxMc : snap.overallMaxMc;
+        gX1EGpuEnv.update(gpuMc / 100, gpuCfg);
+
+        x1e_thermal::Stage worstStage = gX1EGpuEnv.stage;
+        uint32_t minLvl = 12u;
+        uint32_t minPerm = 1000u;
+        for (uint32_t c = 0; c < 3u; ++c) {
+            if (gX1ECpuEnv[c].stage > worstStage) worstStage = gX1ECpuEnv[c].stage;
+            uint32_t perm = x1e_thermal::packageCoupledPermille3(
+                gX1ECpuEnv[c], gX1ECpuEnv[(c + 1u) % 3u], gX1ECpuEnv[(c + 2u) % 3u]);
+            if (boardCpuPerm < perm) perm = boardCpuPerm;
+            const bool anyClamp = gX1ECpuEnv[c].hardClamp ||
+                                  gX1ECpuEnv[(c + 1u) % 3u].hardClamp ||
+                                  gX1ECpuEnv[(c + 2u) % 3u].hardClamp;
+            uint32_t clLvl = x1e_thermal::levelForPermille(kX1EOppKhz, 13u, perm, anyClamp);
+            __atomic_store_n(&gX1EThermalClusterMaxLvl[c], clLvl, __ATOMIC_RELEASE);
+            if (clLvl < minLvl) minLvl = clLvl;
+            if (perm < minPerm) minPerm = perm;
+        }
+        if (gX1EBoardEnv.stage >= 2u && worstStage < x1e_thermal::Stage::Serious)
+            worstStage = x1e_thermal::Stage::Serious;
+        else if (gX1EBoardEnv.stage == 1u && worstStage < x1e_thermal::Stage::Fair)
+            worstStage = x1e_thermal::Stage::Fair;
+
+        const int32_t prev = __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED);
+        const int32_t next = static_cast<int32_t>(worstStage);
         if (next != prev) {
             int32_t whole = snap.overallMaxMc / 1000;
             int32_t frac = (snap.overallMaxMc >= 0 ? snap.overallMaxMc : -snap.overallMaxMc) % 1000 / 100;
-            IOLog("[X1E-TSENS] thermal state %d -> %d (max=%d.%dC limit=%dC)\n",
-                  prev, next, whole, frac, limitC);
+            IOLog("[X1E-TSENS] thermal stage %d -> %d (max=%d.%dC ec=%u/%u limit=%dC minLvl=%u)\n",
+                  prev, next, whole, frac,
+                  static_cast<unsigned>(gX1EBoardEnv.lastEc0),
+                  static_cast<unsigned>(gX1EBoardEnv.lastMax), limitC, minLvl);
             __atomic_store_n(&gX1EThermalState, next, __ATOMIC_RELEASE);
         }
-        uint32_t maxLvl = (next == 2) ? 1u : (next == 1 ? 8u : 12u);
-        __atomic_store_n(&gX1EThermalMaxLvl, maxLvl, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EThermalMaxLvl, minLvl, __ATOMIC_RELEASE);
 
-        // Route 2: 5-tier GPU thermal ceiling with hysteresis so sustained OC never overheats:
-        //   next==2 (overtemp) -> OPP 2 (390 MHz)
-        //   next==1 (>=limitC) -> OPP 9 (1100 MHz)
-        //   >=86 C             -> OPP 11 (1250 MHz stock ceiling)
-        //   >=80 C             -> OPP 12 (1375 MHz)
-        //   <76 C              -> OPP 13 (1500 MHz)
+        // GPU thermal ceiling: preserve OC hysteresis tiers (OPP 11/12/13) + 4-stage & board cap
         static int32_t sGpuThermalOpp = 13;
         int32_t gpuThermalOpp = sGpuThermalOpp;
-        if (next == 2) {
-            gpuThermalOpp = 2;
-        } else if (next == 1) {
-            gpuThermalOpp = 9;
+        if (gX1EGpuEnv.hardClamp || worstStage == x1e_thermal::Stage::Critical) {
+            gpuThermalOpp = gX1EGpuEnv.hardClamp ? 2 : 5;
+        } else if (worstStage == x1e_thermal::Stage::Serious) {
+            gpuThermalOpp = 8;
+        } else if (worstStage == x1e_thermal::Stage::Fair) {
+            gpuThermalOpp = 10;
         } else if (snap.overallMaxMc >= 86000) {
             gpuThermalOpp = 11;
         } else if (snap.overallMaxMc >= 80000) {
@@ -3117,21 +3274,38 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
         } else {
             gpuThermalOpp = 13;
         }
+        if (gX1EBoardEnv.valid && gX1EBoardEnv.gpuMaxOppCap() < gpuThermalOpp)
+            gpuThermalOpp = gX1EBoardEnv.gpuMaxOppCap();
         if (gpuThermalOpp != sGpuThermalOpp) {
             if (gpuThermalOpp <= 12 || sGpuThermalOpp <= 12) {
                 int32_t whole = snap.overallMaxMc / 1000;
                 int32_t frac = (snap.overallMaxMc >= 0 ? snap.overallMaxMc : -snap.overallMaxMc) % 1000 / 100;
-                IOLog("[X1E-TSENS] gpu thermal cap OPP %d -> %d (max=%d.%dC)\n",
-                      sGpuThermalOpp, gpuThermalOpp, whole, frac);
+                IOLog("[X1E-TSENS] gpu thermal cap OPP %d -> %d (max=%d.%dC stage=%d ecStage=%u)\n",
+                      sGpuThermalOpp, gpuThermalOpp, whole, frac, next,
+                      static_cast<unsigned>(gX1EBoardEnv.stage));
             }
             sGpuThermalOpp = gpuThermalOpp;
         }
         __atomic_store_n(&x1e_gpu_thermal_max_opp, gpuThermalOpp, __ATOMIC_RELEASE);
+
+        if (X1EPlatformShared *shared = x1ePlatformShared()) {
+            const uint32_t gpuPress = (worstStage >= x1e_thermal::Stage::Fair ||
+                                       (gpuMc / 100) >= (gpuCfg.fairEnter - 50) ||
+                                       gX1EBoardEnv.stage >= 1u) ? 1u : 0u;
+            __atomic_store_n(&shared->gpuThermalPressure, gpuPress, __ATOMIC_RELEASE);
+            __atomic_store_n(&shared->gpuTempDeciC, gpuMc / 100, __ATOMIC_RELEASE);
+        }
+
+        publishStage = worstStage;
+        publishCpuPermille = minPerm;
+        shouldPublishIopm = true;
     }
 
     x1e_tsens::Snapshot copy = gX1ETsensLastSnap;
     if (gX1ETsensLock)
         IOLockUnlock(gX1ETsensLock);
+    if (shouldPublishIopm)
+        x1eThermalPublishIopm(publishStage, publishCpuPermille);
     return copy;
 }
 
@@ -3247,7 +3421,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     uint64_t sinceThermal = 0;
     if (sampleTime >= lastThermalSample)
         absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
-    if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= 450000000ULL) {
+    if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= 100000000ULL) {
         lastThermalSample = sampleTime;
         (void)x1eTsensSampleAndUpdate();
     }
@@ -3335,6 +3509,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             const uint32_t holdTicks = x1e_cpugov::holdTicksForRaise(pwrMode, inputBoost || animBoost);
             for (uint32_t d = 0; d < 3u; ++d) {
                 uint32_t curL = gX1EClusterHwLvl[d];
+                uint32_t clThermalMax = __atomic_load_n(&gX1EThermalClusterMaxLvl[d], __ATOMIC_ACQUIRE);
+                if (clThermalMax > 12u) clThermalMax = 12u;
+                gi.thermalMaxLvl = clThermalMax;
                 const auto dec = x1e_cpugov::decideClusterTarget(d, gi);
                 uint32_t wantL = tel ? tel->smoother.stepUp(d, pwrMode, curL, dec.targetLvl) : dec.targetLvl;
                 wantReasons[d] = dec.reason;
@@ -3343,8 +3520,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     nextL[d] = wantL;
                     gX1EClusterHoldTicks[d] = holdTicks;
                     gX1EClusterDownDiv[d] = 0u;
-                } else if (curL > thermalMaxLvl) {
-                    nextL[d] = thermalMaxLvl;
+                } else if (curL > clThermalMax) {
+                    nextL[d] = clThermalMax;
                     wantReasons[d] = x1e_cpugov::kReasonThermalCap;
                     gX1EClusterHoldTicks[d] = 0u;
                     gX1EClusterDownDiv[d] = 0u;
@@ -3780,7 +3957,6 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_R
 // ============================================================================
 // X1E80100 Yoga Slim 7x EC Fan Telemetry (I2C5 0xB94000 @ 0x76) & SMEM Probe (4.65)
 // ============================================================================
-static IOLock *gX1EEcLock = nullptr;
 static int gX1EEcFanRpm = -1;
 
 static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -3790,15 +3966,8 @@ static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
     if (gX1EEcLock) IOLockLock(gX1EEcLock);
 
     x1e_yoga_ec::FanResult fr = { -1, 0, 0, 0, {} };
-    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
-    if (m) {
-        IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
-        m->release();
-        if (mm) {
-            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
-            fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs);
-            mm->release();
-        }
+    if (volatile uint8_t *base = x1eEcEnsureI2c5MappedLocked()) {
+        fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs);
     }
     if (fr.rc == 0)
         gX1EEcFanRpm = (int)fr.rpm;
@@ -3820,7 +3989,6 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_fan, CTLTYPE_INT | CTLFLAG_RD | CTLFL
             nullptr, 0, x1eEcFanSysctl, "I",
             "X1E Yoga Slim 7x EC Fan RPM via I2C5 0x76 (negative = error)");
 
-static int gX1EEcTempC = -1;
 static int x1eEcTempSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -3828,15 +3996,8 @@ static int x1eEcTempSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     if (gX1EEcLock) IOLockLock(gX1EEcLock);
 
     x1e_yoga_ec::EcTempsResult tr = { -1, {}, 0 };
-    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
-    if (m) {
-        IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
-        m->release();
-        if (mm) {
-            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
-            tr = x1e_yoga_ec::readAllTemps(base, x1eAuxDelayUs);
-            mm->release();
-        }
+    if (volatile uint8_t *base = x1eEcEnsureI2c5MappedLocked()) {
+        tr = x1e_yoga_ec::readAllTemps(base, x1eAuxDelayUs);
     }
     if (tr.rc == 0)
         gX1EEcTempC = (int)tr.temps[0];
@@ -4205,15 +4366,13 @@ static void x1eEcSetModernStandby(bool enter)
 {
     if (__atomic_load_n(&gX1EEcSleepMode, __ATOMIC_ACQUIRE) == 0u)
         return;
+    if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
+    if (gX1EEcLock) IOLockLock(gX1EEcLock);
     x1e_yoga_ec::EcByteResult r = { -1, 0, 0, 0 };
-    if (IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize)) {
-        if (IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache)) {
-            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
-            r = x1e_yoga_ec::writeModernStandby(base, enter, x1eAuxDelayUs);
-            mm->release();
-        }
-        m->release();
+    if (volatile uint8_t *base = x1eEcEnsureI2c5MappedLocked()) {
+        r = x1e_yoga_ec::writeModernStandby(base, enter, x1eAuxDelayUs);
     }
+    if (gX1EEcLock) IOLockUnlock(gX1EEcLock);
     __atomic_store_n(&gX1EEcLastRc, r.rc, __ATOMIC_RELEASE);
     if (r.rc == 0) {
         if (enter) __atomic_add_fetch(&gX1EEcSleepOk, 1ULL, __ATOMIC_RELAXED);
@@ -5479,6 +5638,27 @@ static IOReturn x1eSmcWriteBscl(uint8_t val, const char *caller)
     return x1eSmcApplyLimit(stop, resume, val, false, 0u, caller, "BSCL");
 }
 
+static volatile int gX1ESmcMshpEnabled = 1;
+
+static bool x1eSmcReadMshpEnabled()
+{
+    return __atomic_load_n(&gX1ESmcMshpEnabled, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int x1eSmcMshpSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int value = __atomic_load_n(&gX1ESmcMshpEnabled, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 0 && value != 1) return EINVAL;
+    __atomic_store_n(&gX1ESmcMshpEnabled, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_smc_mshp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eSmcMshpSysctl, "I",
+            "X1E AppleSMC 'MSHP' High Power Mode capability key (0=hidden, 1=report 1)");
+
 static int x1eSmcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -5486,6 +5666,16 @@ static int x1eSmcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value != 0 && value != 1) return EINVAL;
+    if (value == 1) {
+        char where[48] = {};
+        if (x1e_smc::productCarriesUsbcSmcPower(where, sizeof(where))) {
+            if (gX1EDisplay)
+                gX1EDisplay->setProperty("X1EAppleSmcU1Refused", where);
+            IOLog("X1EAppleSmc: refused publish — %s carries usb-c-smc-pwr (AppleSMCFamily U1 guard)\n",
+                  where[0] ? where : "product");
+            return ENOTSUP;
+        }
+    }
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     if (!gX1EBattLock) return ENOMEM;
 
@@ -5501,6 +5691,7 @@ static int x1eSmcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
                     x1eSmcReadState,
                     x1eSmcWriteChls,
                     x1eSmcWriteBscl,
+                    x1eSmcReadMshpEnabled,
                 };
                 smc->setCallbacks(cbs);
                 IOService *parent = IOService::getResourceService();
@@ -8323,6 +8514,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
 #endif
         if (gX1ECpuGovCall)
             thread_call_cancel(gX1ECpuGovCall);
+        x1eTsensSuspendPrepare();
         if (gX1ECpuFreqReady) {
             const uint64_t t0 = x1eSleepCoordNowMs();
             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
@@ -8357,6 +8549,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         uint64_t cpuMs = 0, gpuMs = 0, hidMs = 0;
         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
         x1eEcSetModernStandby(false);
+        x1eTsensSuspendFinish();
         x1ePowerKeyArmWakeSuppression();
         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
@@ -8520,6 +8713,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_batt_pack);
     sysctl_register_oid(&sysctl__debug_x1e_batt_raw);
     sysctl_register_oid(&sysctl__debug_x1e_smc);
+    sysctl_register_oid(&sysctl__debug_x1e_smc_mshp);
     sysctl_register_oid(&sysctl__debug_x1e_qrtr_probe);
     sysctl_register_oid(&sysctl__debug_x1e_qrtr_services);
     sysctl_register_oid(&sysctl__debug_x1e_qrtr_servloc);

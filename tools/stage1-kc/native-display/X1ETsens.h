@@ -20,10 +20,60 @@ static constexpr uint64_t kTmPhys[kNumControllers] = {
 };
 static constexpr uint64_t kTmSize = 0x1000ULL;
 
+static constexpr uint32_t kTmUpLowIntStatus  = 0x0008u;
+static constexpr uint32_t kTmUpLowIntClear   = 0x000cu;
+static constexpr uint32_t kTmUpLowIntMask    = 0x0010u; // [15:0]=lower mask, [31:16]=upper mask (1=masked)
+static constexpr uint32_t kTmCriticalIntMask = 0x001cu; // NEVER modified: hardware critical protection
+static constexpr uint32_t kSensorsPerController = 16u;
+
 static constexpr uint32_t kTmSnStatusBase = 0x00a0u;
 static constexpr uint32_t kTmTrdyOff      = 0x00e4u;
 static constexpr uint32_t kSnValidBit     = (1u << 21);
 static constexpr uint32_t kSnTempMask     = 0x0fffu;
+
+struct SuspendMask {
+    uint32_t mask;
+    uint32_t clearBits;
+};
+
+static inline SuspendMask suspendMask(uint32_t current, unsigned sensors, bool maskUpper)
+{
+    const uint32_t lower = (sensors >= 16u) ? 0x0000FFFFu : ((sensors == 0u) ? 0u : ((1u << sensors) - 1u));
+    const uint32_t upper = maskUpper ? (lower << 16) : 0u;
+    const uint32_t bits = lower | upper;
+    return { current | bits, bits };
+}
+
+static inline bool applySuspendMask(volatile uint8_t *tmBase, uint32_t *savedMask,
+                                    unsigned sensors = kSensorsPerController, bool maskUpper = true)
+{
+    if (!tmBase)
+        return false;
+    auto *maskReg = reinterpret_cast<volatile uint32_t *>(tmBase + kTmUpLowIntMask);
+    auto *clrReg  = reinterpret_cast<volatile uint32_t *>(tmBase + kTmUpLowIntClear);
+    const uint32_t cur = *maskReg;
+    if (savedMask)
+        *savedMask = cur;
+    const SuspendMask sm = suspendMask(cur, sensors, maskUpper);
+    *maskReg = sm.mask;
+    *clrReg  = sm.clearBits;
+    *clrReg  = 0u;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    return true;
+}
+
+static inline void restoreSuspendMask(volatile uint8_t *tmBase, uint32_t savedMask)
+{
+    if (!tmBase)
+        return;
+    auto *maskReg = reinterpret_cast<volatile uint32_t *>(tmBase + kTmUpLowIntMask);
+    *maskReg = savedMask;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
 
 struct Snapshot {
     bool valid;

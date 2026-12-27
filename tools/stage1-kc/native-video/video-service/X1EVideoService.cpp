@@ -16,7 +16,8 @@ static const char *x1eVtIdForFourcc(CMVideoCodecType codecType)
 {
     switch (codecType) {
     case 'avc1': return "com.x1e.videotoolbox.videodecoder.avc";
-    case 'hvc1': return "com.x1e.videotoolbox.videodecoder.hevc";
+    case 'hvc1':
+    case 'hev1': return "com.x1e.videotoolbox.videodecoder.hevc";
     case 'vp09': return "com.x1e.videotoolbox.videodecoder.vp9";
     case 'av01': return "com.x1e.videotoolbox.videodecoder.av1";
     default:     return nullptr;

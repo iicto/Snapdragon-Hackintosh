@@ -20,7 +20,46 @@ struct SmcBatteryCallbacks {
     void (*readState)(uint8_t *chlsSoc, uint8_t *chlsFlags, bool *shipEnabled, bool *shipHeld);
     IOReturn (*writeChls)(uint8_t soc, uint8_t flags, const char *caller);
     IOReturn (*writeBscl)(uint8_t val, const char *caller);
+    bool (*readMshpEnabled)();
 };
+
+// U1 门控：若 ADT /product 或名为 "product" 的服务携带 "usb-c-smc-pwr"，
+// AppleUSBHostResourcesTypeC 会无判空将 AppleSMC 强转为 AppleSMCFamily 导致崩溃；
+// 发布最小 AppleSMC stand-in 前必须检查该属性不存在。
+static inline bool productCarriesUsbcSmcPower(char *where, size_t whereSize)
+{
+    if (where && whereSize > 0u) where[0] = '\0';
+    IORegistryEntry *dtProd = IORegistryEntry::fromPath("IODeviceTree:/product");
+    if (dtProd) {
+        OSObject *prop = dtProd->copyProperty("usb-c-smc-pwr");
+        dtProd->release();
+        if (prop) {
+            prop->release();
+            if (where && whereSize > 0u) strlcpy(where, "IODeviceTree:/product", whereSize);
+            return true;
+        }
+    }
+    OSDictionary *match = IOService::nameMatching("product");
+    if (match) {
+        OSIterator *it = IOService::getMatchingServices(match);
+        match->release();
+        if (it) {
+            while (OSObject *obj = it->getNextObject()) {
+                IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, obj);
+                if (!entry) continue;
+                OSObject *prop = entry->copyProperty("usb-c-smc-pwr");
+                if (prop) {
+                    prop->release();
+                    it->release();
+                    if (where && whereSize > 0u) strlcpy(where, "IOService:product", whereSize);
+                    return true;
+                }
+            }
+            it->release();
+        }
+    }
+    return false;
+}
 
 struct SmcLogEntry {
     uint32_t seq;
@@ -109,6 +148,7 @@ public:
         x1e_smc::SmcState state{};
         if (cbs.readState)
             cbs.readState(&state.chlsSoc, &state.chlsFlags, &state.shipEnabled, &state.shipHeld);
+        state.mshpEnabled = cbs.readMshpEnabled ? cbs.readMshpEnabled() : true;
 
         // 仅在写键命令时才检查管理员权限，避免给高频读/枚举路径增加开销。
         x1e_smc::SmcParam80 peek{};

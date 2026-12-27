@@ -11,8 +11,10 @@ int main(void)
     assert(x1e_thermal_pressure_from_state(-1) == X1E_THERMAL_PRESSURE_UNKNOWN);
     assert(x1e_thermal_pressure_from_state(0) == X1E_OSX_THERMAL_PRESSURE_NOMINAL);
     assert(x1e_thermal_pressure_from_state(1) == X1E_OSX_THERMAL_PRESSURE_MODERATE);
-    assert(x1e_thermal_pressure_from_state(2) == X1E_OSX_THERMAL_PRESSURE_TRAPPING);
-    assert(x1e_thermal_pressure_from_state(3) == X1E_OSX_THERMAL_PRESSURE_SLEEPING);
+    assert(x1e_thermal_pressure_from_state(2) == X1E_OSX_THERMAL_PRESSURE_HEAVY);
+    assert(x1e_thermal_pressure_from_state(3) == X1E_OSX_THERMAL_PRESSURE_TRAPPING);
+    assert(x1e_thermal_pressure_from_state(99) == X1E_OSX_THERMAL_PRESSURE_TRAPPING);
+    assert(x1e_thermal_pressure_from_state(3) != X1E_OSX_THERMAL_PRESSURE_SLEEPING);
 
     assert(!x1e_thermal_pressure_should_post(X1E_OSX_THERMAL_PRESSURE_NOMINAL, X1E_THERMAL_PRESSURE_UNKNOWN));
     assert(!x1e_thermal_pressure_should_post(X1E_OSX_THERMAL_PRESSURE_NOMINAL, X1E_OSX_THERMAL_PRESSURE_NOMINAL));

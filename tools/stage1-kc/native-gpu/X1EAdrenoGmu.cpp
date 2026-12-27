@@ -1510,18 +1510,27 @@ static void gpuDcvsThread(void *, wait_result_t)
         };
         const x1e_slumber::X1EGpuSlumberAction sAct = x1e_slumber::evaluateSlumberAction(sCfg, sIn);
 
+        const bool thermalPressure = (tmCap < static_cast<int32_t>(dynMaxOpp)) ||
+            (shared && __atomic_load_n(&shared->gpuThermalPressure, __ATOMIC_ACQUIRE) != 0u);
+
         if (isSlumbering) {
             if (sAct == x1e_slumber::X1EGpuSlumberAction::kWake) {
                 if (x1eGpuWakeFromSlumber()) {
                     slumberFails = 0;
+                    lastT = mach_absolute_time();
                     lastBusy = readGmuBusyTicks();
                     cur = __atomic_load_n(&gGmu.curOpp, __ATOMIC_ACQUIRE);
                     if (cur < effMinOpp) cur = effMinOpp;
                     dcvsState.curOpp = cur;
+                    dcvsState.idle = false;
                     dcvsState.idleSinceNs = nowNs;
+                    dcvsState.wakeEndNs = nowNs + 50000000ULL;
                     winBusyNs = 0;
                     winTotalNs = 0;
                     x1eAdrenoServiceRefreshTelemetry();
+                    // Wave 3A: Fix 250 ms post-wake slumber stall — return to active 10 ms cadence immediately.
+                    nextSleepMs = 10u;
+                    continue;
                 } else {
                     slumberFails++;
                 }
@@ -1535,6 +1544,32 @@ static void gpuDcvsThread(void *, wait_result_t)
                 winTotalNs += dtNs;
             }
             nextSleepMs = x1e_slumber::dcvsSleepMs(false, true, idleDurationMs, true, true);
+            continue;
+        }
+
+        // Wave 3A: Idle-exit first-window anti-dilution.
+        // When exiting a stretched idle sleep (>= 15 ms) on fresh GPU activity, close the idle window
+        // without dividing the burst by tens of ms of prior idle time, and step up immediately.
+        if (dcvsState.idle && dtNs >= 15000000ULL &&
+            (actDelta > 0ULL || swapDelta > 0ULL || computeDelta > 0ULL || ringBusy)) {
+            lastT = mach_absolute_time();
+            lastBusy = readGmuBusyTicks();
+            dcvsState.idle = false;
+            dcvsState.idleSinceNs = nowNs;
+            dcvsState.wakeEndNs = nowNs + 50000000ULL;
+            dcvsState.downCount = 0u;
+            uint32_t wakeTarget = (pwrMode == 0u) ? wakeOpp : x1e_dcvs::clampOpp(4u, effMinOpp, effMaxOpp);
+            if (rtLock > 0) wakeTarget = x1e_dcvs::clampOpp(static_cast<uint32_t>(rtLock), effMinOpp, effMaxOpp);
+            else if (wakeTarget > cur) wakeTarget = x1e_dcvs::clampBoostUnderThermalPressure(cur, wakeTarget, thermalPressure);
+            wakeTarget = x1e_dcvs::clampOpp(wakeTarget, effMinOpp, effMaxOpp);
+            if (wakeTarget > cur && voteGpuOpp(wakeTarget, minBwIdx)) {
+                cur = wakeTarget;
+                dcvsState.curOpp = cur;
+                dcvsState.holdAfterUp = 1u;
+                __atomic_add_fetch(&gGmu.dcvsWakeBoosts, 1ULL, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&gGmu.dcvsChanges, 1ULL, __ATOMIC_RELAXED);
+            }
+            nextSleepMs = 10u;
             continue;
         }
 
@@ -1586,7 +1621,8 @@ static void gpuDcvsThread(void *, wait_result_t)
             dtNs,
             busyNs,
             swapDelta,
-            ringBusy
+            ringBusy,
+            thermalPressure
         };
 
         dcvsState.curOpp = cur;
@@ -1632,6 +1668,9 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (rawDdrFloor != 0 && sampleBusyPct >= ((ddrFloor != 0) ? 55u : 65u) && minBwIdx < 8u)
             minBwIdx = 8u;
 
+        if (thermalPressure && rtLock == 0) {
+            want = x1e_dcvs::clampBoostUnderThermalPressure(cur, want, true);
+        }
         want = x1e_dcvs::clampOpp(want, effMinOpp, effMaxOpp);
         uint32_t wantBw = bwIndexForOpp(want);
         if (wantBw < minBwIdx)

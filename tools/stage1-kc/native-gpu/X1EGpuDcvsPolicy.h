@@ -45,6 +45,7 @@ struct X1EDcvsSample {
     uint64_t busyNs;
     uint64_t swapDelta;
     bool     ringBusy;
+    bool     thermalPressure = false;
 };
 
 struct X1EDcvsDecision {
@@ -52,7 +53,16 @@ struct X1EDcvsDecision {
     bool     wakeBoosted;
     bool     swapFloorActive;
     bool     locked;
+    bool     pressureCapped = false;
 };
+
+static inline uint32_t clampBoostUnderThermalPressure(uint32_t curOpp, uint32_t wantOpp,
+                                                      bool thermalPressure)
+{
+    if (thermalPressure && wantOpp > curOpp + 1u)
+        return curOpp + 1u;
+    return wantOpp;
+}
 
 static inline uint32_t clampOpp(uint32_t opp, uint32_t lo, uint32_t hi)
 {
@@ -180,6 +190,10 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
     }
 
     want = clampOpp(want, minOpp, maxOpp);
+    if (s.thermalPressure && want > cur + 1u) {
+        want = cur + 1u;
+        out.pressureCapped = true;
+    }
     out.wantOpp = want;
     return out;
 }

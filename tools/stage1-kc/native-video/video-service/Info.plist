@@ -43,6 +43,7 @@
 				<key>VTCodecType</key>
 				<array>
 					<string>hvc1</string>
+					<string>hev1</string>
 				</array>
 				<key>VTDecoderCapabilities</key>
 				<dict>

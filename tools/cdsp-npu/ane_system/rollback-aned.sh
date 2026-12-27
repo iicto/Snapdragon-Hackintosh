@@ -7,7 +7,11 @@ PLIST_DST="/Library/LaunchDaemons/com.x1e.aned.plist"
 DISABLED_DB="/private/var/db/com.apple.xpc.launchd/disabled.plist"
 DISABLED_BAK="/private/var/db/x1e-ane-backup-disabled.plist"
 
+if sysctl -n debug.x1e_ane_chipid >/dev/null 2>&1; then
+    sudo sysctl -w debug.x1e_ane_chipid=0 >/dev/null
+fi
 sudo launchctl bootout system/com.x1e.aned 2>/dev/null || true
+sudo launchctl disable system/com.x1e.aned 2>/dev/null || true
 if sudo launchctl print system/com.x1e.aned >/dev/null 2>&1; then
     echo 'x1e-aned is still loaded. Stop it before restoring the Apple services.' >&2
     exit 1

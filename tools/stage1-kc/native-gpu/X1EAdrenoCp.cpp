@@ -16,6 +16,7 @@
 #include "X1EGpuPtRecycle.h"
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
+#include "X1EGpuWatchdog.h"
 #include "X1EPlatformShared.h"
 #include "../native-display/X1EPowerContract.h"
 
@@ -105,6 +106,10 @@ static constexpr uint32_t kRegCpScratch2          = 0x00885u;
 static constexpr uint32_t kRegCpCtxSwitchCntl     = 0x008A0u;
 static constexpr uint32_t kRegCpCtxSwitchSmmuInfo = 0x008A1u;
 static constexpr uint32_t kRegCpCtxSwitchPrivNs   = 0x008A3u;
+// A6xx/A7xx (Adreno X1-85 / A740) CP IB1 progress registers (dword offsets, NOT A830 0x00900..0x00902)
+static constexpr uint32_t kRegCpIb1Base           = 0x00928u;
+static constexpr uint32_t kRegCpIb1BaseHi         = 0x00929u;
+static constexpr uint32_t kRegCpIb1RemSize        = 0x0092Au;
 static constexpr uint32_t kRegCpAlwaysOnCounter   = 0x00980u;
 static constexpr uint32_t kRegCpAhbCntl           = 0x0098Du;
 static constexpr uint32_t kRegCpApertureHost      = 0x00A00u;
@@ -448,6 +453,15 @@ struct CpState {
     volatile uint64_t slumberEntries = 0ULL;
     volatile uint64_t slumberWakes = 0ULL;
     volatile uint64_t slumberWarmWakes = 0ULL;
+
+    // Wave 3A: CP progress-aware software hang watchdog (never reads GX during Slumber or system sleep)
+    thread_call_t           wdCall = nullptr;
+    volatile bool           wdStopped = true;
+    volatile uint32_t       wdEnabled = 1u;
+    x1e_gpu::CpWatchdogState wdState{};
+    volatile uint64_t       wdTicks = 0ULL;
+    volatile uint64_t       wdGraces = 0ULL;
+    volatile uint64_t       wdHangs = 0ULL;
     volatile uint64_t slumberColdFallbackWakes = 0ULL;
     volatile uint64_t slumberFailures = 0ULL;
     volatile uint64_t slumberLastSleepMs = 0ULL;
@@ -1406,6 +1420,104 @@ static bool isHwIdleAtWptrLocked(uint32_t *outHwWptr);
 
 // G-2a: Fast transparent resume from GMU Slumber power collapse (caller holds gCp.lock).
 // Does NOT touch faults/recoveryEpoch/poisoned and preserves monotonic gCp.seqno & completed fences.
+static void stopWatchdogLocked();
+static void startWatchdogLocked();
+
+static x1e_gpu::CpProgressSnapshot sampleCpProgressLocked()
+{
+    x1e_gpu::CpProgressSnapshot snap{};
+    if (!gCp.ready || !gCp.gpu ||
+        __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE))
+        return snap;
+    snap.fence[0]      = gCp.memptrs[0].cpu ? gCp.memptrs[0].cpu[1] : 0u;
+    snap.fence[1]      = gCp.memptrs[1].cpu ? gCp.memptrs[1].cpu[1] : 0u;
+    snap.shadowRptr[0] = gCp.memptrs[0].cpu ? gCp.memptrs[0].cpu[0] : 0u;
+    snap.shadowRptr[1] = gCp.memptrs[1].cpu ? gCp.memptrs[1].cpu[0] : 0u;
+    snap.loadedRing    = gCp.currentRing[1] ? 1u : 0u;
+    snap.hwRptr        = gpuRd(gCp.gpu, kRegCpRbRptr);
+    const uint32_t lo  = gpuRd(gCp.gpu, kRegCpIb1Base);
+    const uint32_t hi  = gpuRd(gCp.gpu, kRegCpIb1BaseHi);
+    snap.ib1Base       = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    snap.ib1Rem        = gpuRd(gCp.gpu, kRegCpIb1RemSize);
+    snap.valid         = true;
+    return snap;
+}
+
+static void watchdogScheduleLocked()
+{
+    if (!gCp.wdCall || __atomic_load_n(&gCp.wdStopped, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) == 0u)
+        return;
+    uint64_t dl = 0;
+    clock_interval_to_deadline(250u, kMillisecondScale, &dl);
+    thread_call_enter_delayed(gCp.wdCall, dl);
+}
+
+static void stopWatchdogLocked()
+{
+    __atomic_store_n(&gCp.wdStopped, true, __ATOMIC_RELEASE);
+    gCp.wdState.reset();
+    if (gCp.wdCall)
+        thread_call_cancel(gCp.wdCall);
+}
+
+static void startWatchdogLocked()
+{
+    if (!gCp.wdCall || __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE))
+        return;
+    gCp.wdState.reset();
+    __atomic_store_n(&gCp.wdStopped, false, __ATOMIC_RELEASE);
+    watchdogScheduleLocked();
+}
+
+static void watchdogCallThunk(thread_call_param_t, thread_call_param_t)
+{
+    if (!gCp.lock || __atomic_load_n(&gCp.wdStopped, __ATOMIC_ACQUIRE))
+        return;
+    IOLockLock(gCp.lock);
+    if (!gCp.ready || !gCp.gpu ||
+        __atomic_load_n(&gCp.wdStopped, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gCp.lock);
+        return;
+    }
+    __atomic_add_fetch(&gCp.wdTicks, 1ULL, __ATOMIC_RELAXED);
+    const bool busy = ringBusyLocked();
+    const auto snap = busy ? sampleCpProgressLocked() : x1e_gpu::CpProgressSnapshot{};
+    const auto act = gCp.wdState.step(busy, snap);
+    if (act == x1e_gpu::WatchdogAction::ProgressGrace) {
+        __atomic_add_fetch(&gCp.wdGraces, 1ULL, __ATOMIC_RELAXED);
+    } else if (act == x1e_gpu::WatchdogAction::TriggerHang) {
+        __atomic_add_fetch(&gCp.wdHangs, 1ULL, __ATOMIC_RELAXED);
+        IOLog("[x1e-gpu] CP watchdog HANG: r=%u f=[%u,%u] srptr=[%u,%u] hwRptr=%#x ib1=%#llx rem=%#x\n",
+              snap.loadedRing, snap.fence[0], snap.fence[1],
+              snap.shadowRptr[0], snap.shadowRptr[1], snap.hwRptr,
+              static_cast<unsigned long long>(snap.ib1Base), snap.ib1Rem);
+        if (gCp.recoverEnabled) {
+            const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+            const uint64_t failuresBefore = gCp.recoveryFailures;
+            recoverHungGpuLocked("cp-watchdog");
+            if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
+                __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
+                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                updateSharedStatus();
+            }
+        }
+    }
+    if (!__atomic_load_n(&gCp.wdStopped, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE)) {
+        watchdogScheduleLocked();
+    }
+    IOLockUnlock(gCp.lock);
+}
+
 static bool wakeFromSlumberLocked()
 {
     if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
@@ -1502,6 +1614,7 @@ static bool wakeFromSlumberLocked()
     __asm__ volatile("dsb sy" ::: "memory");
     __atomic_store_n(&gCp.slumbering, false, __ATOMIC_RELEASE);
     updateSharedStatus();
+    startWatchdogLocked();
 
     const uint64_t tWakeEnd = readCntvctEl0();
     const uint64_t cntFrq = readCntfrqEl0();
@@ -1566,6 +1679,8 @@ static bool enterSlumberLocked(bool forceWaitIdle)
     gpuWr(gCp.gpu, kRegCpSqeCntl, 0u);
     __asm__ volatile("dsb sy" ::: "memory");
 
+    // Stop CP watchdog BEFORE GX_GDSC drops so watchdogCallThunk never touches GX MMIO in Slumber.
+    stopWatchdogLocked();
     // Set slumbering BEFORE GX_GDSC drops so gpuIrqHandler/readTimestamp never touch GX MMIO
     __atomic_store_n(&gCp.slumbering, true, __ATOMIC_RELEASE);
 
@@ -2096,6 +2211,17 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
             IOLockUnlock(gCp.lock);
         }
         updateSharedStatus();
+
+        uint32_t wantWd = 1u;
+        PE_parse_boot_argn("x1e-gpu-watchdog", &wantWd, sizeof(wantWd));
+        __atomic_store_n(&gCp.wdEnabled, wantWd ? 1u : 0u, __ATOMIC_RELEASE);
+        gCp.wdCall = thread_call_allocate_with_options(
+            watchdogCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        if (gCp.wdCall) {
+            IOLockLock(gCp.lock);
+            startWatchdogLocked();
+            IOLockUnlock(gCp.lock);
+        }
 
         // Optional boot-time soft-reset selftest (x1e-gpu-recover-selftest=1)
         uint32_t recoverSelftest = 0u;
@@ -2929,14 +3055,28 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
                         IOLockLock(gCp.lock);
                         if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
                             const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
-                            const uint64_t failuresBefore = gCp.recoveryFailures;
-                            recoverHungGpuLocked("fence-timeout-irq");
-                            // 仅当存在 SMMU fault 或恢复失败/进入 poisoned 时递增 fault_epoch，
-                            // 避免可恢复超时误触发 WindowServer StaleGeneration 死锁。
-                            if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
-                                __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
-                                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                                updateSharedStatus();
+                            bool cpAdvancing = false;
+                            if (cb0Fsr == 0u && __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) != 0u) {
+                                const auto s0 = sampleCpProgressLocked();
+                                if (s0.valid) {
+                                    IODelay(2000);
+                                    const auto s1 = sampleCpProgressLocked();
+                                    cpAdvancing = s1.valid && x1e_gpu::CpWatchdogState::cpStateChanged(s0, s1);
+                                }
+                            }
+                            if (cpAdvancing) {
+                                __atomic_add_fetch(&gCp.wdGraces, 1ULL, __ATOMIC_RELAXED);
+                                IOLog("[x1e-gpu] WaitFence(IRQ) slow shader still advancing CP — deferring reset to watchdog\n");
+                            } else {
+                                const uint64_t failuresBefore = gCp.recoveryFailures;
+                                recoverHungGpuLocked("fence-timeout-irq");
+                                // 仅当存在 SMMU fault 或恢复失败/进入 poisoned 时递增 fault_epoch，
+                                // 避免可恢复超时误触发 WindowServer StaleGeneration 死锁。
+                                if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
+                                    __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
+                                    __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                                    updateSharedStatus();
+                                }
                             }
                         }
                         IOLockUnlock(gCp.lock);
@@ -3013,12 +3153,26 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
                     IOLockLock(gCp.lock);
                     if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
                         const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
-                        const uint64_t failuresBefore = gCp.recoveryFailures;
-                        recoverHungGpuLocked("fence-timeout-poll");
-                        if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
-                            __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
-                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                            updateSharedStatus();
+                        bool cpAdvancing = false;
+                        if (cb0Fsr == 0u && __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) != 0u) {
+                            const auto s0 = sampleCpProgressLocked();
+                            if (s0.valid) {
+                                IODelay(2000);
+                                const auto s1 = sampleCpProgressLocked();
+                                cpAdvancing = s1.valid && x1e_gpu::CpWatchdogState::cpStateChanged(s0, s1);
+                            }
+                        }
+                        if (cpAdvancing) {
+                            __atomic_add_fetch(&gCp.wdGraces, 1ULL, __ATOMIC_RELAXED);
+                            IOLog("[x1e-gpu] WaitFence(poll) slow shader still advancing CP — deferring reset to watchdog\n");
+                        } else {
+                            const uint64_t failuresBefore = gCp.recoveryFailures;
+                            recoverHungGpuLocked("fence-timeout-poll");
+                            if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
+                                __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
+                                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                                updateSharedStatus();
+                            }
                         }
                     }
                     IOLockUnlock(gCp.lock);

@@ -24,6 +24,9 @@ class X1EVideoServiceContractTest(unittest.TestCase):
         self.assertEqual(len(self.entries), 4)
         codecs = [e["CMMatchingInfo"]["VTCodecType"][0] for e in self.entries]
         self.assertEqual(codecs, ["hvc1", "avc1", "vp09", "av01"])
+        self.assertEqual(self.entries[0]["CMMatchingInfo"]["VTCodecType"], ["hvc1", "hev1"])
+        self.assertIn("'hev1'", self.cpp)
+        self.assertIn('@"hev1"', self.dec_h)
         for entry in self.entries:
             mi = entry["CMMatchingInfo"]
             # Must stay strictly below X1EVtDecoder.h VTRating=400 so non-sandboxed clients stay in-process.

@@ -42,4 +42,7 @@ sudo launchctl bootstrap system "$PLIST_DST"
 sudo launchctl kickstart -k system/com.x1e.aned
 sleep 2
 sudo launchctl print system/com.x1e.aned | grep 'state = running'
+if sysctl -n debug.x1e_ane_chipid >/dev/null 2>&1; then
+    sudo sysctl -w debug.x1e_ane_chipid=1 >/dev/null
+fi
 trap - ERR
