@@ -648,7 +648,7 @@ if os.environ.get("X1E_USB_TOUCH_TEST") == "1":
 if usb_route_ir0:
     usb_flags.append("-DX1E_USB_ROUTE_IR0=1")
     compile_obj(usb_src, usb_obj, extra_flags=usb_flags)
-    xhci_tool = usb_src.parents[2] / "xhci_abi_x1e.py"
+    xhci_tool = usb_src.parents[1] / "xhci_abi_x1e.py"
     usb_abi_path = Path(os.environ["USB_ABI"])
     subprocess.check_call([sys.executable, str(xhci_tool), "thunks", "--abi", str(usb_abi_path), str(usb_obj), "--out", str(usb_out)])
     thunks_s = usb_out / "xhci-thunks.S"

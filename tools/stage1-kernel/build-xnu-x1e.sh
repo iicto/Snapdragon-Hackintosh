@@ -90,8 +90,8 @@ if [ "$KCONF" = "DEVELOPMENT" ] && [ -e "$OBJDIR/iokit/${KCONF}/IOPlatformExpert
     touch -c "$OBJ/$dst_f"
   done
 fi
-if [ -e "$OBJDIR/osfmk/${KCONF}/encrypted_swap.h" ] && { ! grep -q "define ENCRYPTED_SWAP 1" "$OBJDIR/osfmk/${KCONF}/encrypted_swap.h" 2>/dev/null || ! grep -q "define JETSAM 0" "$OBJDIR/osfmk/${KCONF}/jetsam.h" 2>/dev/null; }; then
-  echo "==> Detected stale iOS VM_BASE obj tree (missing ENCRYPTED_SWAP=1 / JETSAM=0); purging $OBJDIR for clean Wave 2 rebuild..."
+if [ -e "$OBJDIR/osfmk/${KCONF}/Makefile" ] && { ! grep -q -- "-DENCRYPTED_SWAP" "$OBJDIR/osfmk/${KCONF}/Makefile" 2>/dev/null || grep -q -- "-DCONFIG_JETSAM" "$OBJDIR/osfmk/${KCONF}/Makefile" 2>/dev/null; }; then
+  echo "==> Detected stale iOS VM_BASE obj tree (missing -DENCRYPTED_SWAP or still has -DCONFIG_JETSAM); purging $OBJDIR for clean Wave 2 rebuild..."
   rm -rf "$OBJDIR"
   mkdir -p "$OBJDIR"
   ( cd "$DVM/k27/iig" && find DEVELOPMENT_ARM64_BCM2837 -type f ) | while read -r f; do

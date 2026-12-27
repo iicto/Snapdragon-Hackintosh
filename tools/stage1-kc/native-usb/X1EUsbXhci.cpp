@@ -469,6 +469,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
         } else {
             IOSleep(sleepMs);
         }
+        (void)anyConnectedOrResuming;
 #else
         IOSleep(anyConnectedOrResuming ? 5 : 50);
 #endif

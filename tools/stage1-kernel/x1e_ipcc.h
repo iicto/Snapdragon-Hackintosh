@@ -31,7 +31,7 @@
 static inline void
 x1e_ipcc_dsb(void)
 {
-	__builtin_arm_dsb(DSB_SY);
+	__asm__ volatile("dsb sy" ::: "memory");
 }
 #else
 static inline void
