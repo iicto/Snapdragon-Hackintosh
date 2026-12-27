@@ -1,0 +1,195 @@
+From: Wave3B <wave3b@local>
+Subject: [PATCH] x1e: arm64e PAC nojop keys-off, IMGPF_3P_PLUGINS, and 16K user map alignment
+
+精准摘取 k273/0027：
+- ml_non_arm64e_user_jop_pid() 返回 0；
+- 恢复 mach_loader.c IMGPF_3P_PLUGINS 禁 JOP；
+- 16K ASLR 与 vm_map.c/vm_map_store.c 16K 封口；
+- 严格不碰 kern_mman.c（保留 0047 anywhere_mask）与 locore.s（保留 0026 ERET_NEEDS_ISB）。
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -845,17 +845,26 @@
+ 	 * Compute a random offset for ASLR, and an independent random offset for dyld.
+ 	 */
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		int aslr_shift = vm_map_page_shift(map);
++#if defined(__arm64__) && !__ARM_16K_PG__
++		if (result->is_64bit_addr && aslr_shift < SIXTEENK_PAGE_SHIFT) {
++			aslr_shift = SIXTEENK_PAGE_SHIFT;
++		}
++#endif
++		uint64_t shift_delta = (uint64_t)(aslr_shift - vm_map_page_shift(map));
++		uint64_t max_aslr_slots = vm_map_get_max_aslr_slide_pages(map) >> shift_delta;
++		uint64_t max_dyld_slots = vm_map_get_max_loader_aslr_slide_pages(map) >> shift_delta;
++
+ 		vm_map_get_max_aslr_slide_section(map, &aslr_section_offset, &aslr_section_size);
+ 		aslr_section_offset = (random() % aslr_section_offset) * aslr_section_size;
+ 
+ 		aslr_page_offset = random();
+-		aslr_page_offset = (aslr_page_offset % (vm_map_get_max_aslr_slide_pages(map) - 1)) + 1;
+-		aslr_page_offset <<= vm_map_page_shift(map);
++		aslr_page_offset = (aslr_page_offset % (max_aslr_slots - 1)) + 1;
++		aslr_page_offset <<= aslr_shift;
+ 
+ 		dyld_aslr_page_offset = random();
+-		dyld_aslr_page_offset = (dyld_aslr_page_offset %
+-		    (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		dyld_aslr_page_offset <<= vm_map_page_shift(map);
++		dyld_aslr_page_offset = (dyld_aslr_page_offset % (max_dyld_slots - 1)) + 1;
++		dyld_aslr_page_offset <<= aslr_shift;
+ 
+ 		aslr_page_offset += aslr_section_offset;
+ 	}
+@@ -1158,12 +1167,10 @@
+ 	 * arm64e plugin hosts currently run with JOP keys disabled, since they
+ 	 * may need to run arm64 plugins.
+ 	 */
+-#if !defined(BCM2837)
+ 	if (imgp->ip_flags & IMGPF_3P_PLUGINS) {
+ 		imgp->ip_flags |= IMGPF_NOJOP;
+ 		pmap_disable_user_jop(pmap);
+ 	}
+-#endif /* !BCM2837 */
+ 
+ #if CONFIG_ROSETTA
+ 	/* Disable JOP keys if the Rosetta runtime being used isn't arm64e */
+@@ -1486,7 +1493,13 @@
+ 				 * directly to the given slide.
+ 				 */
+ 				mach_vm_address_t max_vm_addr = binresult->max_vm_addr;
+-				slide = vm_map_round_page(slide + max_vm_addr, effective_page_mask);
++				vm_map_offset_t dyld_mask = effective_page_mask;
++#if defined(__arm64__) && !__ARM_16K_PG__
++				if (result->is_64bit_addr) {
++					dyld_mask |= SIXTEENK_PAGE_MASK;
++				}
++#endif
++				slide = vm_map_round_page(slide + max_vm_addr, dyld_mask);
+ 			}
+ 		}
+ 
+@@ -3656,9 +3669,18 @@
+ 	}
+ 
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		int aslr_shift = vm_map_page_shift(map);
++#if defined(__arm64__) && !__ARM_16K_PG__
++		if (aslr_shift < SIXTEENK_PAGE_SHIFT) {
++			aslr_shift = SIXTEENK_PAGE_SHIFT;
++		}
++#endif
++		uint64_t shift_delta = (uint64_t)(aslr_shift - vm_map_page_shift(map));
++		uint64_t max_loader_slots = vm_map_get_max_loader_aslr_slide_pages(map) >> shift_delta;
++
+ 		slide = random();
+-		slide = (slide % (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		slide <<= vm_map_page_shift(map);
++		slide = (slide % (max_loader_slots - 1)) + 1;
++		slide <<= aslr_shift;
+ 	}
+ 
+ 	if (imgp->ip_origcputype == CPU_TYPE_X86_64) {
+@@ -3666,6 +3688,9 @@
+ 	}
+ 
+ 	rosetta_size = round_page(myresult->max_vm_addr - myresult->min_vm_addr);
++#if defined(__arm64__) && !__ARM_16K_PG__
++	rosetta_size = vm_map_round_page(rosetta_size, SIXTEENK_PAGE_MASK);
++#endif
+ 	rosetta_load_addr = shared_cache_base - rosetta_size - slide;
+ 
+ 	*myresult = load_result_null;
+diff --git a/osfmk/arm/machine_routines_apple.c b/osfmk/arm/machine_routines_apple.c
+--- a/osfmk/arm/machine_routines_apple.c
++++ b/osfmk/arm/machine_routines_apple.c
+@@ -269,10 +269,10 @@
+ 	return generate_jop_key();
+ #else
+ 	/*
+-	 * Keys-off processes (AMFI asks for it, for sh among others) cannot really run without the hardware keys here, as those are
+-	 * not switched per process: their cache pointers have to be signed just the same, so the key is nonzero as for any other.
++	 * Keys-off processes run with every user key off at EL0 (locore.s, NOJOP_SCTLR) and nothing is signed for them: zero, for
++	 * "the user keys are not in use".
+ 	 */
+-	return 1;
++	return 0;
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+ }
+ #endif /* HAS_APPLE_PAC */
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -2689,6 +2689,24 @@
+ 		return KERN_NO_SPACE;
+ 	}
+ 
++#if defined(__arm64__) && !__ARM_16K_PG__
++	/*
++	 * 64-bit arm64e user binaries and allocators assume 16 KiB base and
++	 * allocation alignment even when the kernel runs with 4 KiB pages.
++	 * Enforce 16 KiB alignment only (without changing page size) on
++	 * non-fixed placements in 64-bit user task maps; leave kernel maps,
++	 * submaps, and shared regions unaffected.
++	 */
++	if (map->pmap != NULL &&
++	    !vm_kernel_map_is_kernel(map) &&
++	    !map->is_nested_map &&
++	    map->vmmap_sealed == VM_MAP_NOT_SEALED &&
++	    !pmap_is_nested(map->pmap) &&
++	    vm_map_is_64bit(map)) {
++		mask |= SIXTEENK_PAGE_MASK;
++	}
++#endif
++
+ 	/*
+ 	 * Validate range_id from flags and get associated range
+ 	 */
+diff --git a/osfmk/vm/vm_map_store.c b/osfmk/vm/vm_map_store.c
+--- a/osfmk/vm/vm_map_store.c
++++ b/osfmk/vm/vm_map_store.c
+@@ -1650,23 +1650,29 @@
+ 	vm_map_t                map,
+ 	struct mach_vm_range    range,
+ 	vm_map_size_t           size,
++	vm_map_offset_t         mask,
+ 	vm_map_store_rsv_t     *rsv)
+ {
+-	vm_map_size_t total_size = range.max_address - range.min_address;
++	vm_map_offset_t min_addr;
+ 
+-	if (size >= total_size) {
++	if (os_add_overflow(range.min_address, mask, &min_addr)) {
++		return KERN_NO_SPACE;
++	}
++	min_addr &= ~mask;
++	if (min_addr >= range.max_address ||
++	    range.max_address - min_addr <= size) {
+ 		return KERN_NO_SPACE;
+ 	}
+ 
++	vm_map_size_t total_size = range.max_address - min_addr;
++
+ 	assert(VM_MAP_PAGE_ALIGNED(size, VM_MAP_PAGE_MASK(map)));
+ 
+ 	for (uint32_t tries = 0; tries < 1000; tries++) {
+ 		vm_map_offset_t address = 0;
+ 		vms_slot_t      slot;
+ 
+-		address = vm_map_trunc_page(range.min_address +
+-		    (early_random() % (total_size - size)),
+-		    VM_MAP_PAGE_MASK(map));
++		address = (min_addr + (early_random() % (total_size - size))) & ~mask;
+ 
+ 		slot = vm_map_store_lookup(map, address);
+ 		if (vms_slot_is_null(slot) && address + size <= vms_end(slot)) {
+@@ -1693,7 +1699,7 @@
+ 	mask |= VM_MAP_PAGE_MASK(map);
+ 
+ 	if (!map->disable_vmentry_reuse && vmk_flags.vmf_random_addr) {
+-		return vm_map_store_find_space_random(map, range, size, rsv);
++		return vm_map_store_find_space_random(map, range, size, mask, rsv);
+ 	}
+ 
+ 	if (vmk_flags.vmkf_last_free) {

@@ -68,3 +68,7 @@
 0068-x1e-vm-memwired-booter-size-accounting.patch
 0069-x1e-ane-chipid-maxcomlen-and-desktop-exclusions.patch
 0070-x1e-cs-native4k-parallel-prehash.patch
+0071-x1e-arm64-pac-nojop-and-3p-plugins.patch
+0072-x1e-vm-share-authenticated-cache-pac.patch
+0073-x1e-libkern-arm64e-block-pac-and-vfpthunk.patch
+0074-x1e-darwin26-clofork-fsctlat-guarded-ftruncate.patch
