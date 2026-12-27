@@ -71,6 +71,10 @@ struct X1EPlatformShared {
     // Wave 3A: ThermalEnvelope -> GPU DCVS 跨 kext 热压桥接（仅尾部追加，保持既有偏移兼容）
     volatile uint32_t gpuThermalPressure;
     volatile int32_t  gpuTempDeciC;
+
+    // Wave 3B-1: 跨 kext 多媒体共享电源引用计数聚合器（mxc.lvl / mmcx.lvl / MM1，仅尾部追加）
+    volatile uint32_t mmVotesOwner;
+    volatile uint32_t mmVotesWords[32];
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
