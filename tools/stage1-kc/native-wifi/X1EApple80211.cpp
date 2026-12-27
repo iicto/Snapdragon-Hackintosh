@@ -53,6 +53,7 @@ static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the 
 extern "C" void x1e_wifi_wake(void);
 extern "C" void x1e_wifi_log(const char *line);
 extern "C" void x1e_wifi_en0_link(int up);
+extern "C" void x1e_wifi_rddm_user_reset(void);
 // IOKit's private event post (com.apple.kpi.unsupported): kev_msg_post refuses Apple's vendor code.
 extern "C" int x1e_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 
@@ -922,6 +923,7 @@ int apple80211(bool set, apple80211req &rq)
                 log("a80211: power set 1 (already on, state=%u; skipped nw_wifi_power)\n", raw.state);
                 if (raw.state < NW_STA_AUTH)
                     gLinkSuppressed = false;
+                x1e_wifi_rddm_user_reset();
                 x1e_wifi_awdl_radio_power(1);
                 x1e_wifi_wake();
                 post_event(kEvPowerChanged, nullptr, 0);
@@ -954,6 +956,7 @@ int apple80211(bool set, apple80211req &rq)
                 log("a80211: radio off (%s)\n", board ? "the board's join pauses until power on" : "no board join");
             } else {
                 gLinkSuppressed = false;
+                x1e_wifi_rddm_user_reset();
             }
             gPower = on;
             nw_wifi_power(on);

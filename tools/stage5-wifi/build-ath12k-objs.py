@@ -181,60 +181,64 @@ def patch_dp_peer_id_zero():
 
 
 def patch_crash_recovery():
-    # W16: ath12k cuts the power as soon as the firmware has crashed, while the firmware is still writing its RAM dump to
-    # host memory (measured: 0.2 s); upstream waits for the dump only with CONFIG_ATH12K_COREDUMP. It also ignores the
-    # result of the power up, for which it allows 90 s, and its power down does nothing until the firmware is fully up. So a
-    # restart that is interrupted or fails once leaves MHI set up, and every later one fails with -EINVAL (measured). Wait
-    # for the dump, log where the firmware asserted, clean up before a power up and try it three times, 10 s each.
-    def edit(name, *pairs):
+    # W16 + B6: let crashed firmware complete its RDDM RAM dump (up to 3 s), collect all segments and full
+    # MHI/BHI/BHIe diagnostics into X1EWifiRddm (64B header + cross-segment Q6-SFR.bin + serial masking),
+    # mask DWC iMSI across power_down/backoff to prevent gMsiStormFallback, and hand off delayed power_up
+    # to the board non-blocking exponential-backoff state machine (1/5/15/30/60/120 s, cap 6, M3-safe).
+    def edit(name, marker, *pairs):
         p = SRC / "out/ath12k-src" / name
         s = p.read_text()
-        if "W16 (X1E board build)" in s:
+        if marker in s:
             return
         for old, new in pairs:
-            assert s.count(old) == 1, f"crash recovery mark in {name}"
+            assert s.count(old) == 1, f"crash recovery mark in {name}: {old[:60]!r}"
             s = s.replace(old, new, 1)
         if p.is_symlink():
             p.unlink()
         p.write_text(s)
 
-    edit("mhi.c",
+    edit("mhi.c", "B6 (X1E board build)",
          ("\tab_pci->mhi_ctrl->timeout_ms = MHI_TIMEOUT_DEFAULT_MS;\n",
           "\tab_pci->mhi_ctrl->timeout_ms = test_bit(ATH12K_FLAG_RECOVERY, &ab_pci->ab->dev_flags) ?\n"
           "\t\t\t\t\t10000 : MHI_TIMEOUT_DEFAULT_MS;\n"),
          ("\tmhi_download_rddm_image(mhi_ctrl, in_panic);\n}\n", """\tmhi_download_rddm_image(mhi_ctrl, in_panic);
 }
 
-/* W16 (X1E board build): let the crashed firmware finish its RAM dump, and log where it asserted */
+/* B6 (X1E board build): let crashed firmware finish RDDM RAM dump, forward full diag + all segments to board */
 void ath12k_mhi_finish_rddm(struct ath12k_base *ab);
 void ath12k_mhi_finish_rddm(struct ath12k_base *ab)
 {
+	extern u64 lx_now_ms(void);
+	extern void nw_wifi_rddm_on_dump_complete(struct ath12k_base *ab,
+						  const void *const *seg_bufs,
+						  const size_t *seg_lens,
+						  u32 seg_count,
+						  int dump_rc,
+						  u32 dump_ms);
+	extern void nw_wifi_rddm_mask_msi(int enter);
 	struct mhi_controller *mhi_ctrl = ath12k_pci_priv(ab)->mhi_ctrl;
-	struct image_info *img = mhi_ctrl->rddm_image;
-	const char *p;
-	size_t i, n;
-	int ret;
+	struct image_info *img = mhi_ctrl ? mhi_ctrl->rddm_image : NULL;
+	const void *bufs[16] = {};
+	size_t lens[16] = {};
+	u32 segs = 0;
+	u64 t0 = lx_now_ms();
+	int ret = -ENODEV;
 
-	if (!img || !img->entries)
-		return;
-	mhi_ctrl->timeout_ms = 2000;
-	ret = mhi_download_rddm_image(mhi_ctrl, false);
-	ath12k_warn(ab, "firmware RAM dump: %d\\n", ret);
-	if (ret)
-		return;
-	p = img->mhi_buf[0].buf;
-	n = min_t(size_t, img->mhi_buf[0].len, 1024);
-	for (i = 1; i + 2 < n; i++) {
-		if (p[i] != '.' || p[i + 1] != 'c' || p[i + 2] != ':')
-			continue;
-		while (i && p[i - 1] > 0x20 && p[i - 1] < 0x7f)
-			i--;
-		ath12k_warn(ab, "firmware asserted at %.*s\\n", (int)min_t(size_t, n - i, 100), p + i);
-		return;
+	if (img && img->entries) {
+		mhi_ctrl->timeout_ms = 3000;
+		ret = mhi_download_rddm_image(mhi_ctrl, false);
+		ath12k_warn(ab, "firmware RAM dump: %d\\n", ret);
+		segs = (u32)min_t(size_t, img->entries, 16);
+		for (u32 i = 0; i < segs; i++) {
+			bufs[i] = img->mhi_buf[i].buf;
+			lens[i] = img->mhi_buf[i].len;
+		}
 	}
+	nw_wifi_rddm_on_dump_complete(ab, bufs, lens, segs, ret, (u32)(lx_now_ms() - t0));
+	nw_wifi_rddm_mask_msi(1);
 }
 """))
-    edit("pci.c",
+    edit("pci.c", "W16 (X1E board build)",
          ("\tab_pci->register_window = 0;\n\tclear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);\n\tath12k_pci_sw_reset(ab_pci->ab, true);\n",
           """\t/* W16 (X1E board build): what a power up that did not get as far as ath12k_pci_start() left behind */
 	if (ab_pci->mhi_state) {
@@ -247,17 +251,22 @@ void ath12k_mhi_finish_rddm(struct ath12k_base *ab)
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 	ath12k_pci_sw_reset(ab_pci->ab, true);
 """))
-    edit("core.c",
+    edit("core.c", "B6 (X1E board build)",
          ("\tath12k_coredump_collect(ab);\n\tath12k_core_pre_reconfigure_recovery(ab);\n",
           "\t{ extern void ath12k_mhi_finish_rddm(struct ath12k_base *ab); ath12k_mhi_finish_rddm(ab); }\n"
           "\tath12k_coredump_collect(ab);\n\tath12k_core_pre_reconfigure_recovery(ab);\n"),
          ("\t\tath12k_hif_power_up(ab);\n\t\tath12k_dbg(ab, ATH12K_DBG_BOOT, \"reset started\\n\");\n",
-          """\t\t/* W16 (X1E board build) */
-		for (int tries = 1; (time_left = ath12k_hif_power_up(ab)) != 0; tries++) {
-			ath12k_err(ab, "firmware restart %d failed: %ld\\n", tries, time_left);
-			if (tries == 3)
-				break;
-			msleep(100);
+          """\t\t/* B6 (X1E board build): hand off delayed power_up to board non-blocking backoff state machine */
+		{
+			extern int nw_wifi_rddm_defer_power_up(struct ath12k_base *ab);
+			if (!nw_wifi_rddm_defer_power_up(ab)) {
+				for (int tries = 1; (time_left = ath12k_hif_power_up(ab)) != 0; tries++) {
+					ath12k_err(ab, "firmware restart %d failed: %ld\\n", tries, time_left);
+					if (tries == 3)
+						break;
+					msleep(100);
+				}
+			}
 		}
 		ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset started\\n");
 """))

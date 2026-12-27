@@ -1,0 +1,233 @@
+diff --git a/include/nw_abi.h b/include/nw_abi.h
+index 0000000..2222222 100644
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -257,6 +257,37 @@
+ };
+ int nw_wifi_m3_request(int enter);
+ int nw_wifi_m3_state(struct nw_wifi_m3_info *out);
++/* B6: Wi-Fi RDDM 崩溃取证、健康巡检与非阻塞两段式退避自愈接口 */
++#define NW_WIFI_RDDM_MAX_SEGS 16u
++struct nw_wifi_mhi_diag {
++  uint32_t mhi_status;
++  uint32_t mhi_state;
++  uint32_t bhi_ee;
++  uint32_t bhi_errcode;
++  uint32_t bhi_errdbg[3];
++  uint32_t bhi_serial;
++  uint32_t bhie_rxvec_status;
++  uint32_t dev_flags;
++  uint32_t link_down;
++};
++struct nw_wifi_rddm_seg {
++  const uint8_t *buf;
++  size_t len;
++};
++typedef void (*nw_wifi_rddm_dump_cb)(const struct nw_wifi_mhi_diag *diag,
++                                     const struct nw_wifi_rddm_seg *segs,
++                                     uint32_t seg_count, int dump_rc, uint32_t dump_ms);
++typedef void (*nw_wifi_rddm_power_down_cb)(void);
++typedef void (*nw_wifi_rddm_mask_cb)(int enter);
++void nw_wifi_rddm_set_hooks(nw_wifi_rddm_dump_cb on_dump,
++                            nw_wifi_rddm_power_down_cb on_power_down,
++                            nw_wifi_rddm_mask_cb on_power_mask);
++int  nw_wifi_mhi_health(struct nw_wifi_mhi_diag *out);
++int  nw_wifi_rddm_is_crash_flush(void);
++int  nw_wifi_rddm_power_up_once(void);
++int  nw_wifi_rddm_abort_power_up(void);
++int  nw_wifi_rddm_trigger_reset(void);
++int  nw_wifi_rddm_force_crash(void);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+index 0000000..2222222 100644
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -308,7 +308,108 @@
+ /* A firmware crash is over in a second or two. When the driver still waits for the firmware after ten, its restart failed or was never
+  * asked for: ask again, up to five times. A restart that counts as unfinished would hold up the new one for 20 s. */
++/* B6: 当板级已挂接 RDDM 退避自愈回调时，停用旧版固定 10s 盲重试以消除双脑调度。 */
++static nw_wifi_rddm_dump_cb g_rddm_on_dump = NULL;
++static nw_wifi_rddm_power_down_cb g_rddm_on_power_down = NULL;
++static nw_wifi_rddm_mask_cb g_rddm_on_mask = NULL;
++static struct ath12k_base *g_rddm_ab = NULL;
++
++static struct ath12k_base *nw_wifi_current_ab(void) {
++  if (g_rddm_ab) return g_rddm_ab;
++  if (!g_hw) return NULL;
++  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
++  return ar ? ar->ab : NULL;
++}
++
++void nw_wifi_rddm_set_hooks(nw_wifi_rddm_dump_cb on_dump,
++                            nw_wifi_rddm_power_down_cb on_power_down,
++                            nw_wifi_rddm_mask_cb on_power_mask) {
++  g_rddm_on_dump = on_dump;
++  g_rddm_on_power_down = on_power_down;
++  g_rddm_on_mask = on_power_mask;
++}
++
++static void nw_wifi_rddm_sample_diag_ab(struct ath12k_base *ab, struct nw_wifi_mhi_diag *out) {
++  if (!out) return;
++  memset(out, 0, sizeof(*out));
++  if (!ab) return;
++  out->dev_flags = (uint32_t)ab->dev_flags;
++  struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++  struct mhi_controller *mhi = ab_pci ? ab_pci->mhi_ctrl : NULL;
++  if (!mhi || !mhi->regs) {
++    out->link_down = 1u;
++    return;
++  }
++  u8 __iomem *regs = (u8 __iomem *)mhi->regs;
++  out->mhi_status = readl(regs + 0x48);
++  if (out->mhi_status == 0xffffffffu) {
++    out->link_down = 1u;
++    return;
++  }
++  out->mhi_state = (out->mhi_status >> 8) & 0xffu;
++  u8 __iomem *bhi = (u8 __iomem *)mhi->bhi;
++  if (!bhi) {
++    u32 off = readl(regs + 0x28);
++    if (off && off < 0x100000u) bhi = regs + off;
++  }
++  if (bhi) {
++    out->bhi_ee = readl(bhi + 0x28);
++    out->bhi_errcode = readl(bhi + 0x30);
++    out->bhi_errdbg[0] = readl(bhi + 0x34);
++    out->bhi_errdbg[1] = readl(bhi + 0x38);
++    out->bhi_errdbg[2] = readl(bhi + 0x3c);
++    out->bhi_serial = readl(bhi + 0x40);
++  }
++  u8 __iomem *bhie = (u8 __iomem *)mhi->bhie;
++  if (!bhie) {
++    u32 off = readl(regs + 0x2c);
++    if (off && off < 0x100000u) bhie = regs + off;
++  }
++  if (bhie) {
++    out->bhie_rxvec_status = readl(bhie + 0x78);
++  }
++}
++
++void nw_wifi_rddm_on_dump_complete(struct ath12k_base *ab,
++                                   const void *const *seg_bufs,
++                                   const size_t *seg_lens,
++                                   uint32_t seg_count,
++                                   int dump_rc,
++                                   uint32_t dump_ms) {
++  g_rddm_ab = ab;
++  struct nw_wifi_mhi_diag diag;
++  nw_wifi_rddm_sample_diag_ab(ab, &diag);
++  struct nw_wifi_rddm_seg segs[NW_WIFI_RDDM_MAX_SEGS];
++  uint32_t n = seg_count > NW_WIFI_RDDM_MAX_SEGS ? NW_WIFI_RDDM_MAX_SEGS : seg_count;
++  for (uint32_t i = 0; i < n; i++) {
++    segs[i].buf = seg_bufs ? (const uint8_t *)seg_bufs[i] : NULL;
++    segs[i].len = seg_lens ? seg_lens[i] : 0u;
++  }
++  if (g_rddm_on_dump)
++    g_rddm_on_dump(&diag, segs, n, dump_rc, dump_ms);
++}
++
++void nw_wifi_rddm_mask_msi(int enter) {
++  if (g_rddm_on_mask)
++    g_rddm_on_mask(enter);
++}
++
++int nw_wifi_rddm_defer_power_up(struct ath12k_base *ab) {
++  if (!g_rddm_on_power_down)
++    return 0;
++  g_rddm_ab = ab;
++  g_rddm_on_power_down();
++  return 1;
++}
++
++int nw_wifi_rddm_is_crash_flush(void) {
++  struct ath12k_base *ab = nw_wifi_current_ab();
++  if (!ab) return 0;
++  return test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ? 1 : 0;
++}
++
+ static void recovery_check(u64 now) {
+   static u64 since; static u8 tries;
++  if (g_rddm_on_power_down) { since = 0; tries = 0; return; }
+   struct ath12k_base *ab = ath12k_ah_to_ar(g_hw->priv, 0)->ab;
+   if (!test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) || test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags)) { since = 0; tries = 0; return; }
+   if (!since) since = now;
+@@ -454,6 +555,77 @@
+   }
+ }
+ 
++/* B6: 以下导出函数严格检查 g_m3_state == NW_WIFI_M3_AWAKE，确保绝不在 M3/ASPM 期间触碰 BAR0 */
++int nw_wifi_mhi_health(struct nw_wifi_mhi_diag *out) {
++  if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) != NW_WIFI_M3_AWAKE)
++    return -EBUSY;
++  struct ath12k_base *ab = nw_wifi_current_ab();
++  if (!ab) return -ENODEV;
++  nw_wifi_rddm_sample_diag_ab(ab, out);
++  return 0;
++}
++
++int nw_wifi_rddm_power_up_once(void) {
++  if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) != NW_WIFI_M3_AWAKE)
++    return -EBUSY;
++  struct ath12k_base *ab = nw_wifi_current_ab();
++  if (!ab) return -ENODEV;
++  if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
++    return -ESHUTDOWN;
++  /* 解除复位期 DWC iMSI 屏蔽再上电，确保 BHIe/MHI 中断正常送达 */
++  nw_wifi_rddm_mask_msi(0);
++  int rc = ath12k_hif_power_up(ab);
++  if (rc) {
++    nw_wifi_rddm_mask_msi(1);
++    ath12k_hif_power_down(ab, false);
++    lx_log(3, "wifi: RDDM delayed power_up failed (%d)", rc);
++    return rc;
++  }
++  lx_log(6, "wifi: RDDM delayed power_up started (awaiting QMI FW_READY)");
++  return 0;
++}
++
++int nw_wifi_rddm_abort_power_up(void) {
++  if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) != NW_WIFI_M3_AWAKE)
++    return -EBUSY;
++  struct ath12k_base *ab = nw_wifi_current_ab();
++  if (!ab) return -ENODEV;
++  nw_wifi_rddm_mask_msi(1);
++  ath12k_hif_power_down(ab, false);
++  lx_log(4, "wifi: RDDM aborted stalled power_up, powered down for next backoff");
++  return 0;
++}
++
++int nw_wifi_rddm_trigger_reset(void) {
++  if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) != NW_WIFI_M3_AWAKE)
++    return -EBUSY;
++  struct ath12k_base *ab = nw_wifi_current_ab();
++  if (!ab) return -ENODEV;
++  if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
++    return -ESHUTDOWN;
++  g_rddm_ab = ab;
++  atomic_set(&ab->reset_count, 0);
++  queue_work(ab->workqueue_aux, &ab->reset_work);
++  return 0;
++}
++
++int nw_wifi_rddm_force_crash(void) {
++  if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) != NW_WIFI_M3_AWAKE)
++    return -EBUSY;
++  struct ath12k_base *ab = nw_wifi_current_ab();
++  if (!ab) return -ENODEV;
++  struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++  struct mhi_controller *mhi = ab_pci ? ab_pci->mhi_ctrl : NULL;
++  if (!mhi || !mhi->regs)
++    return -ENODEV;
++  u8 __iomem *regs = (u8 __iomem *)mhi->regs;
++  if (readl(regs + 0x48) == 0xffffffffu)
++    return -EIO;
++  lx_log(4, "wifi: RDDM fault injection requested -> writing MHI_SOC_RESET_REQ (BAR0+0xb0=1)");
++  writel(1u, regs + 0xb0);
++  return 0;
++}
++
+ int nw_wifi_step(void) {
+   nw_wifi_m3_process();
+   if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) == NW_WIFI_M3_SUSPENDED)

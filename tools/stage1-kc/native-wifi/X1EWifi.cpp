@@ -48,6 +48,7 @@ extern "C" {
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
 #include "X1EWifiSleepMask.h"
+#include "X1EWifiRddm.h"
 #include "../native-display/X1EPlatformShared.h"
 #include "../native-display/X1EPowerContract.h"
 #include "../native-display/X1EBoardPower.h"
@@ -134,6 +135,25 @@ volatile uint32_t gWifiWakeOk = 0u;
 volatile uint32_t gWifiSleepCancelCount = 0u;
 volatile uint64_t gWifiLastSleepMs = 0ULL;
 volatile uint64_t gWifiLastWakeMs = 0ULL;
+// B6: Wi-Fi RDDM 崩溃退避自愈配置与运行时状态（独立于 gWifiSleepState，确保 0 影响 MHI M3 快醒）
+uint32_t gWifiRddmRecoverArg = 1u;
+uint32_t gWifiRddmMaxArg = x1e_wifi_rddm::kDefaultMaxAttempts;
+uint32_t gWifiRddmHealthySecArg = 120u;
+volatile uint32_t gWifiResetMasking = 0u;
+uint32_t gWifiResetSavedMask = 0u;
+volatile uint32_t gWifiSleepSkippedM3ForRddm = 0u;
+volatile uint32_t gWifiRddmInjectPending = 0u;
+volatile uint32_t gWifiM3WakeCheckPending = 0u;
+IOSimpleLock *gWifiRddmLock = nullptr;
+x1e_wifi_rddm::RecoveryMachine gWifiRddm{};
+nw_wifi_mhi_diag gWifiRddmDiag = {};
+int32_t gWifiRddmDumpRc = 0;
+uint32_t gWifiRddmDumpMs = 0u;
+uint32_t gWifiRddmSegsData = 0u;
+uint32_t gWifiRddmSegsTotal = 0u;
+char gWifiRddmSfr[x1e_wifi_rddm::kReasonBytes + 1] = {};
+uint8_t *gWifiRddmScratch = nullptr;
+x1e_wifi_rddm::DecodeReport *gWifiRddmReport = nullptr;
 // Campaign B2: Wi-Fi PCIe4 ASPM L1/L1SS 睡眠节能（默认 0 仅只读探测，可热切 1=L1, 2=L1+L1SS）
 void xlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 volatile uint32_t gWifiAspmSleep = 2u; /* 默认 2 (L1+L1SS 已实机验证)，可 boot-arg/sysctl 热退回 0..1 */
@@ -681,6 +701,49 @@ void wifiMsiMaskExit(const char *tag)
     }
 }
 
+bool wifiLinkActive()
+{
+    if (!gDbi.va)
+        return false;
+    const uint32_t lnk = gDbi.r32(0x80) >> 16;
+    return (lnk != 0xffffu) && ((lnk & 0x2000u) != 0u);
+}
+
+// B6: 复位期独立的 DWC iMSI 0x82C 屏蔽/解屏，与 gWifiSleepState 严格隔离，防止复位期空中断触发 gMsiStormFallback。
+void wifiResetMsiMask(bool enter)
+{
+    if (!gDbi.va)
+        return;
+    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
+    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
+    if (enter) {
+        if (!__atomic_exchange_n(&gWifiResetMasking, 1u, __ATOMIC_ACQ_REL)) {
+            if (attached && !fallback) {
+                gWifiResetSavedMask = gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff);
+                gDbi.w32(x1e_wifi_sleep::kDwcMsiMaskOff, 0xffffffffu);
+                wifiDbiBarrier();
+                const uint32_t stale = gDbi.r32(x1e_wifi_sleep::kDwcMsiStatusOff);
+                if (stale) {
+                    gDbi.w32(x1e_wifi_sleep::kDwcMsiStatusOff, stale);
+                    wifiDbiBarrier();
+                }
+            }
+        }
+        return;
+    }
+    if (__atomic_exchange_n(&gWifiResetMasking, 0u, __ATOMIC_ACQ_REL)) {
+        if (attached && !fallback) {
+            const uint32_t stale = gDbi.r32(x1e_wifi_sleep::kDwcMsiStatusOff);
+            if (stale) {
+                gDbi.w32(x1e_wifi_sleep::kDwcMsiStatusOff, stale);
+                wifiDbiBarrier();
+            }
+            gDbi.w32(x1e_wifi_sleep::kDwcMsiMaskOff, gWifiResetSavedMask);
+            wifiDbiBarrier();
+        }
+    }
+}
+
 void wifiPreSleep()
 {
     const uint32_t mode = __atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE);
@@ -712,7 +775,8 @@ void msiIrq(void *)
         __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
         __atomic_fetch_or(&gMsiIrqBits, status, __ATOMIC_RELAXED);
         __atomic_add_fetch(&gMsiIrqCount, 1ULL, __ATOMIC_RELAXED);
-    } else if (!__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE)) {
+    } else if (!__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gWifiResetMasking, __ATOMIC_ACQUIRE)) {
         const uint32_t empty = gMsiIrqEmpty + 1u;
         gMsiIrqEmpty = empty;
         if (empty > 100000u) {
@@ -1508,6 +1572,186 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_sleep_stats,
                   nullptr, 0, wifiSleepStatsSysctl, "A",
                   "X1E M1: Wi-Fi IOPower & MHI M3 sleep/wake telemetry");
 
+x1e_wifi_rddm::MhiHealth toRddmHealth(const nw_wifi_mhi_diag &d)
+{
+    x1e_wifi_rddm::MhiHealth h{};
+    h.mhiStatus = d.mhi_status;
+    h.mhiState = d.mhi_state;
+    h.bhiEe = d.bhi_ee;
+    h.bhiErrCode = d.bhi_errcode;
+    h.bhiErrDbg[0] = d.bhi_errdbg[0];
+    h.bhiErrDbg[1] = d.bhi_errdbg[1];
+    h.bhiErrDbg[2] = d.bhi_errdbg[2];
+    h.bhiSerial = d.bhi_serial;
+    h.bhieRxVecStatus = d.bhie_rxvec_status;
+    h.devFlags = d.dev_flags;
+    h.linkDown = (d.link_down != 0u);
+    return h;
+}
+
+void rddmOnDump(const nw_wifi_mhi_diag *diag, const nw_wifi_rddm_seg *segs,
+                uint32_t segCount, int dumpRc, uint32_t dumpMs)
+{
+    const uint64_t now = pNowMs();
+    nw_wifi_mhi_diag d = {};
+    if (diag)
+        d = *diag;
+    xlog("RDDM crash: mhi_sts=%#x state=%#x ee=%u errcode=%#x dbg=%#x/%#x/%#x rxvec=%#x dump_rc=%d dump_ms=%u segs=%u\n",
+         d.mhi_status, d.mhi_state, d.bhi_ee, d.bhi_errcode,
+         d.bhi_errdbg[0], d.bhi_errdbg[1], d.bhi_errdbg[2],
+         d.bhie_rxvec_status, dumpRc, dumpMs, segCount);
+
+    char reasonCopy[x1e_wifi_rddm::kReasonBytes + 1] = {};
+    uint32_t segsWithData = 0u;
+    if (gWifiRddmScratch && gWifiRddmReport && segs && segCount > 0u) {
+        x1e_wifi_rddm::SegmentView views[x1e_wifi_rddm::kMaxSegments];
+        const uint32_t n = segCount > x1e_wifi_rddm::kMaxSegments ? x1e_wifi_rddm::kMaxSegments : segCount;
+        for (uint32_t i = 0u; i < n; ++i) {
+            views[i].buf = segs[i].buf;
+            views[i].len = segs[i].len;
+        }
+        x1e_wifi_rddm::decodeDump(views, n, gWifiRddmScratch, d.bhi_serial, *gWifiRddmReport);
+        segsWithData = gWifiRddmReport->segmentsWithData;
+        if (gWifiRddmReport->reason[0]) {
+            strlcpy(reasonCopy, gWifiRddmReport->reason, sizeof(reasonCopy));
+            xlog("RDDM SFR (%u/%u segs, dataEnd=%llu): %s\n",
+                 segsWithData, gWifiRddmReport->segmentsTotal,
+                 static_cast<unsigned long long>(gWifiRddmReport->dataEnd), reasonCopy);
+        } else if (gWifiRddmReport->strings > 0u) {
+            strlcpy(reasonCopy, gWifiRddmReport->string[0].text, sizeof(reasonCopy));
+            for (uint32_t i = 0u; i < gWifiRddmReport->strings; ++i) {
+                xlog("RDDM err[%u] @%llu: %s\n", i,
+                     static_cast<unsigned long long>(gWifiRddmReport->string[i].at),
+                     gWifiRddmReport->string[i].text);
+            }
+        } else if (gWifiRddmReport->why) {
+            xlog("RDDM decode note (%u/%u segs): %s\n",
+                 segsWithData, gWifiRddmReport->segmentsTotal, gWifiRddmReport->why);
+        }
+    }
+
+    // 静默 AWDL 并上报 en0 link down（保持 en0 接口常驻）
+    x1e_wifi_awdl_sleep_quiesce();
+    x1e_wifi_awdl_radio_power(0);
+    evLinkLost(0);
+
+    if (gWifiRddmLock) {
+        IOSimpleLockLock(gWifiRddmLock);
+        gWifiRddmDiag = d;
+        gWifiRddmDumpRc = dumpRc;
+        gWifiRddmDumpMs = dumpMs;
+        gWifiRddmSegsData = segsWithData;
+        gWifiRddmSegsTotal = segCount;
+        strlcpy(gWifiRddmSfr, reasonCopy, sizeof(gWifiRddmSfr));
+        gWifiRddm.onCrashDump(now);
+        IOSimpleLockUnlock(gWifiRddmLock);
+    }
+}
+
+void rddmOnPowerDown()
+{
+    const uint64_t now = pNowMs();
+    bool scheduled = false;
+    uint32_t consec = 0u, maxAtt = 0u;
+    uint64_t delayMs = 0ULL;
+    if (gWifiRddmLock) {
+        IOSimpleLockLock(gWifiRddmLock);
+        scheduled = gWifiRddm.onPowerDownDeferred(now);
+        consec = gWifiRddm.consecAttempts;
+        maxAtt = gWifiRddm.maxAttempts;
+        delayMs = gWifiRddm.lastBackoffMs;
+        IOSimpleLockUnlock(gWifiRddmLock);
+    }
+    if (scheduled) {
+        xlog("RDDM Phase 1 power_down complete -> backoff %llu ms (attempt %u/%u)\n",
+             static_cast<unsigned long long>(delayMs), consec, maxAtt);
+    } else {
+        xlog("RDDM Phase 1 power_down complete -> CAPPED (%u/%u, enabled=%u); waiting for wake or user power toggle\n",
+             consec, maxAtt, gWifiRddmRecoverArg);
+    }
+    wifiWake();
+}
+
+void rddmOnPowerMask(int enter)
+{
+    wifiResetMsiMask(enter != 0);
+}
+
+int wifiRddmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    if (!gWifiRddmLock)
+        return ENOENT;
+    const uint64_t now = pNowMs();
+    x1e_wifi_rddm::RecoveryMachine m{};
+    nw_wifi_mhi_diag d = {};
+    int32_t dumpRc = 0;
+    uint32_t dumpMs = 0u, segsData = 0u, segsTotal = 0u;
+    char sfr[x1e_wifi_rddm::kReasonBytes + 1] = {};
+    IOSimpleLockLock(gWifiRddmLock);
+    m = gWifiRddm;
+    d = gWifiRddmDiag;
+    dumpRc = gWifiRddmDumpRc;
+    dumpMs = gWifiRddmDumpMs;
+    segsData = gWifiRddmSegsData;
+    segsTotal = gWifiRddmSegsTotal;
+    strlcpy(sfr, gWifiRddmSfr, sizeof(sfr));
+    IOSimpleLockUnlock(gWifiRddmLock);
+
+    char buf[512];
+    const int n = snprintf(
+        buf, sizeof(buf),
+        "enabled=%u state=%s crashes=%u rec_ok=%u rec_fail=%u consec=%u/%u capped=%u "
+        "backoff_ms=%llu healthy_ms=%llu mhi_sts=%#x ee=%u errcode=%#x dbg=%#x/%#x/%#x "
+        "dump_rc=%d dump_ms=%u segs=%u/%u sfr=\"%s\"",
+        m.enabled ? 1u : 0u, x1e_wifi_rddm::stateName(m.state),
+        m.crashes, m.recOk, m.recFail, m.consecAttempts, m.maxAttempts,
+        m.state == x1e_wifi_rddm::State::Capped ? 1u : 0u,
+        static_cast<unsigned long long>(m.remainingWaitMs(now)),
+        static_cast<unsigned long long>(m.healthyElapsedMs(now)),
+        d.mhi_status, d.bhi_ee, d.bhi_errcode,
+        d.bhi_errdbg[0], d.bhi_errdbg[1], d.bhi_errdbg[2],
+        dumpRc, dumpMs, segsData, segsTotal, sfr);
+    if (n < 0)
+        return EIO;
+    const size_t outLen = static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) + 1u : sizeof(buf);
+    return SYSCTL_OUT(req, buf, outLen);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_rddm_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, wifiRddmStatsSysctl, "A",
+                  "X1E B6: Wi-Fi RDDM crash telemetry and exponential backoff state");
+
+int wifiRddmInjectSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = 0;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val == 0)
+        return 0;
+    // 仅 root 可写；常规模式须启用 x1e-wifi-debug=1（或显式写入 0x5244444d 'RDDM' 确认）
+    const bool explicitMagic = (val == 0x5244444d);
+    if (val != 1 && !explicitMagic)
+        return EINVAL;
+    if (val == 1 && gDebug == 0u)
+        return EPERM;
+    if (__atomic_load_n(&gWifiDriverReady, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gWifiSuspended, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gWifiParkRequested, __ATOMIC_ACQUIRE) != 0u ||
+        gWifiAspmState.active || !wifiLinkActive())
+        return EBUSY;
+    __atomic_store_n(&gWifiRddmInjectPending, 1u, __ATOMIC_RELEASE);
+    wifiWake();
+    xlog("RDDM fault injection queued via sysctl (debug=%u)\n", gDebug);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_rddm_inject,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, wifiRddmInjectSysctl, "I",
+                  "X1E B6: root-only RDDM fault injection (1 with x1e-wifi-debug=1, or 0x5244444d)");
+
 void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint64_t cpuMs, uint64_t stepMs,
                          uint64_t maxStepUs, uint64_t rounds, uint64_t yields, uint32_t framesDelta, uint64_t irqsDelta)
 {
@@ -1550,6 +1794,12 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
     const uint64_t wakeCalls = __atomic_load_n(&gWakeCalls, __ATOMIC_RELAXED);
     const uint64_t wakeSkipped = __atomic_load_n(&gWakeSkipped, __ATOMIC_RELAXED);
     const uint64_t avgBatchTenths = txq.batches ? (txq.batch_packets * 10ULL) / txq.batches : 0ULL;
+    x1e_wifi_rddm::RecoveryMachine rddmSnap{};
+    if (gWifiRddmLock) {
+        IOSimpleLockLock(gWifiRddmLock);
+        rddmSnap = gWifiRddm;
+        IOSimpleLockUnlock(gWifiRddmLock);
+    }
     char buf[sizeof(gStatsText)];
     const int n = snprintf(
         buf, sizeof(buf),
@@ -1563,7 +1813,8 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         "tx: refused=%llu wakes=%llu skipped=%llu %s\n"
         "txq: q=%u/%u peak=%u/%uK enq=%llu deq=%llu full=%llu down=%llu avg_batch=%llu.%llu nd_busy=%llu nd_full=%llu nd_peak=%llu\n"
         "rx: %s\n"
-        "rings: %s\n",
+        "rings: %s\n"
+        "rddm: state=%s crashes=%u rec=%u/%u consec=%u/%u capped=%u\n",
         gWantIrq, attached ? 1u : 0u, gMsiStormFallback ? 1u : 0u, 32u + kWifiMsiSpi, gMsiReadback,
         static_cast<unsigned long long>(gMsiRouter), static_cast<unsigned long long>(irqTotal), irqBits, irqEmpty,
         static_cast<unsigned long long>(gMsiSeen),
@@ -1594,7 +1845,10 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         static_cast<unsigned long long>(avgBatchTenths % 10ULL),
         static_cast<unsigned long long>(txq.netdev_busy), static_cast<unsigned long long>(txq.netdev_qfull),
         static_cast<unsigned long long>(txq.netdev_peak_packets),
-        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)");
+        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)",
+        x1e_wifi_rddm::stateName(rddmSnap.state), rddmSnap.crashes,
+        rddmSnap.recOk, rddmSnap.recFail, rddmSnap.consecAttempts, rddmSnap.maxAttempts,
+        rddmSnap.state == x1e_wifi_rddm::State::Capped ? 1u : 0u);
     if (n <= 0)
         return;
     const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
@@ -1622,6 +1876,8 @@ void bsdServicesStart()
     sysctl_register_oid(&sysctl__debug_x1e_wifi_sleep_stats);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_sleep);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_rddm_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_rddm_inject);
     x1e_wifi_awdl_register_sysctl();
     const uint8_t *d;
     size_t n;
@@ -1637,6 +1893,15 @@ void worker(void *, wait_result_t)
     xlog("worker: nw_wifi_start\n");
     gControlLock = IOLockAlloc();
     gStatsLock = IOSimpleLockAlloc();
+    gWifiRddmLock = IOSimpleLockAlloc();
+    gWifiRddmScratch = static_cast<uint8_t *>(IOMallocData(x1e_wifi_rddm::kScratchBytes));
+    gWifiRddmReport = static_cast<x1e_wifi_rddm::DecodeReport *>(IOMallocData(sizeof(x1e_wifi_rddm::DecodeReport)));
+    if (gWifiRddmLock) {
+        IOSimpleLockLock(gWifiRddmLock);
+        gWifiRddm.configure(gWifiRddmRecoverArg != 0u, gWifiRddmMaxArg, gWifiRddmHealthySecArg);
+        IOSimpleLockUnlock(gWifiRddmLock);
+    }
+    nw_wifi_rddm_set_hooks(rddmOnDump, rddmOnPowerDown, rddmOnPowerMask);
     nw_wifi_set_platform(&gPlat);
     nw_wifi_set_events(&gEvents);
     gCtl.context = nullptr;
@@ -1672,7 +1937,7 @@ void worker(void *, wait_result_t)
         x1e_wifi_awdl_start(kInitAwdlSeed);
     }
     joinLoad();
-    uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0, nextControlCheck = 0;
+    uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0, nextControlCheck = 0, nextHealthCheck = pNowMs() + 1000;
     unsigned scans = 0, joinRounds = 0;
     bool radioOn = false, sawSupplicant = false, awdlRadioSynced = false;
     uint32_t lastState = 0xffffffffu;
@@ -1731,6 +1996,84 @@ void worker(void *, wait_result_t)
         if (now >= nextControlCheck) {
             controlSocketEndDropped();
             nextControlCheck = now + 1000;
+        }
+        // B6: 仅在 MHI M3=AWAKE、非休眠、未停放、ASPM 未激活且链路活跃时执行健康巡检与非阻塞退避恢复
+        {
+            const uint32_t m3St = static_cast<uint32_t>(nw_wifi_m3_state(nullptr));
+            const bool rddmGate = x1e_wifi_rddm::shouldRunRecoveryStep(
+                m3St,
+                __atomic_load_n(&gWifiSuspended, __ATOMIC_ACQUIRE) != 0u,
+                __atomic_load_n(&gWifiParkRequested, __ATOMIC_ACQUIRE) != 0u,
+                gWifiAspmState.active,
+                wifiLinkActive());
+            if (rddmGate && __atomic_exchange_n(&gWifiRddmInjectPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                const int irc = nw_wifi_rddm_force_crash();
+                xlog("RDDM fault injection executed -> %d\n", irc);
+            }
+            if (rddmGate && __atomic_exchange_n(&gWifiM3WakeCheckPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                nw_wifi_mhi_diag diag = {};
+                if (nw_wifi_mhi_health(&diag) == 0 &&
+                    x1e_wifi_rddm::shouldRecoverAfterM3WakeFailure(false, toRddmHealth(diag))) {
+                    xlog("worker: M3 resume failure hit dead chip (sts=%#x ee=%u) -> queueing reset_work\n",
+                         diag.mhi_status, diag.bhi_ee);
+                    (void)nw_wifi_rddm_trigger_reset();
+                }
+            }
+            if (rddmGate && gWifiRddmLock) {
+                const bool crashFlush = (nw_wifi_rddm_is_crash_flush() != 0);
+                const bool staUp = (st.state == NW_STA_UP);
+                IOSimpleLockLock(gWifiRddmLock);
+                const x1e_wifi_rddm::TickAction act = gWifiRddm.tick(now, crashFlush, staUp);
+                const bool duePowerUp = gWifiRddm.shouldStartPowerUp(now, rddmGate);
+                const x1e_wifi_rddm::State curSt = gWifiRddm.state;
+                const uint32_t consecSnap = gWifiRddm.consecAttempts;
+                const uint32_t maxSnap = gWifiRddm.maxAttempts;
+                if (duePowerUp)
+                    gWifiRddm.onPowerUpBegin(now);
+                IOSimpleLockUnlock(gWifiRddmLock);
+
+                if (act == x1e_wifi_rddm::TickAction::Recovered) {
+                    xlog("RDDM recovery succeeded -> entering HEALTHY_WATCH (consec=%u/%u)\n", consecSnap, maxSnap);
+                    if (radioOn)
+                        x1e_wifi_awdl_radio_power(1);
+                } else if (act == x1e_wifi_rddm::TickAction::AbortStuckPowerUp) {
+                    xlog("RDDM recovery timed out awaiting QMI FW_READY -> aborting power_up for next backoff\n");
+                    (void)nw_wifi_rddm_abort_power_up();
+                } else if (act == x1e_wifi_rddm::TickAction::HealthyReset) {
+                    xlog("RDDM healthy window satisfied -> consec attempts reset to 0\n");
+                }
+
+                if (duePowerUp) {
+                    const int prc = nw_wifi_rddm_power_up_once();
+                    const uint64_t afterNow = pNowMs();
+                    IOSimpleLockLock(gWifiRddmLock);
+                    const bool keepGoing = gWifiRddm.onPowerUpImmediateResult(prc, afterNow);
+                    const uint64_t nextDelay = gWifiRddm.lastBackoffMs;
+                    const uint32_t newConsec = gWifiRddm.consecAttempts;
+                    IOSimpleLockUnlock(gWifiRddmLock);
+                    if (prc != 0) {
+                        xlog("RDDM Phase 2 power_up failed (%d) -> %s (consec=%u/%u next=%llu ms)\n",
+                             prc, keepGoing ? "BACKOFF" : "CAPPED",
+                             newConsec, maxSnap, static_cast<unsigned long long>(nextDelay));
+                    }
+                } else if (now >= nextHealthCheck) {
+                    nextHealthCheck = now + 1000;
+                    if (!crashFlush &&
+                        (curSt == x1e_wifi_rddm::State::Idle || curSt == x1e_wifi_rddm::State::HealthyWatch)) {
+                        nw_wifi_mhi_diag diag = {};
+                        if (nw_wifi_mhi_health(&diag) == 0) {
+                            IOSimpleLockLock(gWifiRddmLock);
+                            gWifiRddmDiag = diag;
+                            IOSimpleLockUnlock(gWifiRddmLock);
+                            if (x1e_wifi_rddm::isMhiDead(toRddmHealth(diag))) {
+                                xlog("RDDM health poll detected dead MHI (sts=%#x ee=%u) -> queueing reset_work\n",
+                                     diag.mhi_status, diag.bhi_ee);
+                                (void)nw_wifi_rddm_trigger_reset();
+                            }
+                        }
+                    }
+                }
+            }
         }
         const bool supplicant = supplicantOnSocket();
         if (supplicant != sawSupplicant) {
@@ -1846,8 +2189,19 @@ void worker(void *, wait_result_t)
                   gMsiSeen, gPoolUsed >> 10, gPoolPeak >> 10, gPoolFails, gLogDropped);
             nextReport = now + 10000;
         }
-        const unsigned maxWait = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE) ? 1000u : 20u;
-        const unsigned w = nw_wifi_wait_ms(maxWait);
+        unsigned maxWait = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE) ? 1000u : 20u;
+        if (gWifiRddmLock) {
+            IOSimpleLockLock(gWifiRddmLock);
+            if (gWifiRddm.state == x1e_wifi_rddm::State::BackoffWait && !gWifiRddm.sleepFrozen) {
+                const uint64_t rem = gWifiRddm.remainingWaitMs(pNowMs());
+                if (rem == 0ULL)
+                    maxWait = 0u;
+                else if (rem < maxWait)
+                    maxWait = static_cast<unsigned>(rem);
+            }
+            IOSimpleLockUnlock(gWifiRddmLock);
+        }
+        const unsigned w = maxWait ? nw_wifi_wait_ms(maxWait) : 0u;
         if (w)
             waitWake(w);
         sliceStarted = nowNs();
@@ -1863,6 +2217,19 @@ extern "C" void x1e_wifi_en0_link(int up)
 {
     if (gEthAttached)
         gEth.link(up);
+}
+extern "C" void x1e_wifi_rddm_user_reset(void)
+{
+    if (!gWifiRddmLock)
+        return;
+    bool resetDone = false;
+    IOSimpleLockLock(gWifiRddmLock);
+    resetDone = gWifiRddm.onUserPowerOnReset(pNowMs());
+    IOSimpleLockUnlock(gWifiRddmLock);
+    if (resetDone) {
+        xlog("RDDM cap/backoff cleared by user Wi-Fi power-on\n");
+        wifiWake();
+    }
 }
 
 class X1EWifi : public IOService {
@@ -1899,6 +2266,9 @@ bool X1EWifi::start(IOService *provider)
     uint32_t wifiAspm = 0u;
     if (PE_parse_boot_argn("x1e-wifi-aspm-sleep", &wifiAspm, sizeof(wifiAspm)) && wifiAspm <= 2u)
         __atomic_store_n(&gWifiAspmSleep, wifiAspm, __ATOMIC_RELEASE);
+    PE_parse_boot_argn("x1e-wifi-rddm-recover", &gWifiRddmRecoverArg, sizeof(gWifiRddmRecoverArg));
+    PE_parse_boot_argn("x1e-wifi-rddm-max", &gWifiRddmMaxArg, sizeof(gWifiRddmMaxArg));
+    PE_parse_boot_argn("x1e-wifi-rddm-healthy-s", &gWifiRddmHealthySecArg, sizeof(gWifiRddmHealthySecArg));
     gTraceLock = IOLockAlloc();
     xlog("X1EWifi W14 start: enable=%u dma=%u MiB bufpool=%u MiB txq=%u/%uK flush=%u debug=%u trace=%u linkwatch=%u bhie-quiet=%u irq=%u\n",
          enable, mib, gBufPoolMib, gTxQueueMax, gTxQueueKb, gDmaFlush, gDebug, gTrace, gLinkWatch, gBhieQuietMs, gWantIrq);
@@ -1980,6 +2350,55 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
         // 1. 同步静默 AWDL，切断 P2P/AirDrop 周期帧与动作帧
         x1e_wifi_awdl_sleep_quiesce();
         x1e_wifi_awdl_radio_power(0);
+        // 2. B6 互斥裁决：若芯片处于 RDDM Dumping/Backoff/Recovering/Capped 带病态，等待短暂落稳后
+        //    显式跳过 MHI M3 与 ASPM（冻结退避并正常停放），绝不向已死芯片发 mhi_pm_suspend 导致误取消睡眠；
+        //    若处于 Idle/HealthyWatch 正常态，100% 沿用既有 MHI M3 + ASPM 快醒路径（0 变更）。
+        x1e_wifi_rddm::State rddmState = x1e_wifi_rddm::State::Idle;
+        if (gWifiRddmLock) {
+            IOSimpleLockLock(gWifiRddmLock);
+            rddmState = gWifiRddm.state;
+            IOSimpleLockUnlock(gWifiRddmLock);
+        }
+        if (x1e_wifi_rddm::rddmBlocksM3(rddmState)) {
+            for (uint32_t waited = 0u; waited < 1500u && x1e_wifi_rddm::shouldWaitBeforeSleepPark(rddmState); waited += 20u) {
+                IOSleep(20);
+                if (gWifiRddmLock) {
+                    IOSimpleLockLock(gWifiRddmLock);
+                    rddmState = gWifiRddm.state;
+                    IOSimpleLockUnlock(gWifiRddmLock);
+                }
+            }
+            if (gWifiRddmLock) {
+                IOSimpleLockLock(gWifiRddmLock);
+                gWifiRddm.onSystemSleepFreeze(pNowMs());
+                IOSimpleLockUnlock(gWifiRddmLock);
+            }
+            __atomic_store_n(&gWifiSleepSkippedM3ForRddm, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWifiEnteredM3, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWifiParkRequested, 1u, __ATOMIC_RELEASE);
+            wifiWake();
+            for (uint32_t waited = 0u; waited < 500u; waited += 10u) {
+                if (__atomic_load_n(&gWifiWorkerParked, __ATOMIC_ACQUIRE) != 0u)
+                    break;
+                IOSleep(10);
+            }
+            // 先关 SPI 141 再交接复位掩码，确保 DWC 0x82C 原始 savedMask 完整无损转交给 wifiMsiMaskEnter
+            if (__atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE)) {
+                (void)armcpu_spi_set_enabled(32u + kWifiMsiSpi, false);
+            }
+            wifiResetMsiMask(false);
+            wifiMsiMaskEnter("koff-rddm");
+            __atomic_store_n(&gWifiSuspended, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gWifiSleepOk, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gWifiLastSleepMs, pNowMs() - t0, __ATOMIC_RELEASE);
+            x1epower::markQuiesced(x1epower::kQuiesceWifi, true);
+            xlog("setPowerState(kOff): bypassed M3/ASPM due to RDDM state=%s in %llu ms (parked=%u)\n",
+                 x1e_wifi_rddm::stateName(rddmState),
+                 static_cast<unsigned long long>(__atomic_load_n(&gWifiLastSleepMs, __ATOMIC_RELAXED)),
+                 __atomic_load_n(&gWifiWorkerParked, __ATOMIC_ACQUIRE));
+            return kIOPMAckImplied;
+        }
+        __atomic_store_n(&gWifiSleepSkippedM3ForRddm, 0u, __ATOMIC_RELEASE);
         // 2. 通知 worker 关闭无线电，并等待 nw_wifi_teardown_pending() == 0 确认 dev_close 真正完成
         nw_wifi_power(0);
         wifiWake();
@@ -2086,11 +2505,13 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
         (void)armcpu_spi_set_enabled(32u + kWifiMsiSpi, true);
     }
     const bool wasM3 = __atomic_exchange_n(&gWifiEnteredM3, 0u, __ATOMIC_ACQ_REL) != 0u;
+    const bool skippedM3ForRddm = __atomic_exchange_n(&gWifiSleepSkippedM3ForRddm, 0u, __ATOMIC_ACQ_REL) != 0u;
     __atomic_store_n(&gWifiParkRequested, 0u, __ATOMIC_RELEASE);
     if (wasM3) {
         nw_wifi_m3_request(0);
     }
     wifiWake();
+    bool m3ExitedToM0 = true;
     if (wasM3) {
         nw_wifi_m3_info m3 = {};
         for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
@@ -2099,11 +2520,32 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
                 break;
             IOSleep(10);
         }
+        m3ExitedToM0 = (m3.state == NW_WIFI_M3_AWAKE && m3.last_err == 0);
         if (shared) {
             __atomic_store_n(&shared->wifiM3State, m3.state, __ATOMIC_RELEASE);
             __atomic_store_n(&shared->wifiM3Count, m3.entries, __ATOMIC_RELEASE);
             __atomic_store_n(&shared->wifiM3FailCount, m3.fails, __ATOMIC_RELEASE);
         }
+    }
+    if (skippedM3ForRddm) {
+        bool wokeReset = false;
+        if (gWifiRddmLock) {
+            IOSimpleLockLock(gWifiRddmLock);
+            wokeReset = gWifiRddm.onSystemWakeReset(pNowMs());
+            IOSimpleLockUnlock(gWifiRddmLock);
+        }
+        __atomic_store_n(&gWifiSuspended, 0u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gWifiWakeOk, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gWifiLastWakeMs, pNowMs() - t0, __ATOMIC_RELEASE);
+        wifiWake();
+        xlog("setPowerState(kOn): done in %llu ms (bypassed M3 due to RDDM, reset=%d)\n",
+             static_cast<unsigned long long>(__atomic_load_n(&gWifiLastWakeMs, __ATOMIC_RELAXED)),
+             wokeReset ? 1 : 0);
+        return kIOPMAckImplied;
+    }
+    if (wasM3 && !m3ExitedToM0) {
+        __atomic_store_n(&gWifiM3WakeCheckPending, 1u, __ATOMIC_RELEASE);
+        wifiWake();
     }
     nw_wifi_power(1);
     wifiWake();
