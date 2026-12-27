@@ -1,5 +1,7 @@
 """离线核对 26C60 桌面 KC 中实际加载的内核、驱动和配套文件。"""
 import argparse
+import hashlib
+import json
 import os
 import plistlib
 import struct
@@ -105,11 +107,24 @@ def verify_kernel(kc, control):
     return versions
 
 
+def verify_usb_ir0(kc, abi_path):
+    abi = json.loads(abi_path.read_text())
+    want_sha = abi["interrupter_routing"]["text_sha256"]
+    entry = kc.macho("com.apple.driver.usb.AppleUSBXHCI")
+    code = next(s for s in entry["segments"] if s["name"] == "__TEXT_EXEC")
+    at = kc.file_offset(code["va"], code["size"])
+    got_sha = hashlib.sha256(kc.data[at:at + code["size"]]).hexdigest()
+    if got_sha != want_sha:
+        fail(f"AppleUSBXHCI __TEXT_EXEC route-ir0 sha256 mismatch: {got_sha} != {want_sha}")
+    print(f"[OK] AppleUSBXHCI __TEXT_EXEC route-ir0 verified ({got_sha[:16]}...)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
     parser.add_argument("--control", action="store_true", help="27.2 vma2 驱动对照组")
     parser.add_argument("--usb4-u1", action="store_true", help="确认 USB4 U1 在 fileset 和预链接字典中")
+    parser.add_argument("--usb-ir0-abi", type=Path, help="核对 AppleUSBXHCI __TEXT_EXEC 已按 ABI 清单完成 route-ir0 改写")
     parser.add_argument("--apple-kc", type=Path, help="核对解压后的 vma2 原始 KC 成员 UUID")
     parser.add_argument("--loaded", type=Path, help="核对靶机 kmutil showloaded --list-only 的输出")
     args = parser.parse_args()
@@ -122,6 +137,8 @@ def main():
         if args.control or name not in kc.entries or name not in versions:
             fail("Expected USB4 U1 in 26C60 KC and prelink info")
         print(f"[OK] {name} present, version={versions[name]}")
+    if args.usb_ir0_abi:
+        verify_usb_ir0(kc, args.usb_ir0_abi)
     if args.apple_kc:
         verify_apple_members(kc, Kernelcache(args.apple_kc.read_bytes()))
     if args.loaded:

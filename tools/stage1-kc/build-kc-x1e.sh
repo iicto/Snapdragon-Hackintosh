@@ -189,10 +189,37 @@ fi
 if [ ! -e "$NET_INC/IOKit/network" ]; then
   ln -s "$NET_HEADERS" "$NET_INC/IOKit/network"
 fi
-if [ ! -f "$USB_OUT/OriginalUsbXhciABI.h" ]; then
-  python3 "$ROOT/refs/lenzhang_UniXNU-xiaomipad8pro/tooling/k27/xhci-abi.py" header \
-    --abi "$ROOT/refs/lenzhang_UniXNU-xiaomipad8pro/data/usb-xhci/abi-26C5035r-mac17j.json" \
-    --out "$USB_OUT"
+# Wave 2 C1: 26C60 默认开启 AppleUSBXHCI route-ir0 构建期改写 + 427-slot PAC ABI 门禁（可设 X1E_USB_ROUTE_IR0=0 回退对照）
+if [[ -z "${X1E_USB_ROUTE_IR0:-}" ]]; then
+  if [[ "${X1E_KC_PROFILE:-legacy}" == "26C60" ]]; then
+    X1E_USB_ROUTE_IR0=1
+  else
+    X1E_USB_ROUTE_IR0=0
+  fi
+fi
+export X1E_USB_ROUTE_IR0
+USB_ABI="${X1E_USB_ABI:-$ROOT/tools/stage1-kc/native-usb/abi-26C60-vma2.json}"
+export USB_ABI
+if [[ "$X1E_USB_ROUTE_IR0" == 1 ]]; then
+  echo "==> [USB C1] Running xhci_abi_x1e Fail-Closed gates against $KC27_BIN..."
+  if [[ ! -f "$USB_ABI" ]]; then
+    TPL_ABI="${X1E_USB_ABI_TEMPLATE:-$ROOT/refs/lenzhang_UniXNU-xiaomipad8pro/data/usb-xhci/abi-26C5035r-mac17j.json}"
+    if [[ -f "$TPL_ABI" ]]; then
+      DVM_DIR="$DVM" python3 "$ROOT/tools/stage1-kc/xhci_abi_x1e.py" derive --template "$TPL_ABI" "$KC27_BIN" --out "$USB_ABI"
+    else
+      echo "ERROR: missing $USB_ABI and template $TPL_ABI; run xhci_abi_x1e.py derive first" >&2
+      exit 1
+    fi
+  fi
+  python3 "$ROOT/tools/stage1-kc/xhci_abi_x1e.py" self-test --abi "$USB_ABI"
+  DVM_DIR="$DVM" python3 "$ROOT/tools/stage1-kc/xhci_abi_x1e.py" check-kc --abi "$USB_ABI" "$KC27_BIN"
+  python3 "$ROOT/tools/stage1-kc/xhci_abi_x1e.py" header --abi "$USB_ABI" --out "$USB_OUT"
+else
+  if [ ! -f "$USB_OUT/OriginalUsbXhciABI.h" ]; then
+    python3 "$ROOT/refs/lenzhang_UniXNU-xiaomipad8pro/tooling/k27/xhci-abi.py" header \
+      --abi "$ROOT/refs/lenzhang_UniXNU-xiaomipad8pro/data/usb-xhci/abi-26C5035r-mac17j.json" \
+      --out "$USB_OUT"
+  fi
 fi
 
 python3 - "$RECIPE" "$AES_SRC" "$STANDIN_SRC" "$AES_INC" "$AES_OUT" "$STANDIN_OUT" "$NVME_SRC" "$NVME_OUT" "$SDK_KERN_INC" "$DISP_SRC" "$DISP_INC" "$DISP_OUT" "$METAL_SRC" "$METAL_OUT" "$EAN_SRC" "$EAN_OUT" "$NET_SRC" "$NET_OUT" "$NET_INC" "$HID_DIR" "$HID_OUT" "$USB_SRC" "$USB_OUT" "$GPU_PROBE_SRC" "$GPU_PROBE_OUT" <<'PY'
@@ -612,55 +639,69 @@ for cname in ("geni-i2c", "hid-rdesc", "i2c-hid", "hid-keyboard", "hid-pointer",
     }
 }, indent=2) + "\n")
 
-# stage 3.3: Qualcomm X1E80100 DWC3 xHCI host controller bridge (AppleUSBXHCI 3-slot subclass + polled-IRQ nub)
+# stage 3.3: Qualcomm X1E80100 DWC3 xHCI host controller bridge (route-ir0 8-override subclass or legacy hybrid)
 usb_obj = usb_out / "X1EUsbXhci.o"
-usb_abi = (usb_out / "OriginalUsbXhciABI.h").read_text()
-# xhci-abi.py renders every slot it does not gate as opaque. X1EUsbXhci also overrides slots 418 / 420, whose
-# real symbols in abi-26C5035r-mac17j.json are __ZN12AppleUSBXHCI9regRead32Eyj / __ZN12AppleUSBXHCI10regWrite32Eyjj
-# (PORTSC filtering for the Type-C ports): name them here instead of in a hand-edited header.
-for opaque, named in (("virtual void opaque418_122748();", "virtual uint32_t regRead32(uint64_t, uint32_t);"),
-                      ("virtual void opaque420_269576();", "virtual void regWrite32(uint64_t, uint32_t, uint32_t);")):
-    if usb_abi.count(opaque) == 1:
-        usb_abi = usb_abi.replace(opaque, named)
-    elif usb_abi.count(named) != 1:
-        raise SystemExit(f"Unrecognized AppleUSBXHCI ABI slot: {opaque}")
-device_slot = "virtual void opaque299_340410();"
-if usb_abi.count(device_slot) != 1:
-    raise SystemExit("Unrecognized AppleUSBXHCI device ABI")
-usb_abi = usb_abi.replace(device_slot,
-    "virtual IOUSBHostDevice *opaque299_226219(unsigned int, unsigned short, unsigned int);")
-(usb_out / "X1EUsbXhciABI.h").write_text(usb_abi)
+usb_route_ir0 = os.environ.get("X1E_USB_ROUTE_IR0", "0") == "1"
 usb_flags = ["-I", str(usb_out), "-Wno-deprecated-declarations"] + handoff_flags
 if os.environ.get("X1E_USB_TOUCH_TEST") == "1":
     usb_flags.append("-DX1E_USB_TOUCH_TEST=1")
-compile_obj(usb_src, usb_obj, extra_flags=usb_flags)
-# Remap synthetic opaque<slot>_* and inherited IOService override symbols in X1EUsbXhci.o directly to real AppleUSBXHCI/AppleUSBHostController symbols
-abi_path = usb_src.parents[3] / "refs/lenzhang_UniXNU-xiaomipad8pro/data/usb-xhci/abi-26C5035r-mac17j.json"
-abi_data = json.loads(abi_path.read_text())
-nm_out = subprocess.check_output(["llvm-nm", "-u", str(usb_obj)], text=True)
-import re as _re
-# Build method-suffix -> real symbol map for slots inherited from AppleUSBHostController
-svc_remap = {}
-for slot_idx, (_, _, real_sym) in enumerate(abi_data["slots"]):
-    if real_sym.startswith("__ZN22AppleUSBHostController"):
-        svc_remap["__ZN12AppleUSBXHCI" + real_sym[len("__ZN22AppleUSBHostController"):]] = real_sym
-    elif real_sym.startswith("__ZNK22AppleUSBHostController"):
-        svc_remap["__ZNK12AppleUSBXHCI" + real_sym[len("__ZNK22AppleUSBHostController"):]] = real_sym
-redefs = []
-for line in nm_out.splitlines():
-    sym = line.strip()
-    m = _re.search(r"opaque(\d+)_", sym)
-    if m:
-        slot = int(m.group(1))
-        real_sym = abi_data["slots"][slot][2]
-        redefs.append(f"{sym} {real_sym}\n")
-    elif sym in svc_remap:
-        redefs.append(f"{sym} {svc_remap[sym]}\n")
-redef_file = usb_out / "redefs.txt"
-redef_file.write_text("".join(redefs))
-subprocess.check_call(["llvm-objcopy", f"--redefine-syms={redef_file}", str(usb_obj)])
-print(f"  remapped {len(redefs)} AppleUSBXHCI/AppleUSBHostController vtable symbols in {usb_obj.name}")
-(usb_out / "objects.json").write_text(json.dumps([str(usb_obj)], indent=2) + "\n")
+if usb_route_ir0:
+    usb_flags.append("-DX1E_USB_ROUTE_IR0=1")
+    compile_obj(usb_src, usb_obj, extra_flags=usb_flags)
+    xhci_tool = usb_src.parents[2] / "xhci_abi_x1e.py"
+    usb_abi_path = Path(os.environ["USB_ABI"])
+    subprocess.check_call([sys.executable, str(xhci_tool), "thunks", "--abi", str(usb_abi_path), str(usb_obj), "--out", str(usb_out)])
+    thunks_s = usb_out / "xhci-thunks.S"
+    thunks_o = usb_out / "xhci-thunks.o"
+    asm_cmd = [record["arguments"][0], "-target", "arm64e-apple-ios26.0", "-arch", "arm64e", "-c", str(thunks_s), "-o", str(thunks_o)]
+    res = subprocess.run(asm_cmd, cwd=record["directory"], capture_output=True, text=True)
+    if res.returncode != 0:
+        sys.stderr.write(res.stdout + res.stderr)
+        sys.exit(res.returncode)
+    print(f"  assembled {thunks_s.name} -> {thunks_o}")
+    subprocess.check_call([sys.executable, str(xhci_tool), "check-object", "--abi", str(usb_abi_path), str(usb_obj), "--thunks", str(thunks_o)])
+    usb_objs = [str(usb_obj), str(thunks_o)]
+else:
+    usb_abi = (usb_out / "OriginalUsbXhciABI.h").read_text()
+    for opaque, named in (("virtual void opaque418_122748();", "virtual uint32_t regRead32(uint64_t, uint32_t);"),
+                          ("virtual void opaque420_269576();", "virtual void regWrite32(uint64_t, uint32_t, uint32_t);")):
+        if usb_abi.count(opaque) == 1:
+            usb_abi = usb_abi.replace(opaque, named)
+        elif usb_abi.count(named) != 1:
+            raise SystemExit(f"Unrecognized AppleUSBXHCI ABI slot: {opaque}")
+    device_slot = "virtual void opaque299_340410();"
+    if usb_abi.count(device_slot) != 1:
+        raise SystemExit("Unrecognized AppleUSBXHCI device ABI")
+    usb_abi = usb_abi.replace(device_slot,
+        "virtual IOUSBHostDevice *opaque299_226219(unsigned int, unsigned short, unsigned int);")
+    (usb_out / "X1EUsbXhciABI.h").write_text(usb_abi)
+    compile_obj(usb_src, usb_obj, extra_flags=usb_flags)
+    abi_path = usb_src.parents[3] / "refs/lenzhang_UniXNU-xiaomipad8pro/data/usb-xhci/abi-26C5035r-mac17j.json"
+    abi_data = json.loads(abi_path.read_text())
+    nm_out = subprocess.check_output(["llvm-nm", "-u", str(usb_obj)], text=True)
+    import re as _re
+    svc_remap = {}
+    for slot_idx, (_, _, real_sym) in enumerate(abi_data["slots"]):
+        if real_sym.startswith("__ZN22AppleUSBHostController"):
+            svc_remap["__ZN12AppleUSBXHCI" + real_sym[len("__ZN22AppleUSBHostController"):]] = real_sym
+        elif real_sym.startswith("__ZNK22AppleUSBHostController"):
+            svc_remap["__ZNK12AppleUSBXHCI" + real_sym[len("__ZNK22AppleUSBHostController"):]] = real_sym
+    redefs = []
+    for line in nm_out.splitlines():
+        sym = line.strip()
+        m = _re.search(r"opaque(\d+)_", sym)
+        if m:
+            slot = int(m.group(1))
+            real_sym = abi_data["slots"][slot][2]
+            redefs.append(f"{sym} {real_sym}\n")
+        elif sym in svc_remap:
+            redefs.append(f"{sym} {svc_remap[sym]}\n")
+    redef_file = usb_out / "redefs.txt"
+    redef_file.write_text("".join(redefs))
+    subprocess.check_call(["llvm-objcopy", f"--redefine-syms={redef_file}", str(usb_obj)])
+    print(f"  remapped {len(redefs)} AppleUSBXHCI/AppleUSBHostController vtable symbols in {usb_obj.name}")
+    usb_objs = [str(usb_obj)]
+(usb_out / "objects.json").write_text(json.dumps(usb_objs, indent=2) + "\n")
 (usb_out / "X1EUsbXhci.json").write_text(json.dumps({
     "name": "X1EUsbXhci",
     "bundle": "com.x1e.driver.UsbXhci",
@@ -1123,9 +1164,19 @@ fi
 if [[ "${X1E_USB4_U1:-0}" == 1 ]]; then
   EXTRA_NATIVE+=("$USB4_OUT/X1EUsb4.json")
 fi
+KC_LINK_SRC="$KC27_BIN"
+if [[ "$X1E_USB_ROUTE_IR0" == 1 ]]; then
+  DVM_DIR="$DVM" python3 "$ROOT/tools/stage1-kc/xhci_abi_x1e.py" check-imports \
+    --abi "$USB_ABI" "$KC27_BIN" \
+    --objects "$USB_OUT/X1EUsbXhci.o" "$USB_OUT/xhci-thunks.o" \
+    --descriptor "$USB_OUT/X1EUsbXhci.json"
+  KC_LINK_SRC="$WORK/kc27-ir0${KCONF_SUFFIX}.bin"
+  DVM_DIR="$DVM" python3 "$ROOT/tools/stage1-kc/xhci_abi_x1e.py" route-ir0 \
+    --abi "$USB_ABI" "$KC27_BIN" "$KC_LINK_SRC"
+fi
 SEGADDRS_JSON="$SEG_JSON" DVM_DIR="$DVM" \
   python3 "$ROOT/tools/stage1-kc/kc_build_x1e.py" \
-  "$KC27_BIN" "$KC_KERNEL" "$KC_OUT" \
+  "$KC_LINK_SRC" "$KC_KERNEL" "$KC_OUT" \
   --keep "${KEEP_KEXTS[@]}" "${EXTRA_DI[@]}" \
   --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" "$BT_OUT/X1EBluetooth.json" "${EXTRA_NATIVE[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
 
@@ -1166,6 +1217,9 @@ if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   fi
   if [[ "${X1E_USB4_U1:-0}" == 1 ]]; then
     verify_args+=(--usb4-u1)
+  fi
+  if [[ "$X1E_USB_ROUTE_IR0" == 1 ]]; then
+    verify_args+=(--usb-ir0-abi "$USB_ABI")
   fi
   DVM_DIR="$DVM" python3 -B "$ROOT/tools/stage1-kc/verify_26c60.py" "${verify_args[@]}" "$KC_OUT"
 else

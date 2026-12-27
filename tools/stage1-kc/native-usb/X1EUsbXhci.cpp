@@ -39,20 +39,29 @@
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+
+#ifndef X1E_USB_ROUTE_IR0
+#define X1E_USB_ROUTE_IR0 0
+#endif
 
 extern "C" {
 #include <kern/thread.h>
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 }
 
 #include "X1EUsbRx.h"
+#if !X1E_USB_ROUTE_IR0
 #include "X1EUsbPoll.h"
+#endif
 #include "X1EUsbIrqPolicy.h"
+#include "X1EUsbNubIrq.h"
 
 namespace {
 
@@ -69,8 +78,10 @@ static constexpr X1EDwc3Desc kControllers[] = {
     { "usb-host1", 0x0A600000ULL, 2, 0x1420u, X1E_XHCI1_GIC_INTID },
     { "usb-host2", 0x0A800000ULL, 3, 0x1460u, X1E_XHCI2_GIC_INTID },
 };
+#if !X1E_USB_ROUTE_IR0
 static constexpr IOPhysicalAddress kGicdPhys = 0x17000000ULL;
 static constexpr uint32_t kGicdBytes = 0x1000u;
+#endif
 
 struct X1EUsbIrqTelemetry {
     uint32_t intid;
@@ -85,10 +96,16 @@ struct X1EUsbIrqTelemetry {
     uint64_t irqWakes;
     uint64_t safetySweeps;
     uint64_t pollHandbacks;
+    uint64_t strayIrqs;
 };
 
 static X1EUsbIrqTelemetry gUsbIrqTel[3] = {};
-static volatile uint32_t gWantUsbIrq = 0u;
+static volatile uint32_t gWantUsbIrq = X1E_USB_ROUTE_IR0 ? 1u : 0u;
+static volatile uint32_t gUsbWakeReset = 1u;
+static volatile uint64_t gUsbWakeResets = 0ULL;
+static volatile uint32_t gUsbIrqLiveMask[3] = { 0u, 0u, 0u };
+static volatile uint32_t gUsbU3GuardWake = 0u;
+static volatile uint64_t gUsbLastPortScWriteNs = 0ULL;
 static volatile uint32_t *gUsbWakeEvents[3] = { nullptr, nullptr, nullptr };
 #if X1E_USB4_HANDOFF
 // 在创建守护线程和 nub 之前确定，本次启动内不再释放。
@@ -435,7 +452,26 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 }
             }
         }
+#if X1E_USB_ROUTE_IR0
+        const bool anyUsb2Resuming = (usb2ResumeCountdown[0] | usb2ResumeCountdown[1] | usb2ResumeCountdown[2]) != 0u;
+        uint64_t nowNs = 0ULL;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        const uint64_t lastWrNs = __atomic_load_n(&gUsbLastPortScWriteNs, __ATOMIC_ACQUIRE);
+        const bool recentPortSc = (lastWrNs != 0ULL) && (nowNs >= lastWrNs) && ((nowNs - lastWrNs) < 2000000000ULL);
+        const uint32_t sleepMs = x1e_usb_irq::u3GuardianSleepMs(false, anyUsb2Resuming, recentPortSc, true);
+        if (sleepMs > 5u) {
+            __atomic_store_n(&gUsbU3GuardWake, 0u, __ATOMIC_SEQ_CST);
+            wait_result_t wr = assert_wait_timeout(
+                reinterpret_cast<event_t>(const_cast<uint32_t *>(&gUsbU3GuardWake)),
+                THREAD_UNINT, sleepMs, NSEC_PER_MSEC);
+            if (wr == THREAD_WAITING)
+                thread_block(THREAD_CONTINUE_NULL);
+        } else {
+            IOSleep(sleepMs);
+        }
+#else
         IOSleep(anyConnectedOrResuming ? 5 : 50);
+#endif
     }
 }
 
@@ -643,6 +679,14 @@ static void x1eUsbPreSleep()
 {
     const uint32_t mode = __atomic_load_n(&gUsbSleepMode, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gUsbSleepActive, 1u, __ATOMIC_RELEASE);
+#if X1E_USB_ROUTE_IR0
+    // route-ir0 零轮询模式：在时钟门控前先屏蔽 GICv3 Level SPI，避免停钟瞬态触发虚假电平中断
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (__atomic_load_n(&gUsbIrqTel[i].attached, __ATOMIC_ACQUIRE) != 0u)
+            (void)armcpu_spi_set_enabled(kControllers[i].spiIntid, false);
+        __atomic_store_n(&gUsbIrqTel[i].active, 0u, __ATOMIC_RELEASE);
+    }
+#endif
     if (mode == 0u)
         return;
 
@@ -702,6 +746,23 @@ static void x1eUsbPostWake()
     }
     __atomic_store_n(&gUsbHaltedMask, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUsbSleepActive, 0u, __ATOMIC_RELEASE);
+#if X1E_USB_ROUTE_IR0
+    // DWC3 PHY/GCTL 恢复后再恢复原生 Level SPI，并唤醒后台线程同步状态
+    const bool wantIrq = __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE) != 0u;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const bool att = __atomic_load_n(&gUsbIrqTel[i].attached, __ATOMIC_ACQUIRE) != 0u;
+        const bool storm = __atomic_load_n(&gUsbIrqTel[i].stormFallback, __ATOMIC_ACQUIRE) != 0u;
+        const bool live = __atomic_load_n(&gUsbIrqLiveMask[i], __ATOMIC_ACQUIRE) != 0u;
+        if (x1e_usb_irq::useNativeSpi(wantIrq, att, storm, false) && live) {
+            (void)armcpu_spi_set_enabled(kControllers[i].spiIntid, true);
+            __atomic_store_n(&gUsbIrqTel[i].active, 1u, __ATOMIC_RELEASE);
+        }
+        if (volatile uint32_t *ev = __atomic_load_n(&gUsbWakeEvents[i], __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(ev, 1u, __ATOMIC_SEQ_CST);
+            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(ev)));
+        }
+    }
+#endif
     if (restored != 0u) {
         __atomic_add_fetch(&gUsbWakeEntries, 1ULL, __ATOMIC_RELAXED);
         IOLog("[x1e-usb] PostWake DWC3 restore done (restored_mask=%#x)\n", restored);
@@ -813,6 +874,25 @@ private:
     static void pollThreadEntry(void *arg, wait_result_t);
     static void spiIrqHandler(void *ctx);
     void pollLoop();
+#if X1E_USB_ROUTE_IR0
+    void kickPoll();
+    bool useNativeSpiNow() const;
+    unsigned slotIndex() const { return (fBusNum >= 1u && fBusNum <= 3u) ? (fBusNum - 1u) : 0u; }
+
+    x1e_usb_irq::NubSource<IOInterruptAction, OSObject, IOService> fIrq0{};
+    x1e_usb_irq::StormGuard fStormGuard{};
+    volatile uint32_t fStopping = 0;
+    volatile uint32_t fThreadRunning = 0;
+    uint32_t fBusNum = 0;
+    IOPhysicalAddress fPhys = 0;
+    uint32_t fSpiIntid = 0;
+    volatile uint32_t fSpiAttempted = 0;
+    volatile uint32_t fSpiAttached = 0;
+    volatile uint32_t fStormFallback = 0;
+    volatile uint32_t fWakeHint = 0;
+    uint32_t fSpiReadback = 0;
+    uint64_t fSpiRouter = ~0ULL;
+#else
     void setGicSpiEnabled(bool enable);
 
     static constexpr int kMaxIrqSources = 4;
@@ -843,6 +923,7 @@ private:
     uint32_t fStormWinCount = 0;
     uint32_t fSpiReadback = 0;
     uint64_t fSpiRouter = ~0ULL;
+#endif
 };
 OSDefineMetaClassAndStructors(X1EUsbXhciNub, IOService)
 
@@ -853,6 +934,9 @@ bool X1EUsbXhciNub::initWithController(const X1EDwc3Desc &desc)
     fBusNum = desc.busNum;
     fPhys = desc.phys;
     fSpiIntid = desc.spiIntid;
+#if X1E_USB_ROUTE_IR0
+    fIrq0.open();
+#endif
     if (fBusNum >= 1u && fBusNum <= 3u) {
         gUsbIrqTel[fBusNum - 1u].intid = fSpiIntid;
         __atomic_store_n(&gUsbWakeEvents[fBusNum - 1u], &fWakeHint, __ATOMIC_RELEASE);
@@ -880,6 +964,274 @@ bool X1EUsbXhciNub::initWithController(const X1EDwc3Desc &desc)
     return true;
 }
 
+#if X1E_USB_ROUTE_IR0
+void X1EUsbXhciNub::kickPoll()
+{
+    __atomic_store_n(&fWakeHint, 1u, __ATOMIC_SEQ_CST);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&fWakeHint)));
+}
+
+bool X1EUsbXhciNub::useNativeSpiNow() const
+{
+    const bool want = __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE) != 0u;
+    const bool att = __atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u;
+    const bool storm = __atomic_load_n(&fStormFallback, __ATOMIC_ACQUIRE) != 0u;
+    const bool slp = __atomic_load_n(&gUsbSleepActive, __ATOMIC_ACQUIRE) != 0u;
+    return x1e_usb_irq::useNativeSpi(want, att, storm, slp);
+}
+
+void X1EUsbXhciNub::free()
+{
+    __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u)
+        (void)armcpu_spi_set_enabled(fSpiIntid, false);
+    if (fBusNum >= 1u && fBusNum <= 3u) {
+        __atomic_store_n(&gUsbIrqLiveMask[fBusNum - 1u], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUsbWakeEvents[fBusNum - 1u], nullptr, __ATOMIC_RELEASE);
+    }
+    (void)fIrq0.close([](unsigned ms) { IOSleep(ms); }, 200u);
+    kickPoll();
+    for (int i = 0; i < 200 && __atomic_load_n(&fThreadRunning, __ATOMIC_ACQUIRE); i++)
+        IOSleep(1);
+    IOService::free();
+}
+
+IOReturn X1EUsbXhciNub::getInterruptType(int source, int *interruptType)
+{
+    // route-ir0 模式：仅暴露 1 个与 DWC3 单根 GICv3 SPI 1:1 对应的电平中断源 (IR[0])
+    if (source != 0 || !interruptType)
+        return kIOReturnNoInterrupt;
+    *interruptType = kIOInterruptTypeLevel;
+    return kIOReturnSuccess;
+}
+
+IOReturn X1EUsbXhciNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon)
+{
+    if (source != 0 || !handler)
+        return kIOReturnNoInterrupt;
+    if (!fIrq0.install(target, handler, refCon, this))
+        return kIOReturnNoResources;
+
+    const unsigned slot = slotIndex();
+    if (fSpiIntid >= 32u && !__atomic_exchange_n(&fSpiAttempted, 1u, __ATOMIC_ACQ_REL)) {
+        const IOReturn rc = armcpu_spi_attach(fSpiIntid, false, spiIrqHandler, this,
+                                              &fSpiReadback, &fSpiRouter);
+        if (rc == kIOReturnSuccess) {
+            (void)armcpu_spi_set_enabled(fSpiIntid, false);
+            __atomic_store_n(&fSpiAttached, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUsbIrqTel[slot].attached, 1u, __ATOMIC_RELEASE);
+            gUsbIrqTel[slot].readback = fSpiReadback;
+            gUsbIrqTel[slot].router = fSpiRouter;
+            IOLog("[x1e-usb] %s: attached GICv3 level INTID %u (rb=%#x router=%#llx, route-ir0 zero-poll)\n",
+                  getName(), fSpiIntid, fSpiReadback, static_cast<unsigned long long>(fSpiRouter));
+        } else {
+            IOLog("[x1e-usb] %s: GICv3 INTID %u attach failed rc=%#x -> fallback 1 ms poll\n",
+                  getName(), fSpiIntid, rc);
+        }
+    }
+
+    if (!__atomic_load_n(&fThreadRunning, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&fStopping, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&fThreadRunning, 1u, __ATOMIC_RELEASE);
+        retain();
+        thread_t th = THREAD_NULL;
+        if (kernel_thread_start(pollThreadEntry, this, &th) == KERN_SUCCESS) {
+            thread_deallocate(th);
+        } else {
+            __atomic_store_n(&fThreadRunning, 0u, __ATOMIC_RELEASE);
+            release();
+            (void)fIrq0.remove(this, [](unsigned ms) { IOSleep(ms); }, 50u);
+            return kIOReturnNoResources;
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn X1EUsbXhciNub::unregisterInterrupt(int source)
+{
+    if (source != 0)
+        return kIOReturnNoInterrupt;
+    const unsigned slot = slotIndex();
+    __atomic_store_n(&gUsbIrqLiveMask[slot], 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u)
+        (void)armcpu_spi_set_enabled(fSpiIntid, false);
+    __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
+    (void)fIrq0.remove(this, [](unsigned ms) { IOSleep(ms); }, 200u);
+    return kIOReturnSuccess;
+}
+
+IOReturn X1EUsbXhciNub::enableInterrupt(int source)
+{
+    if (source != 0)
+        return kIOReturnNoInterrupt;
+    if (!fIrq0.enable(this))
+        return kIOReturnNoInterrupt;
+    const unsigned slot = slotIndex();
+    __atomic_store_n(&gUsbIrqLiveMask[slot], 1u, __ATOMIC_RELEASE);
+    if (useNativeSpiNow()) {
+        (void)armcpu_spi_set_enabled(fSpiIntid, true);
+        __atomic_store_n(&gUsbIrqTel[slot].active, 1u, __ATOMIC_RELEASE);
+    } else {
+        if (__atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u)
+            (void)armcpu_spi_set_enabled(fSpiIntid, false);
+        __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
+        kickPoll();
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn X1EUsbXhciNub::disableInterrupt(int source)
+{
+    if (source != 0)
+        return kIOReturnNoInterrupt;
+    fIrq0.disable(this);
+    const unsigned slot = slotIndex();
+    __atomic_store_n(&gUsbIrqLiveMask[slot], 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u)
+        (void)armcpu_spi_set_enabled(fSpiIntid, false);
+    return kIOReturnSuccess;
+}
+
+void X1EUsbXhciNub::spiIrqHandler(void *ctx)
+{
+    auto *self = static_cast<X1EUsbXhciNub *>(ctx);
+    if (!self)
+        return;
+    const unsigned slot = self->slotIndex();
+    if (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gUsbSleepActive, __ATOMIC_ACQUIRE) != 0u) {
+        (void)armcpu_spi_set_enabled(self->fSpiIntid, false);
+        return;
+    }
+    if (__atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE) == 0u) {
+        (void)armcpu_spi_set_enabled(self->fSpiIntid, false);
+        __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
+        self->kickPoll();
+        return;
+    }
+
+    uint64_t nowNs = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    if (self->fStormGuard.hit(nowNs)) {
+        __atomic_store_n(&self->fStormFallback, 1u, __ATOMIC_RELEASE);
+        (void)armcpu_spi_set_enabled(self->fSpiIntid, false);
+        __atomic_store_n(&gUsbIrqTel[slot].stormFallback, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
+        self->kickPoll();
+        return;
+    }
+
+    __atomic_add_fetch(&gUsbIrqTel[slot].irqCount, 1ULL, __ATOMIC_RELAXED);
+    if (!self->fIrq0.deliver()) {
+        (void)armcpu_spi_set_enabled(self->fSpiIntid, false);
+        __atomic_add_fetch(&gUsbIrqTel[slot].strayIrqs, 1ULL, __ATOMIC_RELAXED);
+    }
+}
+
+void X1EUsbXhciNub::pollThreadEntry(void *arg, wait_result_t)
+{
+    X1EUsbXhciNub *self = static_cast<X1EUsbXhciNub *>(arg);
+    self->pollLoop();
+    __atomic_store_n(&self->fThreadRunning, 0u, __ATOMIC_RELEASE);
+    self->release();
+}
+
+void X1EUsbXhciNub::pollLoop()
+{
+    const unsigned slot = slotIndex();
+    auto *rx = usbRx::lookup(fBusNum, fPhys);
+    bool observeRx = rx && __atomic_load_n(&rx->state, __ATOMIC_ACQUIRE) == 8u;
+    IOMemoryMap *rxMap = nullptr;
+    volatile uint32_t *rxBase = nullptr;
+    if (observeRx && fPhys) {
+        if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(fPhys, kDwc3ProbeBytes, kIODirectionInOut)) {
+            rxMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+            md->release();
+            if (rxMap)
+                rxBase = reinterpret_cast<volatile uint32_t *>(rxMap->getVirtualAddress());
+        }
+    }
+
+    while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+        if (observeRx && rxBase && (mmioRead32(rxBase, 0x20u) & 1u) && !(mmioRead32(rxBase, 0x24u) & 1u)) {
+            __atomic_store_n(&rx->live, mmioRead32(rxBase, 0xC10Cu), __ATOMIC_RELEASE);
+            observeRx = false;
+            if (rxMap) {
+                rxMap->release();
+                rxMap = nullptr;
+                rxBase = nullptr;
+            }
+        }
+
+        X1EPlatformShared *shared = x1ePlatformShared();
+        const bool sysSleeping = (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u) ||
+                                 (__atomic_load_n(&gUsbSleepActive, __ATOMIC_ACQUIRE) != 0u);
+        if (sysSleeping) {
+            if (__atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u)
+                (void)armcpu_spi_set_enabled(fSpiIntid, false);
+            __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
+            if (shared && slot == 0u)
+                __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 4, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUsbPollCurMs[slot], 500u, __ATOMIC_RELAXED);
+            __atomic_store_n(&fWakeHint, 0u, __ATOMIC_SEQ_CST);
+            wait_result_t wr = assert_wait_timeout(
+                reinterpret_cast<event_t>(const_cast<uint32_t *>(&fWakeHint)),
+                THREAD_UNINT, 500u, NSEC_PER_MSEC);
+            if (wr == THREAD_WAITING)
+                thread_block(THREAD_CONTINUE_NULL);
+            continue;
+        } else if (shared && slot == 0u &&
+                   (__atomic_load_n(&shared->sleepQuiesceMask, __ATOMIC_RELAXED) & (1u << 4)) != 0u) {
+            __atomic_fetch_and(&shared->sleepQuiesceMask, ~(1u << 4), __ATOMIC_RELEASE);
+        }
+
+        const bool wantIrq = __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE) != 0u;
+        const bool spiAtt = __atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u;
+        const bool stormFb = __atomic_load_n(&fStormFallback, __ATOMIC_ACQUIRE) != 0u;
+        const bool live = fIrq0.live();
+
+        if (x1e_usb_irq::shouldRunFallbackPoll(wantIrq, spiAtt, stormFb, false, live)) {
+            if (spiAtt)
+                (void)armcpu_spi_set_enabled(fSpiIntid, false);
+            __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gUsbPollWakeups[slot], 1ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&gUsbPollCurMs[slot], 1u, __ATOMIC_RELAXED);
+            boolean_t prev = ml_set_interrupts_enabled(FALSE);
+            const bool ran = fIrq0.deliver();
+            ml_set_interrupts_enabled(prev);
+            if (ran)
+                __atomic_add_fetch(&gUsbPollEvents[slot], 1ULL, __ATOMIC_RELAXED);
+            IOSleep(1);
+            continue;
+        }
+
+        // 正常 route-ir0 原生硬中断稳态：彻底 parked 休眠，零轮询唤醒
+        if (x1e_usb_irq::useNativeSpi(wantIrq, spiAtt, stormFb, false) && live) {
+            (void)armcpu_spi_set_enabled(fSpiIntid, true);
+            __atomic_store_n(&gUsbIrqTel[slot].active, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUsbPollCurMs[slot], 60000u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUsbPollCurMs[slot], 60000u, __ATOMIC_RELAXED);
+        }
+
+        __atomic_store_n(&fWakeHint, 0u, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            const uint32_t waitMs = observeRx ? 250u : 60000u;
+            wait_result_t wr = assert_wait_timeout(
+                reinterpret_cast<event_t>(const_cast<uint32_t *>(&fWakeHint)),
+                THREAD_UNINT, waitMs, NSEC_PER_MSEC);
+            if (wr == THREAD_WAITING)
+                thread_block(THREAD_CONTINUE_NULL);
+        }
+    }
+
+    if (__atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u)
+        (void)armcpu_spi_set_enabled(fSpiIntid, false);
+    if (rxMap)
+        rxMap->release();
+}
+#else
 void X1EUsbXhciNub::free()
 {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
@@ -1259,6 +1611,7 @@ void X1EUsbXhciNub::pollLoop()
     if (map)
         map->release();
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // X1EUsbXhci: minimal AppleUSBXHCI subclass (3 virtual overrides)
@@ -1702,8 +2055,31 @@ public:
         return found;
     }
 
+    // Slot 260: 系统睡眠恢复供电时强制重置 DWC3 xHCI，丢弃失效的旧 session 状态并重新枚举端口
+#if X1E_USB_ROUTE_IR0
+    unsigned long maxCapabilityForDomainState(IOPMPowerFlags domain) override
+    {
+        if (__atomic_load_n(&gUsbWakeReset, __ATOMIC_ACQUIRE) != 0u &&
+            (domain & kIOPMPowerOn) && getPowerState() == 1) {
+            __atomic_add_fetch(&gUsbWakeResets, 1ULL, __ATOMIC_RELAXED);
+            return 0;
+        }
+        return AppleUSBXHCI::maxCapabilityForDomainState(domain);
+    }
+#endif
+
     // Slot 292: desired power state = 3 (on)
     uint32_t XHCI_DESIRED_POWER() override { return 3; }
+
+#if X1E_USB_ROUTE_IR0
+    // Slot 395: route-ir0 下所有等时传输事件到达 IR[0]，在 primaryInterrupt 后主动触发 isochronousInterrupt 排空完成队列
+    void XHCI_PRIMARY_INTERRUPT(IOInterruptEventSource *source, int count) override
+    {
+        AppleUSBXHCI::XHCI_PRIMARY_INTERRUPT(source, count);
+        OSBitOrAtomic(1, isochronousWork());
+        isochronousInterrupt(nullptr, 0);
+    }
+#endif
 
     // Slot 418: pass-through 32-bit read
     uint32_t regRead32(uint64_t base, uint32_t offset) override
@@ -1740,6 +2116,13 @@ public:
             if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
                 value &= ~((1u << 16) | (0xfu << 5));
             }
+#if X1E_USB_ROUTE_IR0
+            uint64_t nowNs = 0ULL;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+            __atomic_store_n(&gUsbLastPortScWriteNs, nowNs, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUsbU3GuardWake, 1u, __ATOMIC_SEQ_CST);
+            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gUsbU3GuardWake)));
+#endif
             uint32_t n = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
             if (n < 40u) {
                 IOLog("[x1e-usb] regWrite32 PORTSC regOff=%#x orig=%#x -> wr=%#x\n", regOff, orig, value);
@@ -2065,27 +2448,41 @@ static int x1eUsbIrqSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_r
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
                   x1eUsbIrqSysctl, "I", "X1E DWC3 xHCI native GICv3 level IRQ mode (0=poll, 1=SPI 385/387/389)");
 
+static int x1eUsbWakeResetSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gUsbWakeReset, __ATOMIC_ACQUIRE) ? 1 : 0;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val != 0 && val != 1)
+        return EINVAL;
+    __atomic_store_n(&gUsbWakeReset, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_wake_reset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+                  x1eUsbWakeResetSysctl, "I", "X1E DWC3 xHCI force reset on wake via slot 260 (0=off, 1=on)");
+
 static int x1eUsbIrqStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    char text[512];
+    char text[640];
     size_t off = 0;
-    int n = snprintf(text + off, sizeof(text) - off, "want=%u",
-                     __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE));
+    int n = snprintf(text + off, sizeof(text) - off, "ir0=%u want=%u wake_rst=%u/%llu",
+                     static_cast<unsigned>(X1E_USB_ROUTE_IR0),
+                     __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&gUsbWakeReset, __ATOMIC_ACQUIRE),
+                     static_cast<unsigned long long>(__atomic_load_n(&gUsbWakeResets, __ATOMIC_RELAXED)));
     if (n > 0 && static_cast<size_t>(n) < sizeof(text) - off)
         off += static_cast<size_t>(n);
     for (unsigned i = 0; i < 3u; i++) {
         const auto &t = gUsbIrqTel[i];
         n = snprintf(text + off, sizeof(text) - off,
-                     " h%u(intid=%u att=%u act=%u conn=%u irq=%llu eint=%llu wake=%llu sweep=%llu hb=%llu storm=%u)",
+                     " h%u(intid=%u att=%u act=%u irq=%llu stray=%llu poll=%llu storm=%u)",
                      i, t.intid,
                      __atomic_load_n(&t.attached, __ATOMIC_ACQUIRE),
                      __atomic_load_n(&t.active, __ATOMIC_ACQUIRE),
-                     __atomic_load_n(&t.connected, __ATOMIC_ACQUIRE),
                      static_cast<unsigned long long>(__atomic_load_n(&t.irqCount, __ATOMIC_RELAXED)),
-                     static_cast<unsigned long long>(__atomic_load_n(&t.eintClears, __ATOMIC_RELAXED)),
-                     static_cast<unsigned long long>(__atomic_load_n(&t.irqWakes, __ATOMIC_RELAXED)),
-                     static_cast<unsigned long long>(__atomic_load_n(&t.safetySweeps, __ATOMIC_RELAXED)),
-                     static_cast<unsigned long long>(__atomic_load_n(&t.pollHandbacks, __ATOMIC_RELAXED)),
+                     static_cast<unsigned long long>(__atomic_load_n(&t.strayIrqs, __ATOMIC_RELAXED)),
+                     static_cast<unsigned long long>(__atomic_load_n(&gUsbPollWakeups[i], __ATOMIC_RELAXED)),
                      __atomic_load_n(&t.stormFallback, __ATOMIC_ACQUIRE));
         if (n < 0 || static_cast<size_t>(n) >= sizeof(text) - off)
             break;
@@ -2103,14 +2500,18 @@ bool X1EUsbManager::start(IOService *provider)
     if (!IOService::start(provider))
         return false;
 
-    uint32_t wantUsbIrq = 0u;
+    uint32_t wantUsbIrq = X1E_USB_ROUTE_IR0 ? 1u : 0u;
     PE_parse_boot_argn("x1e-usb-irq", &wantUsbIrq, sizeof(wantUsbIrq));
     __atomic_store_n(&gWantUsbIrq, wantUsbIrq ? 1u : 0u, __ATOMIC_RELEASE);
+    uint32_t wakeReset = 1u;
+    if (PE_parse_boot_argn("x1e-usb-wake-reset", &wakeReset, sizeof(wakeReset)))
+        __atomic_store_n(&gUsbWakeReset, wakeReset ? 1u : 0u, __ATOMIC_RELEASE);
 
     static uint32_t rxRegistered = 0;
     if (!__atomic_exchange_n(&rxRegistered, 1u, __ATOMIC_ACQ_REL)) {
         sysctl_register_oid(&sysctl__debug_x1e_usb_rx);
         sysctl_register_oid(&sysctl__debug_x1e_usb_irq);
+        sysctl_register_oid(&sysctl__debug_x1e_usb_wake_reset);
         sysctl_register_oid(&sysctl__debug_x1e_usb_irq_stats);
     }
 
