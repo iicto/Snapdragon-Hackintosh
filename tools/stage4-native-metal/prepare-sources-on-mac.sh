@@ -21,8 +21,9 @@ MAC_HOST="${MAC_HOST:-mac-builder}"
 FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
-ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-air-x185.patch,NativeMetal-depth-pm4.patch,NativeMetal-x185.sha256,NativeMetal-x1e-family.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch,mesa-85fda3b-spill-slab.patch} \
+ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches && rm -f ~/$WORK_DIR/patches/NativeMetal-x1e-fix-*.patch"
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-air-x185.patch,NativeMetal-depth-pm4.patch,NativeMetal-x185.sha256,NativeMetal-x1e-family.patch,NativeMetal-x1e-ycbcr-msl.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch,mesa-85fda3b-spill-slab.patch} \
+  "$ROOT/tools/stage4-native-metal/patches"/NativeMetal-x1e-fix-*.patch \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -45,6 +46,9 @@ if [ ! -d src ]; then
     cpp/air-to-nir/include cpp/air-to-nir/src
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-air-x185.patch"
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-depth-pm4.patch"
+  for fix in "$WORK/patches"/NativeMetal-x1e-fix-*.patch; do
+    [ -f "$fix" ] && git -C src apply --whitespace=nowarn "$fix"
+  done
 fi
 
 # Verify the combined result (the AIR import intentionally replaces parts
