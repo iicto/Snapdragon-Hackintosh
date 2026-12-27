@@ -70,6 +70,7 @@
 #include "X1EBoardPower.h"
 #include "X1EEdpLink.h"
 #include "X1EIomfbSwapCompat.h"
+#include "X1ESwapChainTimeline.h"
 #include "../native-audio/X1EAudioEngine.h"
 #include "../native-video/X1EVpu33Engine.h"
 #include "../native-video/X1EVideoParavirt.h"

@@ -49,6 +49,7 @@ extern "C" {
 #include "X1EWifiAwdl.h"
 #include "X1EWifiSleepMask.h"
 #include "X1EWifiRddm.h"
+#include "X1EStaPsPolicy.h"
 #include "../native-display/X1EPlatformShared.h"
 #include "../native-display/X1EPowerContract.h"
 #include "../native-display/X1EBoardPower.h"

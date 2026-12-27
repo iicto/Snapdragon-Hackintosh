@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "X1EBtLeCache.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -133,6 +134,7 @@ struct x1e_bt_h4 {
     uint8_t madv_cur;       // index on air or being set up
     bool madv_on_air;
     bool madv_host_adv;     // the host drives the legacy advertiser itself
+    X1EBtLeConfigCache le_cache;
     bool madv_slow_nonconn; // controller wants >= 100 ms for non-connectable advertising
     uint8_t madv_step;
     uint16_t madv_wait_opcode;

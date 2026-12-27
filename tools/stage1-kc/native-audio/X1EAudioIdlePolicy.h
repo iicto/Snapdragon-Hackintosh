@@ -39,6 +39,47 @@ x1e_audio_pop_sleep_step_ms(uint64_t remaining_ms, bool active_stream, bool is_s
 	return (remaining_ms > (uint64_t)cap) ? cap : (uint32_t)remaining_ms;
 }
 
+/*
+ * Wave 3B-2: opt-in 运行期空闲自动断电策略（boot-arg: x1e-audio-idle-pd-ms）。
+ * 默认 0 = 关闭；有效范围 [5000, 60000] ms。熔断阈值：连续失败 3 次后禁用自动断电。
+ * 锁序红线：外部调用 setWsaRailsPower / releasePrm / bringUpPrm 时严禁持有 X1ERpmhLockGuard 或 gEng.lock。
+ */
+#define X1E_AUDIO_IDLE_PD_MIN_MS     5000U
+#define X1E_AUDIO_IDLE_PD_MAX_MS     60000U
+#define X1E_AUDIO_IDLE_PD_MAX_FAILS  3U
+
+static inline uint32_t
+x1e_audio_idle_pd_clamp_ms(uint32_t raw_ms)
+{
+	if (raw_ms == 0U) {
+		return 0U;
+	}
+	if (raw_ms < X1E_AUDIO_IDLE_PD_MIN_MS) {
+		return X1E_AUDIO_IDLE_PD_MIN_MS;
+	}
+	if (raw_ms > X1E_AUDIO_IDLE_PD_MAX_MS) {
+		return X1E_AUDIO_IDLE_PD_MAX_MS;
+	}
+	return raw_ms;
+}
+
+static inline bool
+x1e_audio_idle_pd_should_power_down(uint32_t cfg_timeout_ms,
+                                    uint64_t idle_elapsed_ms,
+                                    bool active_stream,
+                                    bool system_sleeping,
+                                    bool already_powered_down,
+                                    uint32_t consecutive_fails)
+{
+	if (cfg_timeout_ms == 0U || already_powered_down || active_stream || system_sleeping) {
+		return false;
+	}
+	if (consecutive_fails >= X1E_AUDIO_IDLE_PD_MAX_FAILS) {
+		return false;
+	}
+	return idle_elapsed_ms >= (uint64_t)x1e_audio_idle_pd_clamp_ms(cfg_timeout_ms);
+}
+
 #ifdef __cplusplus
 }
 #endif

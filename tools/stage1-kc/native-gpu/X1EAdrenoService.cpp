@@ -15,6 +15,7 @@
 #include "X1EScanoutUbwc.h"
 #include "X1ESurfaceFence.h"
 #include "X1EGpuWaitTelemetry.h"
+#include "X1EGpuAdaptiveCaps.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
