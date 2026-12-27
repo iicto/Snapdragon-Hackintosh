@@ -10,6 +10,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -326,6 +327,8 @@ class AppleSmartBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(AppleSmartBattery)
 private:
     bool fHasPublished = false;
+    bool fHasNotifiedAc = false;
+    bool fLastNotifiedAc = false;
     x1e_batt_policy::PublishDigest fLastDigest{};
 public:
     IOReturn setProperties(OSObject *properties) override;
@@ -521,6 +524,22 @@ public:
             limitData->release();
         }
         updateStatus();
+        // Wave 1 (D1): Report AC adaptor state to IOPMrootDomain so macOS enables native
+        // Clamshell Mode (external display + AC power + lid closed stays awake instead of sleeping).
+        // kIOPMSetACAdaptorConnected lives in <IOKit/pwr_mgt/IOPMPrivate.h> as (1u << 18).
+        if (!fHasNotifiedAc || fLastNotifiedAc != s.external) {
+            if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+#ifdef kIOPMSetACAdaptorConnected
+                constexpr uint32_t kAcMsg = kIOPMSetACAdaptorConnected;
+#else
+                constexpr uint32_t kAcMsg = (1u << 18);
+#endif
+                rd->receivePowerNotification(kAcMsg | (s.external ? kIOPMSetValue : 0u));
+                fHasNotifiedAc = true;
+                fLastNotifiedAc = s.external;
+                IOLog("[x1e-batt] IOPMrootDomain AC adaptor -> %s\n", s.external ? "CONNECTED" : "DISCONNECTED");
+            }
+        }
         return true;
     }
 };

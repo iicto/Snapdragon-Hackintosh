@@ -38,6 +38,7 @@ int x1e_bt_tty_init(void (*wake_cb)(void *ctx),
                     void *ctx);
 
 void x1e_bt_tty_set_ready(int err_errno, uint32_t baud);
+void x1e_bt_tty_signal_disconnect(int err_errno);
 bool x1e_bt_tty_is_open(void);
 uint32_t x1e_bt_tty_open_gen(void);
 

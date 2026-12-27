@@ -156,6 +156,14 @@ struct BtState {
     volatile uint64_t lastSleepMs = 0;
     volatile uint64_t lastWakeMs = 0;
 
+    // Wave 1 (B1): Controller crash/framing-loss auto-recovery telemetry
+    volatile uint32_t txFailed = 0u;
+    volatile uint32_t recoveryCount = 0u;
+    volatile uint32_t recoveryFailCount = 0u;
+    uint64_t recoveryWindowStartMs = 0ULL;
+    uint32_t recoveryWindowCount = 0u;
+    char lastRecoveryReason[32] = "none";
+
     // Backpressure staging for host RX frames when /dev/cu.BLTH FIFO is temporarily full
     uint8_t hostPending[kHostPendingMax];
     size_t hostPendingOff = 0;
@@ -370,7 +378,10 @@ void btUartIrq(void *)
 
 int h4EmitToUart(void *, const uint8_t *data, size_t len)
 {
-    return x1e_geni_uart_write(&gBt.uart, data, len, 1000u);
+    int rc = x1e_geni_uart_write(&gBt.uart, data, len, 1000u);
+    if (rc < 0)
+        __atomic_store_n(&gBt.txFailed, 1u, __ATOMIC_RELEASE);
+    return rc;
 }
 
 int h4EmitToHost(void *, const uint8_t *data, size_t len)
@@ -595,6 +606,88 @@ void runB0Survey()
     }
 }
 
+void tlmmPinWrite(uint32_t gpio, uint32_t cfg, int outVal);
+int btGetFw(void *, const char *name, const uint8_t **data, size_t *size);
+
+bool coldBootController()
+{
+    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 0);
+    IOSleep(100);
+
+    tlmmPinWrite(kGpioCts, (1u << 2) | 2u, -1); // bus-hold
+    tlmmPinWrite(kGpioRts, (1u << 2) | 0u, -1); // no-pull
+    tlmmPinWrite(kGpioTx,  (1u << 2) | 0u, -1); // no-pull
+    tlmmPinWrite(kGpioRx,  (1u << 2) | 3u, -1); // pull-up
+
+    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 1);
+    IOSleep(60);
+
+    (void)x1e_geni_uart_set_flow(&gBt.uart, false);
+    (void)x1e_geni_uart_set_baud(&gBt.uart, 115200u);
+    x1e_geni_uart_flush_rx(&gBt.uart);
+
+    struct x1e_qca_bt_ops btops = {
+        nullptr, btUartWrite, btUartRead, btUartSetBaud, btUartSetFlow,
+        btUartFlushRx, btDelayMs, btNowMs, btGetFw, btAlloc, btFree, btlogC,
+        btRxTraceReset, btRxTraceDump
+    };
+    int e = x1e_qca_bt_boot(&btops, gBt.targetBaud, gBt.localBdaddr, false, &gBt.info);
+    gBt.lastError = e;
+    gBt.status = e ? -1 : 2;
+    return e == 0;
+}
+
+bool tearDownAndRecoverRadio(const char *reason)
+{
+    const uint64_t nowMs = btNowMs(nullptr);
+    if (!gBt.recoveryWindowStartMs || nowMs - gBt.recoveryWindowStartMs >= 60000ULL) {
+        gBt.recoveryWindowStartMs = nowMs;
+        gBt.recoveryWindowCount = 0u;
+    }
+    if (gBt.recoveryWindowCount >= 5u) {
+        x1ebt_log("B1-recover(%s): rate-limited (5 recoveries in 60s), keeping radio off\n", reason);
+        x1e_geni_uart_set_rx_irq(&gBt.uart, false);
+        x1e_bt_tty_signal_disconnect(EIO);
+        tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 0);
+        return false;
+    }
+    gBt.recoveryWindowCount++;
+    snprintf(gBt.lastRecoveryReason, sizeof(gBt.lastRecoveryReason), "%s", reason ? reason : "fault");
+    x1ebt_log("B1-recover(%s): tearing down radio to protect bluetoothd pairings (attempt %u/5)\n",
+              gBt.lastRecoveryReason, gBt.recoveryWindowCount);
+
+    x1e_geni_uart_set_rx_irq(&gBt.uart, false);
+    gBt.hostPendingOff = 0u;
+    gBt.hostPendingLen = 0u;
+    __atomic_store_n(&gBt.txFailed, 0u, __ATOMIC_RELEASE);
+
+    // Notify bluetoothd with EIO so it closes the stale fd before we power-cycle WCN7850.
+    x1e_bt_tty_signal_disconnect(EIO);
+    for (uint32_t w = 0u; w < 500u && x1e_bt_tty_is_open(); w += 10u)
+        IOSleep(10);
+
+    // Park new open() attempts while firmware & localBdaddr are cold-reloaded.
+    x1e_bt_tty_signal_disconnect(-1);
+    const bool ok = coldBootController();
+    x1e_bt_h4_reset(&gBt.h4);
+    gBt.lastOpenGen = x1e_bt_tty_open_gen();
+    x1e_geni_uart_flush_rx(&gBt.uart);
+
+    if (ok) {
+        __atomic_add_fetch(&gBt.recoveryCount, 1u, __ATOMIC_RELAXED);
+        x1e_bt_tty_set_ready(0, gBt.uart.baud);
+        x1ebt_log("B1-recover(%s): cold reload OK (bdaddr=%02x:%02x:%02x:%02x:%02x:%02x)\n",
+                  gBt.lastRecoveryReason,
+                  gBt.info.bdaddr[5], gBt.info.bdaddr[4], gBt.info.bdaddr[3],
+                  gBt.info.bdaddr[2], gBt.info.bdaddr[1], gBt.info.bdaddr[0]);
+        return true;
+    }
+    __atomic_add_fetch(&gBt.recoveryFailCount, 1u, __ATOMIC_RELAXED);
+    x1e_bt_tty_set_ready(EIO, gBt.targetBaud);
+    x1ebt_log("B1-recover(%s): cold reload FAILED (err=%d)\n", gBt.lastRecoveryReason, gBt.lastError);
+    return false;
+}
+
 void runB2Loop()
 {
     x1e_geni_uart_set_rx_irq(&gBt.uart, false);
@@ -630,6 +723,17 @@ void runB2Loop()
 
     for (;;) {
         if (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) != 0u) {
+            /* Wave 1 (B1): 若某条主机 H4 帧已发出首字节尚未拼齐，最多等待 10 ms 收尾完整再停放，
+             * 防止系统睡醒后 WCN7850 留在半帧边界导致永久协议错位。 */
+            const uint64_t drainDeadlineMs = btNowMs(nullptr) + 10ULL;
+            while (x1e_bt_h4_tx_in_progress(&gBt.h4) && btNowMs(nullptr) < drainDeadlineMs) {
+                size_t n = x1e_bt_tty_tx_pop(txChunk, sizeof(txChunk));
+                if (n) {
+                    x1e_bt_h4_feed_tx(&gBt.h4, txChunk, n);
+                } else {
+                    IODelay(200);
+                }
+            }
             /* M3: 系统睡眠期停放蓝牙工作线程，彻底停止触碰 GENI UART MMIO 与 200 ms 定时轮询 */
             x1e_geni_uart_set_rx_irq(&gBt.uart, false);
             __atomic_store_n(&gBt.workerParked, 1u, __ATOMIC_RELEASE);
@@ -642,6 +746,14 @@ void runB2Loop()
                 thread_block(THREAD_CONTINUE_NULL);
             }
             __atomic_store_n(&gBt.workerParked, 0u, __ATOMIC_RELEASE);
+            continue;
+        }
+
+        if (x1e_bt_h4_rx_faulted(&gBt.h4) || __atomic_load_n(&gBt.txFailed, __ATOMIC_ACQUIRE) != 0u) {
+            const char *why = x1e_bt_h4_rx_faulted(&gBt.h4)
+                                  ? (gBt.h4.stats.rx_crash_evts ? "fw-crash-evt" : "h4-framing-lost")
+                                  : "uart-tx-timeout";
+            (void)tearDownAndRecoverRadio(why);
             continue;
         }
 
@@ -679,15 +791,26 @@ void runB2Loop()
                 break;
             didWork = true;
             x1e_bt_h4_feed_rx(&gBt.h4, rxChunk, got);
+            if (x1e_bt_h4_rx_faulted(&gBt.h4))
+                break;
         }
+
+        if (x1e_bt_h4_rx_faulted(&gBt.h4))
+            continue;
 
         // Drain host TX FIFO -> H4 adapter -> GENI UART
         for (;;) {
+            // Only start a new H4 frame when sleep park has not been requested; once a frame's
+            // first byte is buffered, finish it cleanly before parking.
+            if (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) != 0u && !x1e_bt_h4_tx_in_progress(&gBt.h4))
+                break;
             size_t n = x1e_bt_tty_tx_pop(txChunk, sizeof(txChunk));
             if (!n)
                 break;
             didWork = true;
             x1e_bt_h4_feed_tx(&gBt.h4, txChunk, n);
+            if (__atomic_load_n(&gBt.txFailed, __ATOMIC_ACQUIRE) != 0u)
+                break;
         }
 
         const uint32_t pollMs = x1e_bt_tty_is_open() ? x1e_bt_h4_poll(&gBt.h4) : 0u;
@@ -932,7 +1055,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "le_scan: reports=%u unique=%u hw_err=%u ibs_skip=%u\n"
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
-        "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n"
+        "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu faults=%llu(crash=%llu) recover=%u/%u(%s) coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n"
         "madv: en=%u on_air=%u inst=%u host=%u cmds=%llu starts=%llu errors=%llu(last=%#x) slow=%u\n",
         gBt.mode, gBt.status, gBt.lastError, gBt.loopbackErr, gBt.uart.baud, gBt.radioPublished ? 1u : 0u,
         gBt.gpll0Vote, gBt.vote2Before, gBt.vote2After,
@@ -964,6 +1087,10 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         __atomic_load_n(&x1e_bt_h4_pacfix_count, __ATOMIC_RELAXED),
         gBt.h4.trace_data ? 1u : 0u,
         gBt.h4.stats.tx_resyncs, gBt.h4.stats.rx_resyncs,
+        gBt.h4.stats.rx_faults, gBt.h4.stats.rx_crash_evts,
+        __atomic_load_n(&gBt.recoveryCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBt.recoveryFailCount, __ATOMIC_RELAXED),
+        gBt.lastRecoveryReason,
         gBt.h4.coex_enabled ? 1u : 0u, gBt.h4.coex_2g_active ? 1u : 0u,
         gBt.h4.stats.coex_scan_clamped, gBt.h4.stats.coex_reconfigs,
         gBt.h4.stats.last_scan_int_eff, gBt.h4.stats.last_scan_win_eff,

@@ -1009,6 +1009,16 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
 static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
 {
     const uint8_t pkt_type = frame[0];
+    if (pkt_type == H4_PKT_EVT && x1e_bt_h4_event_is_controller_crash(frame, len)) {
+        h4->stats.rx_evts++;
+        h4->stats.rx_crash_evts++;
+        h4->stats.rx_faults++;
+        h4->rx_fault = true;
+        h4_trace(h4, "RX CONTROLLER CRASH EVT 0x%02x len=%zu -> latching rx_fault (not forwarding to host)\n",
+                 frame[1], len);
+        return;
+    }
+
     if (pkt_type == H4_PKT_EVT) {
         h4->stats.rx_evts++;
         const uint8_t evt = frame[1];
@@ -1221,6 +1231,7 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->tx_expected = 0;
     h4->rx_pos = 0;
     h4->rx_expected = 0;
+    h4->rx_fault = false;
     // Preserve peer_asleep and coex_enabled/coex_2g_active across TTY reopen.
     h4->random_addr_set = false;
     h4->suppress_next_2005_cc = false;
@@ -1236,6 +1247,36 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->coex_hold_tx_len = 0u;
     madv_reset(h4);
     memset(h4->le_dlc_seen, 0, sizeof(h4->le_dlc_seen));
+}
+
+bool x1e_bt_h4_event_is_controller_crash(const uint8_t *frame, size_t len)
+{
+    if (!frame || len < 3u || frame[0] != H4_PKT_EVT)
+        return false;
+    const uint8_t evt = frame[1];
+    // HCI Hardware Error (0x10): controller firmware faulted (Core Spec Vol 4 Part E 7.7.16).
+    if (evt == 0x10u && len >= 4u)
+        return true;
+    // Qualcomm WCN785x controller crash/coredump vendor event: 04 ff <plen> 01 09 ...
+    if (evt == 0xFFu && len >= 5u && frame[3] == 0x01u && frame[4] == 0x09u)
+        return true;
+    return false;
+}
+
+bool x1e_bt_h4_rx_faulted(const struct x1e_bt_h4 *h4)
+{
+    return h4 && h4->rx_fault;
+}
+
+void x1e_bt_h4_clear_fault(struct x1e_bt_h4 *h4)
+{
+    if (h4)
+        h4->rx_fault = false;
+}
+
+bool x1e_bt_h4_tx_in_progress(const struct x1e_bt_h4 *h4)
+{
+    return h4 && h4->tx_pos > 0u;
 }
 
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)
@@ -1276,10 +1317,12 @@ void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)
 
 void x1e_bt_h4_feed_rx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)
 {
-    if (!h4 || (!data && len))
+    if (!h4 || (!data && len) || h4->rx_fault)
         return;
 
     for (size_t i = 0; i < len; i++) {
+        if (h4->rx_fault)
+            return;
         const uint8_t b = data[i];
         if (h4->rx_pos == 0u) {
             if (b == H4_IBS_WAKE_IND || b == H4_IBS_SLEEP_IND || b == H4_IBS_WAKE_ACK) {
@@ -1301,8 +1344,14 @@ void x1e_bt_h4_feed_rx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)
                 continue;
             }
             if (h4_header_size(b) == 0u) {
+                // Bluetooth Core Spec Vol 4 Part A §4: H4 has no resync recovery; a bogus leading
+                // byte (e.g., 1.2 MB WCN7850 raw coredump) requires an immediate controller reset
+                // so invented frames never reach bluetoothd and wipe saved pairings.
                 h4->stats.rx_resyncs++;
-                continue;
+                h4->stats.rx_faults++;
+                h4->rx_fault = true;
+                h4_trace(h4, "RX H4 framing lost (bad type 0x%02x) -> latching rx_fault\n", b);
+                return;
             }
             h4->rx_buf[h4->rx_pos++] = b;
             h4->rx_expected = 0u;
@@ -1315,15 +1364,20 @@ void x1e_bt_h4_feed_rx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)
             h4->rx_expected = h4_total_length(h4->rx_buf);
             if (h4->rx_expected == 0u || h4->rx_expected > X1E_BT_H4_FRAME_MAX) {
                 h4->stats.rx_resyncs++;
+                h4->stats.rx_faults++;
                 h4->rx_pos = 0u;
                 h4->rx_expected = 0u;
-                continue;
+                h4->rx_fault = true;
+                h4_trace(h4, "RX H4 framing lost (bad len %zu) -> latching rx_fault\n", h4->rx_expected);
+                return;
             }
         }
         if (h4->rx_expected && h4->rx_pos == h4->rx_expected) {
             handle_rx_frame(h4, h4->rx_buf, h4->rx_pos);
             h4->rx_pos = 0u;
             h4->rx_expected = 0u;
+            if (h4->rx_fault)
+                return;
         }
     }
 }

@@ -1893,6 +1893,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_compute_boost,
                   const_cast<int32_t *>(&gX1EGpuComputeBoost), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E B4: compute DCVS floor OPP on compute submits (0=off, 1..effMaxOpp)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_lpm_max_opp,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  const_cast<int32_t *>(&gX1EGpuLpmMaxOpp), 0,
+                  x1eGpuOppSysctl, "I",
+                  "X1E Wave1: hard GPU OPP ceiling under Low Power Mode (default 3=550MHz, 1..effMaxOpp)");
 
 static int x1eGpuPreemptModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2340,6 +2345,7 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_dcvs_swap_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_anim_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_compute_boost);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_lpm_max_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt_aging_us);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_r1_depth);

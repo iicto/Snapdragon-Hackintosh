@@ -3507,6 +3507,16 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_profile, CTLTYPE_INT | CTLFLAG_RW 
                   nullptr, 0, x1ePowerProfileSysctl, "I",
                   "X1E power profile (0=auto AC/Batt, 1=perf, 2=efficiency, 3=low-power)");
 
+static int x1eThermalStateSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&gX1EThermalState, __ATOMIC_ACQUIRE));
+    return sysctl_handle_int(oidp, &val, 0, req);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_state, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eThermalStateSysctl, "I",
+                  "X1E TSENS thermal protection state (0=normal, 1=soft, 2=critical)");
+
 static int x1ePowerStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     X1EPowerShared *ps = x1ePowerShared();
@@ -8485,6 +8495,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c1_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c2_khz);
     sysctl_register_oid(&sysctl__debug_x1e_power_profile);
+    sysctl_register_oid(&sysctl__debug_x1e_thermal_state);
     sysctl_register_oid(&sysctl__debug_x1e_power_stats);
     sysctl_register_oid(&sysctl__debug_x1e_power_trace);
     {

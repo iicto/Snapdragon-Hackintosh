@@ -166,24 +166,56 @@ static void testDcvsSwapFloorAllowsDownscaleFromHighOpp()
 
 static void testPowerProfileKnobs()
 {
-    // Mode 0 (AC / Performance): exact passthrough of mainline tuning.
+    // Mode 0 (AC / Performance): exact passthrough of mainline tuning, uncapped ceiling.
     auto ac = x1e_dcvs::resolvePowerProfileKnobs(0u, 11u, 6, 10, 1, 0, 500, false, false);
-    assert(ac.swapFloorOpp == 6u && ac.animFloorOpp == 10u && ac.inputFloorOpp == 11u);
+    assert(ac.swapFloorOpp == 6u && ac.animFloorOpp == 10u && ac.inputFloorOpp == 11u && ac.maxOppCeiling == 11u);
     assert(ac.ddrFloor == 1 && ac.slumberMode == 0 && ac.slumberMs == 500u && !ac.allowMinOpp1);
 
-    // Mode 1 (Battery / Efficiency): lower floors, DDR floor 0, auto Slumber 200 ms.
+    // Mode 1 (Battery / Efficiency): lower floors, DDR floor 0, auto Slumber 200 ms, uncapped ceiling.
     auto batt = x1e_dcvs::resolvePowerProfileKnobs(1u, 11u, 6, 10, 1, 0, 500, false, false);
-    assert(batt.swapFloorOpp == 2u && batt.animFloorOpp == 4u && batt.inputFloorOpp == 6u);
+    assert(batt.swapFloorOpp == 2u && batt.animFloorOpp == 4u && batt.inputFloorOpp == 6u && batt.maxOppCeiling == 11u);
     assert(batt.ddrFloor == 0 && batt.slumberMode == 1 && batt.slumberMs == 200u && batt.allowMinOpp1);
 
     // Explicit sysctl overrides are respected on battery.
     auto battOv = x1e_dcvs::resolvePowerProfileKnobs(1u, 11u, 6, 10, 1, 0, 350, true, true);
     assert(battOv.slumberMode == 0 && battOv.slumberMs == 350u);
 
-    // Mode 2 (Low-Power): tightest floors & 150 ms Slumber.
+    // Mode 2 (Low-Power): tightest floors, hard ceiling at OPP 3 (550 MHz), & 150 ms Slumber.
     auto lp = x1e_dcvs::resolvePowerProfileKnobs(2u, 11u, 6, 10, 1, 0, 500, false, false);
-    assert(lp.swapFloorOpp == 1u && lp.animFloorOpp == 2u && lp.inputFloorOpp == 4u);
+    assert(lp.swapFloorOpp == 1u && lp.animFloorOpp == 2u && lp.inputFloorOpp == 3u && lp.maxOppCeiling == 3u);
     assert(lp.ddrFloor == 0 && lp.slumberMode == 1 && lp.slumberMs == 150u && lp.allowMinOpp1);
+
+    // Thermal cap lower than LPM cap strictly wins (dual-ceiling min).
+    auto lpTherm = x1e_dcvs::resolvePowerProfileKnobs(2u, 2u, 6, 10, 1, 0, 500, false, false, 4u);
+    assert(lpTherm.maxOppCeiling == 2u && lpTherm.inputFloorOpp == 2u);
+}
+
+static void testVideoCadenceGovernor()
+{
+    x1e_dcvs::X1EVideoCadenceTracker tr{};
+    uint64_t t = 1000000000ULL;
+    // Steady 30 fps video playback (33.3 ms cadence, 20% GPU busy): enters video mode after 8 frames.
+    bool entered = false;
+    for (int i = 0; i < 12; ++i) {
+        t += 33333333ULL;
+        entered = tr.observe(t, 1ULL, 20u, false);
+    }
+    assert(entered && tr.active);
+
+    // High-refresh 90 Hz desktop animation (~11 ms cadence) immediately exits video mode.
+    t += 11111111ULL;
+    assert(!tr.observe(t, 1ULL, 25u, false) && !tr.active);
+
+    // 60 fps video playback (16.6 ms cadence, 18% busy) re-enters video mode cleanly.
+    for (int i = 0; i < 10; ++i) {
+        t += 16666667ULL;
+        entered = tr.observe(t, 1ULL, 18u, false);
+    }
+    assert(entered && tr.active);
+
+    // Active user HID input immediately exits video mode.
+    t += 16666667ULL;
+    assert(!tr.observe(t, 1ULL, 18u, true) && !tr.active);
 }
 
 int main()
@@ -193,6 +225,7 @@ int main()
     testDcvsPolicyBounds();
     testDcvsSwapFloorAllowsDownscaleFromHighOpp();
     testPowerProfileKnobs();
+    testVideoCadenceGovernor();
     std::printf("test_gpu_route2: ALL_PASSED\n");
     return 0;
 }

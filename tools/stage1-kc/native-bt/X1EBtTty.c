@@ -538,6 +538,22 @@ void x1e_bt_tty_set_ready(int err_errno, uint32_t baud)
     lck_mtx_unlock(&g_tty_lock);
 }
 
+void x1e_bt_tty_signal_disconnect(int err_errno)
+{
+    if (!g_tty_inited)
+        return;
+    lck_mtx_lock(&g_tty_lock);
+    g_tty.boot_state = err_errno;
+    g_tty.rx_head = 0;
+    g_tty.rx_len = 0;
+    g_tty.tx_head = 0;
+    __atomic_store_n(&g_tty.tx_len, 0u, __ATOMIC_RELEASE);
+    tty_wake_readers_locked();
+    tty_wake_writers_locked();
+    wakeup(&g_tty.boot_state);
+    lck_mtx_unlock(&g_tty_lock);
+}
+
 bool x1e_bt_tty_is_open(void)
 {
     if (!g_tty_inited)

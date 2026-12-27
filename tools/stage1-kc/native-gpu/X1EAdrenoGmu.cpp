@@ -1345,6 +1345,7 @@ static void gpuDcvsThread(void *, wait_result_t)
     uint32_t slumberFails = 0;
 
     x1e_dcvs::X1EDcvsState dcvsState = {};
+    x1e_dcvs::X1EVideoCadenceTracker videoCadence = {};
     dcvsState.curOpp = cur;
     dcvsState.idleSinceNs = startNs;
     uint32_t nextSleepMs = 10u;
@@ -1398,7 +1399,25 @@ static void gpuDcvsThread(void *, wait_result_t)
         int32_t tmCap = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED);
         if (tmCap < static_cast<int32_t>(kMinSafeOpp)) tmCap = static_cast<int32_t>(kMinSafeOpp);
         if (tmCap > static_cast<int32_t>(dynMaxOpp)) tmCap = static_cast<int32_t>(dynMaxOpp);
-        const uint32_t effMaxOpp = static_cast<uint32_t>(tmCap);
+        const uint32_t thermalMaxOpp = static_cast<uint32_t>(tmCap);
+
+        // Battery-aware power profile resolution (AC/Perf stays 100% identical to mainline;
+        // Low-Power enforces an independent hard ceiling clamped below thermalMaxOpp).
+        const uint32_t pwrMode = static_cast<uint32_t>(x1ePowerEffectiveMode());
+        const int32_t rawDdrFloor = __atomic_load_n(&gX1EDdrBwFloor, __ATOMIC_RELAXED);
+        const int32_t rawSlumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
+        const int32_t rawSlumberMs = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_RELAXED);
+        const bool expSlumMode = __atomic_load_n(&gX1EGpuSlumberExplicit, __ATOMIC_ACQUIRE) != 0;
+        const bool expSlumMs = __atomic_load_n(&gX1EGpuSlumberMsExplicit, __ATOMIC_ACQUIRE) != 0;
+        int32_t rawLpmCap = __atomic_load_n(&gX1EGpuLpmMaxOpp, __ATOMIC_RELAXED);
+        if (rawLpmCap < static_cast<int32_t>(kMinSafeOpp)) rawLpmCap = static_cast<int32_t>(kMinSafeOpp);
+        if (rawLpmCap > static_cast<int32_t>(dynMaxOpp)) rawLpmCap = static_cast<int32_t>(dynMaxOpp);
+        const auto knobs = x1e_dcvs::resolvePowerProfileKnobs(
+            pwrMode, thermalMaxOpp, rtSwapOpp, rtAnimOpp, rawDdrFloor,
+            rawSlumberMode, rawSlumberMs, expSlumMode, expSlumMs,
+            static_cast<uint32_t>(rawLpmCap));
+        const uint32_t effMaxOpp = knobs.maxOppCeiling;
+
         if (rtLock < 0) rtLock = 0;
         if (rtLock > static_cast<int32_t>(effMaxOpp)) rtLock = static_cast<int32_t>(effMaxOpp);
         if (rtTarget < 10) rtTarget = 10;
@@ -1409,17 +1428,6 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (rtAnimOpp > static_cast<int32_t>(effMaxOpp)) rtAnimOpp = static_cast<int32_t>(effMaxOpp);
         if (cBoost < 0) cBoost = 0;
         if (cBoost > static_cast<int32_t>(effMaxOpp)) cBoost = static_cast<int32_t>(effMaxOpp);
-
-        // Battery-aware power profile resolution (AC/Perf stays 100% identical to mainline).
-        const uint32_t pwrMode = static_cast<uint32_t>(x1ePowerEffectiveMode());
-        const int32_t rawDdrFloor = __atomic_load_n(&gX1EDdrBwFloor, __ATOMIC_RELAXED);
-        const int32_t rawSlumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
-        const int32_t rawSlumberMs = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_RELAXED);
-        const bool expSlumMode = __atomic_load_n(&gX1EGpuSlumberExplicit, __ATOMIC_ACQUIRE) != 0;
-        const bool expSlumMs = __atomic_load_n(&gX1EGpuSlumberMsExplicit, __ATOMIC_ACQUIRE) != 0;
-        const auto knobs = x1e_dcvs::resolvePowerProfileKnobs(
-            pwrMode, effMaxOpp, rtSwapOpp, rtAnimOpp, rawDdrFloor,
-            rawSlumberMode, rawSlumberMs, expSlumMode, expSlumMs);
 
         uint32_t effMinOpp = (!explicitMinBootArg && knobs.allowMinOpp1) ? kMinSafeOpp : minOpp;
         if (effMinOpp > effMaxOpp) effMinOpp = effMaxOpp;
@@ -1559,12 +1567,15 @@ static void gpuDcvsThread(void *, wait_result_t)
         winTotalNs += dtNs;
         __atomic_fetch_add(&gGmu.measuredBusyNs, busyNs, __ATOMIC_RELAXED);
 
+        const uint32_t sampleBusyPct = dtNs ? static_cast<uint32_t>((busyNs * 100ULL) / dtNs) : 0u;
+        const bool videoCadenceActive = videoCadence.observe(nowNs, swapDelta, sampleBusyPct, inputActive);
+
         x1e_dcvs::X1EDcvsParams params = {
             effMinOpp,
             effMaxOpp,
             (pwrMode == 0u) ? wakeOpp : x1e_dcvs::clampOpp(4u, effMinOpp, effMaxOpp),
             static_cast<uint32_t>(rtTarget),
-            knobs.swapFloorOpp,
+            videoCadenceActive ? 0u : knobs.swapFloorOpp,
             static_cast<uint32_t>(rtLock),
             120000000ULL, // 120 ms swap hold
             80000000ULL,  // 80 ms idle floor
@@ -1584,7 +1595,6 @@ static void gpuDcvsThread(void *, wait_result_t)
             __atomic_add_fetch(&gGmu.dcvsWakeBoosts, 1ULL, __ATOMIC_RELAXED);
 
         uint32_t want = dec.wantOpp;
-        const uint32_t sampleBusyPct = dtNs ? static_cast<uint32_t>((busyNs * 100ULL) / dtNs) : 0u;
         // Under preempt=3, all non-WindowServer UI apps share Ring 1 with compute workloads.
         // Only trigger full compute boost on real compute bursts (>=4 submits/10ms) or heavy GPU busy (>=55%),
         // preventing light animated desktop apps from pinning 1250 MHz and starving CPU multi-core power budget.
@@ -1608,7 +1618,7 @@ static void gpuDcvsThread(void *, wait_result_t)
                 want = inputFloor;
                 dcvsState.downCount = 0u;
             }
-        } else if (animActive && rtLock == 0) {
+        } else if (animActive && !videoCadenceActive && rtLock == 0) {
             // Sustained UI animation: 1100/1250 MHz on AC, moderate floor on battery unless GPU busy >= 45%.
             const uint32_t animBusyThr = (pwrMode == 0u) ? 30u : 45u;
             const uint32_t animFloor = (sampleBusyPct >= animBusyThr)
@@ -1675,6 +1685,7 @@ volatile int32_t gX1EGpuDcvsTarget = 20;
 volatile int32_t gX1EGpuDcvsSwapOpp = 9;
 volatile int32_t gX1EGpuAnimOpp = 10;
 volatile int32_t gX1EGpuComputeBoost = 0;
+volatile int32_t gX1EGpuLpmMaxOpp = 3; /* Wave 1 (C2): Low-Power Mode hard ceiling (OPP 3 = 550 MHz) */
 volatile int32_t gX1EDdrBwFloor = 1;
 volatile int32_t gX1EGpuSlumberMode = 1;
 volatile int32_t gX1EGpuSlumberMs = 500;

@@ -82,6 +82,7 @@ extern volatile int32_t gX1EGpuDcvsTarget;
 extern volatile int32_t gX1EGpuDcvsSwapOpp;
 extern volatile int32_t gX1EGpuAnimOpp;
 extern volatile int32_t gX1EGpuComputeBoost;
+extern volatile int32_t gX1EGpuLpmMaxOpp;
 extern volatile int32_t gX1EDdrBwFloor;
 extern volatile int32_t gX1EGpuSlumberMode;
 extern volatile int32_t gX1EGpuSlumberMs;

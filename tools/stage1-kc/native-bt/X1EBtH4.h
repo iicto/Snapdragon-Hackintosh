@@ -78,6 +78,8 @@ struct x1e_bt_h4_stats {
     uint64_t le_dlc_injected;
     uint64_t tx_resyncs;
     uint64_t rx_resyncs;
+    uint64_t rx_faults;
+    uint64_t rx_crash_evts;
     uint64_t rand_addr_injected;
     uint16_t last_vsc_opcode;
     uint64_t coex_scan_clamped;
@@ -145,6 +147,7 @@ struct x1e_bt_h4 {
     uint8_t rx_buf[X1E_BT_H4_FRAME_MAX];
     size_t rx_pos;
     size_t rx_expected;
+    bool rx_fault;
 
     // LE links whose controller has already reported a Data Length Change (handle + 1; 0 = free slot)
     uint16_t le_dlc_seen[X1E_BT_H4_LE_LINKS_MAX];
@@ -165,6 +168,10 @@ void x1e_bt_h4_set_madv_enabled(struct x1e_bt_h4 *h4, bool enabled);
 // Advances the advertising rotation; returns the ms until it wants to be called again (0 = nothing to do).
 uint32_t x1e_bt_h4_poll(struct x1e_bt_h4 *h4);
 void x1e_bt_h4_reset(struct x1e_bt_h4 *h4);
+bool x1e_bt_h4_event_is_controller_crash(const uint8_t *frame, size_t len);
+bool x1e_bt_h4_rx_faulted(const struct x1e_bt_h4 *h4);
+void x1e_bt_h4_clear_fault(struct x1e_bt_h4 *h4);
+bool x1e_bt_h4_tx_in_progress(const struct x1e_bt_h4 *h4);
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len);
 void x1e_bt_h4_feed_rx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len);
 
