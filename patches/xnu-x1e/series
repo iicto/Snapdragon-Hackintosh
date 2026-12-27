@@ -46,3 +46,14 @@
 0046-x1e-reboot-watchdog-intent.patch
 0047-x1e-large-anon-mmap-natural-align.patch
 0048-x1e-runtime-psci-cpu-idle.patch
+0049-x1e-strip-dev-ubsan-and-debug-tracking.patch
+0050-x1e-macos-kernel-options-and-nullfs.patch
+0051-x1e-arm64-16bit-asid-and-gate-idle-stats.patch
+0052-x1e-arm64-el0-timebase-fasttrap.patch
+0053-x1e-arm64-pmap-remove-batch.patch
+0054-x1e-sandbox-hv-vmm-present-rebind.patch
+0055-x1e-kqueue-discover-only-workloop.patch
+0056-x1e-vm-transient-shared-cache-faults.patch
+0057-x1e-vm-kmem-contig-ungobble.patch
+0058-x1e-work-interval-instance-ctl-and-tg-release.patch
+0059-x1e-dual-edge-lid-pdc-and-launchd-psci-gate.patch

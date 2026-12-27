@@ -1,0 +1,260 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: dual-edge Lid PDC wake in s2idle and launchd-gated PSCI cpu_idle
+
+1. Dual-edge Lid PDC wake (inspired by arm64-wake-when-a-cover-that-closed-during-sleep-opens.patch):
+   - In s2idle, arm Lid PDC regardless of entry lid state: closed-entry keeps the
+     verified LEVEL_HIGH path (and pd_mode=4 native deep sleep guard unchanged),
+     while open-entry arms PDC EDGE_BOTH + TLMM INTR_DET_BOTH with a 5 ms
+     debounced closed->open state machine so open-lid auto-sleep -> close lid ->
+     reopen lid wakes immediately via hardware PDC.
+2. Defer runtime PSCI CPU_SUSPEND boot-arg activation until bsdinit_task() right
+   before launchd starts (keeping X1E80100's EARLY_BOOT single-core
+   PSCI_SET_SUSPEND_MODE(OSI) negotiation intact to satisfy X1E firmware).
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 082717c..71c5c50 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1311,6 +1311,11 @@ bsdinit_task(void)
+ 
+ 	vm_init_before_launchd();
+ 
++#if defined(__arm64__) && defined(BCM2837)
++	extern void x1e_cpu_idle_allow_psci(void);
++	x1e_cpu_idle_allow_psci();
++#endif
++
+ #if CONFIG_XNUPOST
+ 	int result = bsd_list_tests();
+ 	result = bsd_do_post();
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 02e2bb0..4536ab0 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -310,6 +310,8 @@ static int32_t          x1e_psci_set_mode_rc = 0;
+ static int              x1e_psci_osi_cpu = -1;
+ 
+ static _Atomic int      x1e_idle_mode = X1E_IDLE_MODE_WFI;
++static _Atomic int      x1e_idle_launchd_ready = 0;
++static _Atomic int      x1e_idle_boot_target_mode = X1E_IDLE_MODE_WFI;
+ static _Atomic uint32_t x1e_idle_min_us = X1E_PSCI_DEFAULT_MIN_US;
+ static _Atomic uint64_t x1e_idle_min_ticks = 0ULL;
+ static _Atomic uint32_t x1e_idle_cluster_us = X1E_PSCI_DEFAULT_CLUSTER_US;
+@@ -641,6 +643,7 @@ x1e_cpu_idle_wait(cpu_data_t *cdp, uint64_t before)
+ 
+ int x1e_cpu_idle_get_mode(void);
+ int x1e_cpu_idle_set_mode(int new_mode);
++void x1e_cpu_idle_allow_psci(void);
+ uint32_t x1e_cpu_idle_get_min_us(void);
+ int x1e_cpu_idle_set_min_us(uint32_t us);
+ uint32_t x1e_cpu_idle_get_cluster_us(void);
+@@ -653,6 +656,18 @@ size_t x1e_cpu_idle_format_psci_info(char *buf, size_t len);
+ size_t x1e_cpu_idle_format_stats(char *buf, size_t len);
+ size_t x1e_soc_sleep_stats_format(char *buf, size_t len);
+ 
++void
++x1e_cpu_idle_allow_psci(void)
++{
++	os_atomic_store(&x1e_idle_launchd_ready, 1, release);
++	const int req = os_atomic_load(&x1e_idle_boot_target_mode, acquire);
++	const int eff = x1e_psci_boot_mode_for_stage(req, true);
++	if (eff != X1E_IDLE_MODE_WFI) {
++		int rc = x1e_cpu_idle_set_mode(eff);
++		printf("[x1e-psci-idle] bsdinit launchd gate open: deferred mode=%d rc=%d\n", eff, rc);
++	}
++}
++
+ int
+ x1e_cpu_idle_get_mode(void)
+ {
+@@ -2186,7 +2201,11 @@ cpu_machine_idle_init(boolean_t from_boot)
+ 		uint32_t x1e_psci_mode = X1E_IDLE_MODE_WFI;
+ 		if (PE_parse_boot_argn("x1e-cpu-idle-psci", &x1e_psci_mode, sizeof(x1e_psci_mode)) &&
+ 		    x1e_psci_mode != X1E_IDLE_MODE_WFI) {
+-			(void)x1e_cpu_idle_set_mode((int)x1e_psci_mode);
++			os_atomic_store(&x1e_idle_boot_target_mode, (int)x1e_psci_mode, release);
++			/* Hold WFI until bsdinit_task() opens x1e_idle_launchd_ready right before launchd */
++			if (os_atomic_load(&x1e_idle_launchd_ready, acquire) != 0) {
++				(void)x1e_cpu_idle_set_mode((int)x1e_psci_mode);
++			}
+ 		}
+ #endif
+ 
+diff --git a/osfmk/arm64/x1e_pdc_wake.h b/osfmk/arm64/x1e_pdc_wake.h
+index 33fecd2..a65b932 100644
+--- a/osfmk/arm64/x1e_pdc_wake.h
++++ b/osfmk/arm64/x1e_pdc_wake.h
+@@ -97,6 +97,7 @@ extern "C" {
+ #define X1E_TLMM_INTR_DET_LEVEL      (0u << 2)
+ #define X1E_TLMM_INTR_DET_RISING     (1u << 2)
+ #define X1E_TLMM_INTR_DET_FALLING    (2u << 2)
++#define X1E_TLMM_INTR_DET_BOTH       (3u << 2)
+ #define X1E_TLMM_INTR_RAW_STS        (1u << 4)
+ #define X1E_TLMM_INTR_TARGET_MASK    (7u << 5)
+ #define X1E_TLMM_INTR_TARGET_KPSS    (3u << 5)     /* pinctrl-x1e80100.c: intr_target_bit=5, kpss=3 */
+@@ -327,14 +328,40 @@ x1e_pdc_bank_set(uint32_t cur_bank, uint32_t pin, bool enable)
+ 	return enable ? (cur_bank | bit) : (cur_bank & ~bit);
+ }
+ 
+-/* 只有合盖入睡 (lid_at_entry == 0) 且模式 >= LID 时才武装 Lid PDC（避免开盖高电平立即误醒） */
++/* 原生 pd_mode=4 全断电深睡仅在合盖入睡 (lid_at_entry == 0) 时具备纯 Lid 唤醒保障 */
+ static inline bool
+ x1e_pdc_should_arm_lid(uint32_t mode, int lid_at_entry)
+ {
+ 	return (mode >= X1E_PDC_MODE_LID) && (lid_at_entry == 0);
+ }
+ 
+-/* 配置 X1E TLMM GPIO92 为 PDC 唤醒输入（仅置 RAW_STS + 极性/边沿 + KPSS 目标，不启用 TLMM summary INTR_ENABLE） */
++/* s2idle 路径无论入睡时开盖或合盖均武装 Lid PDC：合盖走 LEVEL_HIGH，开盖走 EDGE_BOTH
++ * 覆盖“开盖自动睡眠 -> 合盖装包 -> 再开盖秒醒”全场景。 */
++static inline bool
++x1e_pdc_should_arm_lid_s2idle(uint32_t mode, int lid_at_entry)
++{
++	(void)lid_at_entry;
++	return (mode >= X1E_PDC_MODE_LID);
++}
++
++static inline uint32_t
++x1e_pdc_lid_type_for_entry(int lid_at_entry)
++{
++	return (lid_at_entry == 0) ? X1E_PDC_TYPE_LEVEL_HIGH : X1E_PDC_TYPE_EDGE_BOTH;
++}
++
++/* 双边沿 Lid IRQ 状态机步进：更新 saw_lid_closed，返回 true 表示确认开盖唤醒 */
++static inline bool
++x1e_pdc_lid_edge_step(bool *saw_lid_closed, int cur_lid)
++{
++	if (cur_lid == 0) {
++		*saw_lid_closed = true;
++		return false;
++	}
++	return (*saw_lid_closed && cur_lid == 1);
++}
++
++/* 配置 X1E TLMM GPIO92 为 PDC 唤醒输入（level_high=true 走 LEVEL_HIGH；false 走 EDGE_BOTH 双边沿） */
+ static inline uint32_t
+ x1e_tlmm_lid_cfg_arm(uint32_t cur, bool level_high)
+ {
+@@ -343,7 +370,7 @@ x1e_tlmm_lid_cfg_arm(uint32_t cur, bool level_high)
+ 	v &= ~(X1E_TLMM_INTR_ENABLE | X1E_TLMM_INTR_POL_HIGH |
+ 	       X1E_TLMM_INTR_DET_MASK | X1E_TLMM_INTR_TARGET_MASK);
+ 	v |= X1E_TLMM_INTR_POL_HIGH | X1E_TLMM_INTR_TARGET_KPSS;
+-	v |= level_high ? X1E_TLMM_INTR_DET_LEVEL : X1E_TLMM_INTR_DET_RISING;
++	v |= level_high ? X1E_TLMM_INTR_DET_LEVEL : X1E_TLMM_INTR_DET_BOTH;
+ 	return v;
+ }
+ 
+diff --git a/osfmk/arm64/x1e_psci_idle_policy.h b/osfmk/arm64/x1e_psci_idle_policy.h
+index a239c6b..45cfef8 100644
+--- a/osfmk/arm64/x1e_psci_idle_policy.h
++++ b/osfmk/arm64/x1e_psci_idle_policy.h
+@@ -229,6 +229,25 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 	return out;
+ }
+ 
++/*
++ * Defer boot-arg runtime PSCI CPU_SUSPEND activation until bsdinit_task()
++ * right before launchd starts so secondary cores never enter PSCI idle
++ * within milliseconds of SMP bring-up (matching SM8750 / Linux 30 ms+ guard).
++ * Note: X1E80100 PSCI_SET_SUSPEND_MODE(OSI) stays in EARLY_BOOT single-core
++ * setup (0045) because X1E firmware returns DENIED once secondaries are up.
++ */
++static inline int
++x1e_psci_boot_mode_for_stage(int requested_mode, bool launchd_ready)
++{
++	if (!launchd_ready) {
++		return X1E_IDLE_MODE_WFI;
++	}
++	if (requested_mode < X1E_IDLE_MODE_WFI || requested_mode > X1E_IDLE_MODE_OSI_DOMAIN) {
++		return X1E_IDLE_MODE_WFI;
++	}
++	return requested_mode;
++}
++
+ static inline x1e_psci_result_class_t
+ x1e_psci_classify_result(bool is_coordinated, int32_t rc,
+     uint32_t *consec_errs, bool *circuit_tripped)
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+index 615309e..363b545 100644
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -1595,6 +1595,8 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 	uint64_t last_ping = start_cnt;
+ 	bool lid_irq_live = pdc_lid_armed;
+ 	bool spmi_irq_live = false;
++	const bool lid_dual_edge = (lid_at_entry != 0);
++	uint32_t lid_phantom_irqs = 0u;
+ 	/* 跟踪进入休眠后的合盖动作，使开盖点击睡眠后再合盖/开盖同样可触发开盖唤醒。 */
+ 	bool saw_lid_closed = (lid_at_entry == 0);
+ 	int lid_open_debounce = 0;
+@@ -1666,13 +1668,31 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 			x1e_sleep_last_polls++;
+ 		} else if (lid_irq_live && id == X1E_PDC_INTID_LID) {
+ 			x1e_sleep_last_irq = id;
+-			if (x1e_read_tlmm_io(x1e_gpio92) == 1) {
+-				x1e_pdc_diag_inst.lid_irq_wakes++;
+-				return X1E_WAKE_LID;
++			if (x1e_gpio92 != NULL) {
++				x1e_gpio92[X1E_TLMM_INTR_STS_WORD] = 0u;
++				__builtin_arm_dsb(DSB_SY);
++			}
++			if (lid_dual_edge) {
++				/* 双边沿模式：5 ms 霍尔触点消抖后按真实电平判定（先合盖再开盖才唤醒） */
++				delay(5000);
++				const int cur_lid = x1e_read_tlmm_io(x1e_gpio92);
++				if (x1e_pdc_lid_edge_step(&saw_lid_closed, cur_lid)) {
++					x1e_pdc_diag_inst.lid_irq_wakes++;
++					return X1E_WAKE_LID;
++				}
++				if (cur_lid == 1 && !saw_lid_closed && ++lid_phantom_irqs >= 4u) {
++					x1e_gicd_disarm_wake_spi(X1E_PDC_INTID_LID);
++					lid_irq_live = false;
++				}
++			} else {
++				if (x1e_read_tlmm_io(x1e_gpio92) == 1) {
++					x1e_pdc_diag_inst.lid_irq_wakes++;
++					return X1E_WAKE_LID;
++				}
++				/* 盖子仍合着却触发高电平线：当场屏蔽本次睡眠的 Lid PDC 防风暴，回落安全网 */
++				x1e_gicd_disarm_wake_spi(X1E_PDC_INTID_LID);
++				lid_irq_live = false;
+ 			}
+-			/* 盖子仍合着却触发高电平线：当场屏蔽本次睡眠的 Lid PDC 防风暴，回落安全网 */
+-			x1e_gicd_disarm_wake_spi(X1E_PDC_INTID_LID);
+-			lid_irq_live = false;
+ 		} else if (spmi_irq_live && id == X1E_PDC_INTID_SPMI) {
+ 			x1e_sleep_last_irq = id;
+ 			if (x1e_read_pwrkey() == 1) {
+@@ -2327,10 +2347,12 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	memset(&pdc_spmi_sv, 0, sizeof(pdc_spmi_sv));
+ 	const uint32_t pdc_mode = os_atomic_load(&x1e_sleep_pdc_mode, acquire);
+ 	x1e_pdc_diag_inst.last_armed_mask = 0u;
+-	if (x1e_pdc != NULL && x1e_pdc_should_arm_lid(pdc_mode, lid_base)) {
++	if (x1e_pdc != NULL && x1e_pdc_should_arm_lid_s2idle(pdc_mode, lid_base)) {
+ 		const bool write_pdc_hw = (pdc_mode >= X1E_PDC_MODE_LID_SPMI);
++		const uint32_t lid_pdc_type = x1e_pdc_lid_type_for_entry(lid_base);
++		const bool lid_level_trig = (lid_base == 0);
+ 		if (x1e_pdc_arm_single_pin(X1E_PDC_PIN_LID, X1E_PDC_INTID_LID,
+-		    X1E_PDC_TYPE_LEVEL_HIGH, true, true, x1e_gpio92, write_pdc_hw, &pdc_lid_sv)) {
++		    lid_pdc_type, lid_level_trig, true, x1e_gpio92, write_pdc_hw, &pdc_lid_sv)) {
+ 			x1e_pdc_diag_inst.last_armed_mask |= write_pdc_hw ? 3u : 1u;
+ 			x1e_pdc_diag_inst.last_lid_cfg_armed = x1e_pdc[x1e_pdc_cfg_off(X1E_PDC_PIN_LID) >> 2];
+ 			x1e_pdc_lid_bank_arm = x1e_pdc[x1e_pdc_bank_off(X1E_PDC_PIN_LID) >> 2];
+@@ -2348,7 +2370,7 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	uint32_t deep_off_mask = 0u;
+ 	const uint32_t pd_mode_cur = os_atomic_load(&x1e_sleep_pd_mode, acquire);
+ 	const uint32_t deep_max_s = os_atomic_load(&x1e_sleep_max_s, acquire);
+-	const bool can_wake_lid = (pdc_lid_sv.armed && pdc_lid_sv.has_spi_cfg);
++	const bool can_wake_lid = (lid_base == 0 && pdc_lid_sv.armed && pdc_lid_sv.has_spi_cfg);
+ 	const bool can_wake_qtmr = (x1e_qtmr != NULL && x1e_qtmr_attached);
+ 	/* 安全守卫：进入 PSCI_SYSTEM_SUSPEND 前必须具备常电 QTMR 定时闹钟（防 45s GWDT 复位与睡死）
+ 	 * 或同时具备硬件 Lid PDC 唤醒；若未合盖仅当 max_s > 0 且 QTMR 就绪时允许定时深睡测试。
+@@ -2441,7 +2463,7 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	}
+ 	if (reason == X1E_WAKE_NONE && deep_off_mask == 0u) {
+ 		reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base,
+-		    pdc_lid_sv.armed, (pdc_lid_sv.armed && pdc_lid_sv.has_spi_cfg), &ipi);
++		    pdc_lid_sv.armed, can_wake_lid, &ipi);
+ 	}
+ 	const uint64_t cnt1 = x1e_cntvct();
+ 

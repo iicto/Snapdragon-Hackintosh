@@ -67,12 +67,28 @@ for o in osfmk/${KCONF}/start.o osfmk/${KCONF}/machine_routines.o pexpert/${KCON
   rm -f "$OBJDIR/$o"
 done
 
-# 若 MASTER 配置更新（如启用 mockfs / CONFIG_VOLFS），仅删生成的 Makefile 以触发 doconf 更新而不丢失其余 .o
+# 若 MASTER 配置更新（如启用 mockfs / CONFIG_VOLFS / nullfs / CONFIG_APPLEDOUBLE / 剥离 UBSan 与 iotracking），
+# 自动清理过期的 doconf/Makefile 或强制刷新旧 UBSan 目标文件，防止陈旧编译参数传染原生 kext
 if [ -e "$OBJDIR/bsd/${KCONF}/mockfs.h" ] && ! grep -q "define MOCKFS 1" "$OBJDIR/bsd/${KCONF}/mockfs.h" 2>/dev/null; then
   rm -f "$OBJDIR/bsd/${KCONF}/Makefile" "$OBJDIR/bsd/${KCONF}/bsd.filelist" "$OBJDIR/mach.${KCONF_LC}.bcm2837.link/mach.${KCONF_LC}.bcm2837.a"
 fi
-if [ -e "$OBJDIR/bsd/${KCONF}/Makefile" ] && ! grep -q -- "-DCONFIG_VOLFS" "$OBJDIR/bsd/${KCONF}/Makefile" 2>/dev/null; then
+if [ -e "$OBJDIR/bsd/${KCONF}/Makefile" ] && { ! grep -q -- "-DCONFIG_VOLFS" "$OBJDIR/bsd/${KCONF}/Makefile" 2>/dev/null || ! grep -q -- "-DCONFIG_APPLEDOUBLE" "$OBJDIR/bsd/${KCONF}/Makefile" 2>/dev/null; }; then
   rm -f "$OBJDIR/bsd/${KCONF}/Makefile" "$OBJDIR/bsd/${KCONF}/bsd.filelist" "$OBJDIR/bsd/${KCONF}/vfs_lookup.o" "$OBJDIR/mach.${KCONF_LC}.bcm2837.link/mach.${KCONF_LC}.bcm2837.a"
+fi
+if [ -e "$OBJDIR/bsd/${KCONF}/nullfs.h" ] && ! grep -q "define NULLFS 1" "$OBJDIR/bsd/${KCONF}/nullfs.h" 2>/dev/null; then
+  rm -f "$OBJDIR/bsd/${KCONF}/Makefile" "$OBJDIR/bsd/${KCONF}/bsd.filelist" "$OBJDIR/bsd/${KCONF}/vfs_conf.o" "$OBJDIR/mach.${KCONF_LC}.bcm2837.link/mach.${KCONF_LC}.bcm2837.a"
+fi
+if [ "$KCONF" = "DEVELOPMENT" ] && [ -e "$OBJDIR/iokit/${KCONF}/IOPlatformExpert.cpo.json" ] && grep -q -- "fsanitize=undefined" "$OBJDIR/iokit/${KCONF}/IOPlatformExpert.cpo.json" 2>/dev/null; then
+  echo "==> Detected stale UBSan-enabled DEVELOPMENT obj tree; purging $OBJDIR for clean Wave 1 rebuild..."
+  rm -rf "$OBJDIR"
+  mkdir -p "$OBJDIR"
+  ( cd "$DVM/k27/iig" && find DEVELOPMENT_ARM64_BCM2837 -type f ) | while read -r f; do
+    dst_f="${f/DEVELOPMENT_ARM64_BCM2837/${KCONF}_ARM64_BCM2837}"
+    dst_f="${dst_f/\/DEVELOPMENT\//\/${KCONF}\/}"
+    mkdir -p "$OBJ/$(dirname "$dst_f")"
+    cp "$DVM/k27/iig/$f" "$OBJ/$dst_f"
+    touch -c "$OBJ/$dst_f"
+  done
 fi
 
 ARM64E_FLAGS="-D__PTRAUTH_INTRINSICS__=1 -fptrauth-function-pointer-type-discrimination"

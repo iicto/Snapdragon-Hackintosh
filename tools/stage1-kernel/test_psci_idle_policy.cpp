@@ -240,6 +240,24 @@ test_version_validation(void)
 	assert(!x1e_psci_version_supports_idle(0x00010001, -1));
 }
 
+static void
+test_launchd_boot_gate(void)
+{
+	/* Before bsdinit_task() opens launchd gate, every boot-arg mode holds WFI. */
+	assert(x1e_psci_boot_mode_for_stage(X1E_IDLE_MODE_WFI, false) == X1E_IDLE_MODE_WFI);
+	assert(x1e_psci_boot_mode_for_stage(X1E_IDLE_MODE_CORE, false) == X1E_IDLE_MODE_WFI);
+	assert(x1e_psci_boot_mode_for_stage(X1E_IDLE_MODE_OSI_CLUSTER, false) == X1E_IDLE_MODE_WFI);
+	assert(x1e_psci_boot_mode_for_stage(X1E_IDLE_MODE_OSI_DOMAIN, false) == X1E_IDLE_MODE_WFI);
+
+	/* Once launchd gate opens, valid modes activate and out-of-range values stay WFI. */
+	assert(x1e_psci_boot_mode_for_stage(X1E_IDLE_MODE_WFI, true) == X1E_IDLE_MODE_WFI);
+	assert(x1e_psci_boot_mode_for_stage(X1E_IDLE_MODE_CORE, true) == X1E_IDLE_MODE_CORE);
+	assert(x1e_psci_boot_mode_for_stage(X1E_IDLE_MODE_OSI_CLUSTER, true) == X1E_IDLE_MODE_OSI_CLUSTER);
+	assert(x1e_psci_boot_mode_for_stage(X1E_IDLE_MODE_OSI_DOMAIN, true) == X1E_IDLE_MODE_OSI_DOMAIN);
+	assert(x1e_psci_boot_mode_for_stage(-1, true) == X1E_IDLE_MODE_WFI);
+	assert(x1e_psci_boot_mode_for_stage(99, true) == X1E_IDLE_MODE_WFI);
+}
+
 int
 main(void)
 {
@@ -249,6 +267,7 @@ main(void)
 	test_osi_cluster_and_domain_modes();
 	test_circuit_breaker_and_osi_denied();
 	test_version_validation();
+	test_launchd_boot_gate();
 	printf("test_psci_idle_policy: all assertions passed\n");
 	return 0;
 }

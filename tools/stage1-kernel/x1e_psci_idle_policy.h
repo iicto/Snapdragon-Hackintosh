@@ -229,6 +229,25 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 	return out;
 }
 
+/*
+ * Defer boot-arg runtime PSCI CPU_SUSPEND activation until bsdinit_task()
+ * right before launchd starts so secondary cores never enter PSCI idle
+ * within milliseconds of SMP bring-up (matching SM8750 / Linux 30 ms+ guard).
+ * Note: X1E80100 PSCI_SET_SUSPEND_MODE(OSI) stays in EARLY_BOOT single-core
+ * setup (0045) because X1E firmware returns DENIED once secondaries are up.
+ */
+static inline int
+x1e_psci_boot_mode_for_stage(int requested_mode, bool launchd_ready)
+{
+	if (!launchd_ready) {
+		return X1E_IDLE_MODE_WFI;
+	}
+	if (requested_mode < X1E_IDLE_MODE_WFI || requested_mode > X1E_IDLE_MODE_OSI_DOMAIN) {
+		return X1E_IDLE_MODE_WFI;
+	}
+	return requested_mode;
+}
+
 static inline x1e_psci_result_class_t
 x1e_psci_classify_result(bool is_coordinated, int32_t rc,
     uint32_t *consec_errs, bool *circuit_tripped)

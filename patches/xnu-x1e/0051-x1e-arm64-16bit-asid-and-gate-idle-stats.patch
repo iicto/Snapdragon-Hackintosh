@@ -1,0 +1,136 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: enable 16-bit hardware ASIDs and gate global cpu_idle() atomic counters
+
+Adapted from yzddmr6/onepluspad-2pro-macos (arm64-keep-shared-region-TLB-global-on-bare-metal-and-gate-i.patch
+and veil/0050-vm-guest-tlb.patch cpu_sw_asids guard):
+1. Enable HAS_16BIT_ASID=1 in pexpert/pexpert/arm64/BCM2837.h for bare-metal
+   X1E80100 Oryon (keeping shared-region nested PTEs global since there is no
+   vCPU migration, while eliminating 8-bit 256-ASID rollover TLB flushes).
+2. Gate cpu_idle()'s shared cross-CPU atomic counters (virt_idle_entries,
+   virt_wfi_entries, virt_wfi_ticks, virt_idle_disallowed[], virt_idle_exit[])
+   on virt_pc_sample_period != 0 to stop 12-core cache-line bouncing on idle.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 677047e..02e2bb0 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1045,6 +1045,7 @@ static uint32_t idle_proximate_io_wfe_masked = 0;
+ #endif
+ uint32_t idle_wfe_poll = IDLE_WFE_POLL_DEFAULT;
+ 
++extern uint32_t virt_pc_sample_period;
+ /* bring-up (pc-sample): the idle loop's WFI and its blocking time, summed over all CPUs */
+ uint64_t virt_idle_entries, virt_wfi_entries, virt_wfi_ticks;
+ /* bring-up (pc-sample): how each cpu_idle() entry leaves - 0 disallowed, 1 WFE-recommendation, 2 proximate timer, 3 WFI */
+@@ -1388,14 +1389,20 @@ cpu_idle(void)
+ 
+ 	if (__improbable((!idle_enable))) {
+ 		idle_disallowed = true;
+-		os_atomic_inc(&virt_idle_disallowed[0], relaxed);
++		if (__improbable(virt_pc_sample_period != 0)) {
++			os_atomic_inc(&virt_idle_disallowed[0], relaxed);
++		}
+ 	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
+ 		idle_disallowed = true;
+-		os_atomic_inc(&virt_idle_disallowed[1], relaxed);
++		if (__improbable(virt_pc_sample_period != 0)) {
++			os_atomic_inc(&virt_idle_disallowed[1], relaxed);
++		}
+ 	}
+ 
+ 	if (__improbable(idle_disallowed)) {
+-		os_atomic_inc(&virt_idle_exit[0], relaxed);
++		if (__improbable(virt_pc_sample_period != 0)) {
++			os_atomic_inc(&virt_idle_exit[0], relaxed);
++		}
+ 		Idle_load_context();
+ 	}
+ 
+@@ -1445,7 +1452,9 @@ cpu_idle(void)
+ 			 * reevaluate scheduler rebalance.
+ 			 * Back to machine_idle()
+ 			 */
+-			os_atomic_inc(&virt_idle_exit[1], relaxed);
++			if (__improbable(virt_pc_sample_period != 0)) {
++				os_atomic_inc(&virt_idle_exit[1], relaxed);
++			}
+ 			Idle_load_context();
+ 		}
+ 	}
+@@ -1462,7 +1471,9 @@ cpu_idle(void)
+ 		}
+ 		if (idle_wfe_poll) {
+ 			/* Back to machine_idle() */
+-			os_atomic_inc(&virt_idle_exit[2], relaxed);
++			if (__improbable(virt_pc_sample_period != 0)) {
++				os_atomic_inc(&virt_idle_exit[2], relaxed);
++			}
+ 			Idle_load_context();
+ 		}
+ 		/* else: the timer is the reason to idle, and WFI waits for it (and for any interrupt) blocked */
+@@ -1521,10 +1532,13 @@ cpu_idle(void)
+ 			/* bring-up (pc-sample): how long WFI actually blocks and how often the idle loop reaches it. A WFI that returns
+ 			 * at once on a vCPU that reports itself idle means the hypervisor does not block the vCPU in it. */
+ 			extern uint64_t virt_idle_entries, virt_wfi_ticks, virt_wfi_entries;
++			const bool sample_idle = __improbable(virt_pc_sample_period != 0);
+ 			uint64_t before = mach_absolute_time();
+-			os_atomic_inc(&virt_wfi_entries, relaxed);
+-			os_atomic_inc(&virt_idle_entries, relaxed);
+-			os_atomic_inc(&virt_idle_exit[3], relaxed);
++			if (sample_idle) {
++				os_atomic_inc(&virt_wfi_entries, relaxed);
++				os_atomic_inc(&virt_idle_entries, relaxed);
++				os_atomic_inc(&virt_idle_exit[3], relaxed);
++			}
+ #if HAS_RETENTION_STATE
+ 			arm64_retention_wfi();
+ #else
+@@ -1538,7 +1552,9 @@ cpu_idle(void)
+ 			__builtin_arm_wfi();
+ #endif
+ #endif
+-			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
++			if (sample_idle) {
++				os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
++			}
+ 		}
+ 
+ #if defined(APPLETYPHOON)
+@@ -1770,8 +1786,10 @@ cpu_data_init(cpu_data_t *cpu_data_ptr)
+ 	pmap_cpu_data_ptr->pv_free_spill_marker = NULL;
+ #if !CONFIG_SPTM
+ 	pmap_cpu_data_ptr->cpu_nested_pmap = (struct pmap *) NULL;
++#if !HAS_16BIT_ASID
+ 	bzero(&(pmap_cpu_data_ptr->cpu_sw_asids[0]), sizeof(pmap_cpu_data_ptr->cpu_sw_asids));
+ #endif
++#endif
+ #endif /* !XNU_MONITOR */
+ 	cpu_data_ptr->halt_status = CPU_NOT_HALTED;
+ #if __ARM_KERNEL_PROTECT__
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 11ab310..9a10aec 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -437,7 +437,7 @@ STARTUP(THREAD_CALL, STARTUP_RANK_LAST, virt_sample_init);
+  * processes with the most samples (kernel and user) and the hottest kernel pcs (16-byte granules), then starts again: where the
+  * CPU time of a guest that keeps every vCPU busy goes.
+  */
+-static TUNABLE(uint32_t, virt_pc_sample_period, "pc-sample", 0);
++TUNABLE(uint32_t, virt_pc_sample_period, "pc-sample", 0);
+ #define VIRT_PC_SLOTS 4096
+ #define VIRT_PC_TASKS 64
+ static struct virt_pc_bin { uint64_t pc; uint32_t count; } *virt_pc_hist;   /* VIRT_PC_SLOTS, allocated: static data must stay small */
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 0d7e976..c877914 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -15,6 +15,9 @@
+ #define HAS_APPLE_PAC 1
+ #endif
+ #define BCM2837_BRINGUP
++/* Bare-metal X1E80100 Oryon supports 16-bit hardware ASIDs without vCPU migration;
++ * keep shared-region nested PTEs global and avoid 8-bit ASID rollover TLB flushes. */
++#define HAS_16BIT_ASID 1
+ #define ARM_ARCH_TIMER
+ 
+ #define __ARM_ARCH__              8

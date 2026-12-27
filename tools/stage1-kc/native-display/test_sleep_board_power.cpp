@@ -25,6 +25,7 @@
 #include "arm64/x1e_pdc_wake.h"
 #include "arm64/x1e_psci_pd.h"
 #include "arm64/x1e_s2idle_policy.h"
+#include "arm64/arm64_timebase_fasttrap_policy.h"
 #endif
 
 // ============================================================================
@@ -337,6 +338,33 @@ static void test_xnu_sleep_helpers()
     const uint64_t thirty_days_sec = 30ULL * 86400ULL;
     assert(x1e_cntvct_delta_to_ns(thirty_days_sec * 19200000ULL + 9600000ULL, 19200000ULL) ==
            thirty_days_sec * 1000000000ULL + 500000000ULL);
+
+    // Wave 1 (0059): Dual-edge Lid PDC wake in s2idle while keeping pd_mode=4 closed-only guard
+    assert(x1e_pdc_should_arm_lid(X1E_PDC_MODE_LID, 0));
+    assert(!x1e_pdc_should_arm_lid(X1E_PDC_MODE_LID, 1));
+    assert(x1e_pdc_should_arm_lid_s2idle(X1E_PDC_MODE_LID, 0));
+    assert(x1e_pdc_should_arm_lid_s2idle(X1E_PDC_MODE_LID, 1));
+    assert(!x1e_pdc_should_arm_lid_s2idle(X1E_PDC_MODE_OFF, 1));
+    assert(x1e_pdc_lid_type_for_entry(0) == X1E_PDC_TYPE_LEVEL_HIGH);
+    assert(x1e_pdc_lid_type_for_entry(1) == X1E_PDC_TYPE_EDGE_BOTH);
+    assert((x1e_tlmm_lid_cfg_arm(0u, false) & X1E_TLMM_INTR_DET_MASK) == X1E_TLMM_INTR_DET_BOTH);
+    assert((x1e_tlmm_lid_cfg_arm(0u, true) & X1E_TLMM_INTR_DET_MASK) == X1E_TLMM_INTR_DET_LEVEL);
+    bool sawClosed = false;
+    assert(!x1e_pdc_lid_edge_step(&sawClosed, 1) && !sawClosed); // phantom high before close
+    assert(!x1e_pdc_lid_edge_step(&sawClosed, 0) && sawClosed);  // cover closed mid-sleep
+    assert(x1e_pdc_lid_edge_step(&sawClosed, 1) && sawClosed);   // cover reopened -> wake!
+
+    // Wave 1 (0052): EL0 mach_absolute_time / mach_continuous_time fast-trap policy
+    uint8_t tf[64] = {};
+    assert(arm64_fasttrap_classify(ARM64_FASTTRAP_ESR_SVC64_SWI80, -3, true, 0u, 0u, tf, 0u, 0u, 5u, 4u) ==
+           ARM64_FASTTRAP_SCALE_5TO4);
+    assert(arm64_fasttrap_classify(ARM64_FASTTRAP_ESR_SVC64_SWI80, -4, true, 1u, 2u, tf, 0u, 0u, 5u, 4u) ==
+           ARM64_FASTTRAP_SCALE_5TO4); // tailspind typefilter with CSC 0x0103 cleared stays fast
+    tf[ARM64_FASTTRAP_KDBG_SYNC_ARM_BYTE] |= static_cast<uint8_t>(1u << ARM64_FASTTRAP_KDBG_SYNC_ARM_BIT);
+    assert(arm64_fasttrap_classify(ARM64_FASTTRAP_ESR_SVC64_SWI80, -3, true, 1u, 2u, tf, 0u, 0u, 5u, 4u) ==
+           ARM64_FASTTRAP_FALLBACK);   // active ktrace on CSC 0x0103 falls back cleanly
+    assert(arm64_timebase_from_counter_with_base(19200000ULL, 5u, 4u, 1000ULL) == 24001000ULL);
+    assert(arm64_conttime_from_counter(19200000ULL, 5u, 4u, 1000ULL, 500ULL) == 24001500ULL);
     printf("[PASS] test_xnu_sleep_helpers\n");
 }
 #endif
