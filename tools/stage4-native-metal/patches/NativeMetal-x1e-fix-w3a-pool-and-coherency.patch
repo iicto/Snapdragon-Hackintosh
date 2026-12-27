@@ -1,0 +1,374 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3033f6c..8753b68 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -215,10 +215,25 @@ static bool applyToCurrentThread(const ThreadRtPolicy &p) noexcept {
+     void enqueue(dispatch_block_t block) {
+         if (!block) return;
+         dispatch_block_t copied = [block copy];
+-        // Sample the caller's policy until the executor has been offered a time-constraint one.
++        // 线程本地缓存调用方 RT 策略（观测到 RT 或普通线程探测满 4 次后冻结），
++        // 避免 WindowServer 每次 submit/completion enqueue 触发 3 次 thread_policy_get Mach RPC。
++        static const bool sRtPolicyCache = []() {
++            const char *e = getenv("NM_V2_RT_POLICY_CACHE");
++            return !(e && e[0] == '0' && e[1] == '\0');
++        }();
+         ThreadRtPolicy callerPolicy{};
+         if (offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
+-            callerPolicy = currentThreadRtPolicy();
++            if (sRtPolicyCache) {
++                thread_local uint8_t sPolicyProbes = 0;
++                thread_local ThreadRtPolicy sCachedPolicy{};
++                if (sCachedPolicy.kind == ThreadRtPolicy::kNone && sPolicyProbes < 4) {
++                    sCachedPolicy = currentThreadRtPolicy();
++                    ++sPolicyProbes;
++                }
++                callerPolicy = sCachedPolicy;
++            } else {
++                callerPolicy = currentThreadRtPolicy();
++            }
+         }
+         NMV2_LOCK_RAW(lock_) {
+             if (stopping_) return;
+@@ -1867,8 +1882,39 @@ static inline BOOL nm_v2_large_bo_pool_enabled(void) {
+ static inline uint64_t nm_v2_owned_pool_max_single_bytes(void) {
+     return nm_v2_large_bo_pool_enabled() ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
+ }
++static inline uint64_t nm_v2_physical_memory_bytes(void) {
++    static const uint64_t sPhysBytes = []() -> uint64_t {
++        uint64_t mem = 0ULL;
++        size_t sz = sizeof(mem);
++        if (sysctlbyname("hw.memsize", &mem, &sz, nullptr, 0) == 0 && mem > 0ULL) {
++            return mem;
++        }
++        return 16ULL * 1024ULL * 1024ULL * 1024ULL;
++    }();
++    return sPhysBytes;
++}
++static inline BOOL nm_v2_is_large_uma_macos(void) {
++    return nm_v2_physical_memory_bytes() >= (12ULL * 1024ULL * 1024ULL * 1024ULL);
++}
++static inline BOOL nm_v2_is_xlarge_uma_macos(void) {
++    return nm_v2_physical_memory_bytes() >= (20ULL * 1024ULL * 1024ULL * 1024ULL);
++}
++static inline uint64_t nm_v2_parse_pool_mib_env(const char *envName, uint64_t maxMib, uint64_t fallbackBytes) {
++    const char *e = getenv(envName);
++    if (e && e[0] != '\0') {
++        char *endp = nullptr;
++        const unsigned long long mib = strtoull(e, &endp, 10);
++        if (endp && endp != e && mib <= maxMib) {
++            return mib * 1024ULL * 1024ULL;
++        }
++    }
++    return fallbackBytes;
++}
+ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+-    return nm_v2_large_bo_pool_enabled() ? (512ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL);
++    const uint64_t defaultBytes = nm_v2_large_bo_pool_enabled()
++        ? (512ULL * 1024ULL * 1024ULL)
++        : (nm_v2_is_xlarge_uma_macos() ? (192ULL * 1024ULL * 1024ULL) : (128ULL * 1024ULL * 1024ULL));
++    return nm_v2_parse_pool_mib_env("NM_V2_OWNED_POOL_MAX_MIB", 512ULL, defaultBytes);
+ }
+ static inline size_t nm_v2_owned_pool_max_count(void) {
+     return nm_v2_large_bo_pool_enabled() ? 512u : kNMV2OwnedPoolMaxCount;
+@@ -1967,33 +2013,45 @@ static inline BOOL nm_v2_x1e_pass_ts_take_shot(void) {
+     if (tok != prevTok && sLastTok.compare_exchange_strong(prevTok, tok)) return YES;
+     return NO;
+ }
+-static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
+-// X1E_TRACKA_T4_TEXPOOL: expand WindowServer OwnedTexPool when T4 (0x08) is active
+-// so 2944x1840 RGBA16Float (43.3 MiB) temporary fullscreen RTs stay pooled with zero SMMU churn.
++// Wave 3A 32 GiB UMA 纹理池升级：
++//   >= 20 GiB: WindowServer 320 MiB (单表面 64 MiB), 通用进程 256 MiB (单表面 48 MiB)
++//   12-20 GiB: WindowServer 160/128 MiB, 通用进程 96 MiB
++//    < 12 GiB: WindowServer 128 MiB, 通用进程 64 MiB
++// 支持通过 NM_V2_OWNED_TEX_POOL_MAX_MIB (0..512) 覆盖回退。
++static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 48ULL * 1024ULL * 1024ULL;
++static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytesWs = 64ULL * 1024ULL * 1024ULL;
+ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+-    if (nm_v2_is_window_server_proc() && ((x1e_ws_trackA_flags() & 0x08u) != 0u)) {
+-        return 160ULL * 1024ULL * 1024ULL;
+-    }
+-    return 64ULL * 1024ULL * 1024ULL;
++    static const uint64_t sCap = []() -> uint64_t {
++        const BOOL isWs = nm_v2_is_window_server_proc();
++        uint64_t defaultBytes = 64ULL * 1024ULL * 1024ULL;
++        if (nm_v2_is_xlarge_uma_macos()) {
++            defaultBytes = isWs ? (320ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
++        } else if (isWs) {
++            defaultBytes = ((x1e_ws_trackA_flags() & 0x08u) != 0u)
++                ? (160ULL * 1024ULL * 1024ULL)
++                : (128ULL * 1024ULL * 1024ULL);
++        } else if (nm_v2_is_large_uma_macos()) {
++            defaultBytes = 96ULL * 1024ULL * 1024ULL;
++        }
++        return nm_v2_parse_pool_mib_env("NM_V2_OWNED_TEX_POOL_MAX_MIB", 512ULL, defaultBytes);
++    }();
++    return sCap;
+ }
+ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
+-    const uint64_t single =
+-        (nm_v2_is_window_server_proc() && ((x1e_ws_trackA_flags() & 0x08u) != 0u))
+-            ? (48ULL * 1024ULL * 1024ULL)
+-            : kNMV2OwnedTexPoolMaxSingleBytes;
++    const uint64_t single = nm_v2_is_window_server_proc()
++        ? kNMV2OwnedTexPoolMaxSingleBytesWs
++        : kNMV2OwnedTexPoolMaxSingleBytes;
+     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
+     return (single < maxPool) ? single : maxPool;
+ }
+ static inline size_t nm_v2_owned_tex_pool_max_count(void) {
+-    if (nm_v2_is_window_server_proc() && ((x1e_ws_trackA_flags() & 0x08u) != 0u)) {
+-        return 128u;
+-    }
+-    return 64u;
++    return 512u;
+ }
+ #define kNMV2OwnedTexPoolMaxCount nm_v2_owned_tex_pool_max_count()
+-// X1E_6LAYER_VOLATILE_TTL: 32 GiB UMA desktop — prevent 500ms FlattenNode volatile thrashing & __bzero
++// X1E 32 GiB UMA 桌面：WindowServer 保留 10s 防 FlattenNode 抖动，通用进程在 >= 20 GiB 升至 6s
+ static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
+-    return nm_v2_is_window_server_proc() ? (10000ULL * 1000ULL * 1000ULL) : (2000ULL * 1000ULL * 1000ULL);
++    if (nm_v2_is_window_server_proc()) return 10000ULL * 1000ULL * 1000ULL;
++    return nm_v2_is_xlarge_uma_macos() ? (6000ULL * 1000ULL * 1000ULL) : (3000ULL * 1000ULL * 1000ULL);
+ }
+ static inline uint64_t nm_v2_volatile_idle_ttl_ns(void) {
+     return nm_v2_is_window_server_proc() ? (15000ULL * 1000ULL * 1000ULL) : (2000ULL * 1000ULL * 1000ULL);
+@@ -2756,6 +2814,21 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+ }
+ 
++static inline BOOL nm_v2_direct_write_eager_civac_enabled(void) {
++    auto eval = []() -> BOOL {
++        const char *e = getenv("NM_V2_DIRECT_WRITE_EAGER_CIVAC");
++        return (e && e[0] == '1' && e[1] == '\0') ? YES : NO;
++    };
++#if defined(NM_V2_HOST_TEST)
++    return eval();
++#else
++    static const BOOL sOn = eval();
++    return sOn;
++#endif
++}
++
++static void nm_v2_clear_primary_device_state_cache(NMV2DeviceState *state);
++
+ @implementation NMV2DeviceState
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     self = [super init];
+@@ -4847,7 +4920,7 @@ - (void)_reapPendingOwnedBos {
+         for (const NMV2PooledOwnedBo &item : stillBusy) {
+             const BOOL isTexItem = (item.kind == NM_RES_TEXTURE_2D);
+             auto &pendVec = isTexItem ? _pendingOwnedTexBos : _pendingOwnedBos;
+-            const size_t pendCap = isTexItem ? 64u : nm_v2_owned_pool_max_pending();
++            const size_t pendCap = nm_v2_owned_pool_max_pending();
+             if (_ownedBoPoolClosing || item.epoch != _ownedBoPoolEpoch || pendVec.size() >= pendCap) {
+                 toDestroy.push_back(item.res);
+             } else {
+@@ -5026,7 +5099,7 @@ - (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry {
+                 }
+             } else {
+                 auto &pendVec = isTex ? _pendingOwnedTexBos : _pendingOwnedBos;
+-                const size_t pendCap = isTex ? 64u : nm_v2_owned_pool_max_pending();
++                const size_t pendCap = nm_v2_owned_pool_max_pending();
+                 if (pendVec.size() < pendCap) {
+                     pendVec.push_back(stamped);
+                     _hasPendingOwnedBos.store(true, std::memory_order_release);
+@@ -7454,9 +7527,9 @@ - (BOOL)_finalizeShadowEntriesAfterRetire:(NSArray<NMV2ShadowSyncEntry *> *)entr
+         NMV2IoSurfaceShadowRoot *r = e ? e->_root : nil;
+         if (!r) continue;
+         if ((e->_accessFlags & kNMV2ShadowAccessDirectWrite) != 0u) {
+-            // #510 F2: Route direct-write retirement `prepare_cpu_read` through the whole-root CPU
+-            // cache scope so we NEVER clear `GpuDirty` while another plane of the same BO is writing!
+-            if (_dev) {
++            // 延迟直写 IOSurface 的 CPU D-cache 失效直至真正 CPU 读取（CacheOwnershipTracker 保持 GpuDirty）；
++            // 设置 NM_V2_DIRECT_WRITE_EAGER_CIVAC=1 可恢复旧的 retire 即刻失效路径。
++            if (_dev && nm_v2_direct_write_eager_civac_enabled()) {
+                 NMV2DirectRootCpuScope dwScope{};
+                 const int32_t drc = [self _beginDirectCpuCacheScopeForRanges:{r->_physRange}
+                                                                  extraTokens:e->_directTokens
+@@ -7715,6 +7788,7 @@ - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo
+ }
+ 
+ - (void)dealloc {
++    nm_v2_clear_primary_device_state_cache(self);
+     if (_rtCompletionExecutor) {
+         _rtCompletionExecutor->stop();
+         _rtCompletionExecutor.reset();
+@@ -8262,8 +8336,50 @@ static dispatch_queue_t nm_v2_async_compile_queue(void) {
+     return dispatch_get_global_queue(qos, 0);
+ }
+ 
++static std::atomic<void *> gNmPrimaryDeviceObj{nullptr};
++static std::atomic<void *> gNmPrimaryDeviceState{nullptr};
++static std::atomic<int> gNmDisableFastStateCache{-1};
++static NMV2Lock gNmPrimaryDeviceCacheLock;
++
++static inline bool nm_v2_disable_fast_state_cache(void) {
++    int v = gNmDisableFastStateCache.load(std::memory_order_relaxed);
++    if (__builtin_expect(v < 0, 0)) {
++        const char *e = getenv("NM_V2_DISABLE_FAST_STATE_CACHE");
++        v = (e && e[0] == '1') ? 1 : 0;
++        gNmDisableFastStateCache.store(v, std::memory_order_relaxed);
++    }
++    return v != 0;
++}
++
++static inline void nm_v2_register_primary_device_state(id device, NMV2DeviceState *state) {
++    if (!device || !state) return;
++    NMV2_LOCK_RAW(gNmPrimaryDeviceCacheLock) {
++        if (gNmPrimaryDeviceObj.load(std::memory_order_relaxed) == nullptr) {
++            gNmPrimaryDeviceState.store((__bridge void *)state, std::memory_order_relaxed);
++            gNmPrimaryDeviceObj.store((__bridge void *)device, std::memory_order_release);
++        }
++    }
++}
++
++static void nm_v2_clear_primary_device_state_cache(NMV2DeviceState *state) {
++    if (!state) return;
++    NMV2_LOCK_RAW(gNmPrimaryDeviceCacheLock) {
++        if (gNmPrimaryDeviceState.load(std::memory_order_relaxed) == (__bridge void *)state) {
++            gNmPrimaryDeviceObj.store(nullptr, std::memory_order_release);
++            gNmPrimaryDeviceState.store(nullptr, std::memory_order_release);
++        }
++    }
++}
++
+ static inline NMV2DeviceState *nm_v2_state(id device) {
+     if (!device) return nil;
++    if (__builtin_expect(!nm_v2_disable_fast_state_cache() &&
++                         gNmPrimaryDeviceObj.load(std::memory_order_acquire) == (__bridge void *)device, 1)) {
++        NMV2DeviceState *cached = (__bridge NMV2DeviceState *)gNmPrimaryDeviceState.load(std::memory_order_acquire);
++        if (__builtin_expect(cached != nil, 1)) {
++            return cached;
++        }
++    }
+     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
+ }
+ 
+@@ -31577,8 +31693,10 @@ - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescripto
+                                                 info.token_kind, info.token_flags);
+             } else if (fromPool) {
+                 memset(info.cpu_ptr, 0, length);
+-                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+-                                                info.token_kind, info.token_flags);
++                if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                    nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
++                                                    info.token_kind, info.token_flags);
++                }
+             }
+         }
+         if (!fromPool && nm_v2_log_bo_pool_enabled()) {
+@@ -32144,8 +32262,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                     ? info.size_bytes
+                     : tiled.total_bo_bytes;
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+-                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+-                                                info.token_kind, info.token_flags);
++                if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                    nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
++                                                    info.token_kind, info.token_flags);
++                }
+             }
+         }
+         if (sampleCount > 1) {
+@@ -32186,19 +32306,57 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_layout_err", desc, fmt, mrc);
+             return nil;
+         }
++        static const BOOL sOwnedMipPool = []() -> BOOL {
++            const char *e = getenv("NM_V2_OWNED_MIP_POOL");
++            return !(e && e[0] == '0' && e[1] == '\0') ? YES : NO;
++        }();
++        const BOOL mipPoolEligible = sOwnedMipPool &&
++            (mipLayout.total_bo_bytes >= kNMV2OwnedPoolMinBytes &&
++             mipLayout.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
+         NmV2ResourceInfo info{};
+-        int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
+-                                           (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
+-                                           0, &info);
+-        if (arc != NM_V2_OK) {
+-            [st _reclaimGpuMemoryForAllocFailure];
++        uint64_t poolEpoch = 0ULL;
++        BOOL gotBo = mipPoolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
++                                                    allocBytes:mipLayout.total_bo_bytes
++                                                        layout:NM_LAYOUT_LINEAR
++                                                   pixelFormat:fmt
++                                                         width:(uint32_t)desc.width
++                                                        height:(uint32_t)desc.height
++                                                   strideBytes:mipLayout.level_pitch[0]
++                                                   sampleCount:(uint32_t)sampleCount
++                                                       outInfo:&info
++                                                      outEpoch:&poolEpoch];
++        if (gotBo && !info.cpu_ptr) {
++            nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
++                                   info.token_kind, info.token_flags);
+             info = NmV2ResourceInfo{};
+-            arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
+-                                       (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
+-                                       0, &info);
++            poolEpoch = 0ULL;
++            gotBo = NO;
++        }
++        if (!gotBo) {
++            poolEpoch = mipPoolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
++            int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
++                                               (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
++                                               0, &info);
+             if (arc != NM_V2_OK) {
+-                nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_alloc_err", desc, fmt, arc, st->_dev);
+-                return nil;
++                [st _reclaimGpuMemoryForAllocFailure];
++                poolEpoch = mipPoolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
++                info = NmV2ResourceInfo{};
++                arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
++                                           (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
++                                           0, &info);
++                if (arc != NM_V2_OK) {
++                    nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_alloc_err", desc, fmt, arc, st->_dev);
++                    return nil;
++                }
++            }
++        } else if (info.cpu_ptr) {
++            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < mipLayout.total_bo_bytes)
++                ? info.size_bytes
++                : mipLayout.total_bo_bytes;
++            memset(info.cpu_ptr, 0, (size_t)zeroBytes);
++            if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
++                                                info.token_kind, info.token_flags);
+             }
+         }
+         NMV2Texture *tex = [[NMV2Texture alloc] init];
+@@ -32215,6 +32373,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         tex->_nmPixelFormat = fmt;
+         tex->_layout = NM_LAYOUT_LINEAR;
+         tex->_hwSampleCount = (uint32_t)sampleCount;
++        if (mipPoolEligible && poolEpoch != 0ULL) {
++            tex->_ownedPoolEpoch = poolEpoch;
++            tex->_ownedPoolAllocBytes = mipLayout.total_bo_bytes;
++        }
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+         return tex;
+     }
+@@ -32340,8 +32502,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                 ? info.size_bytes
+                 : totalBytes;
+             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+-            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+-                                            info.token_kind, info.token_flags);
++            if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
++                                                info.token_kind, info.token_flags);
++            }
+         }
+     }
+     if (sampleCount > 1) {
+@@ -37165,6 +37329,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+     }
+     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    nm_v2_register_primary_device_state(deviceObj, state);
+     nm_v2_fill_base_limits(deviceObj);
+     return deviceObj;
+ }

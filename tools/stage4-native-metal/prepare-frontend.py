@@ -1395,6 +1395,8 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = compute_mip_writes(text)
     text = promote_non_iosurface_xr10_550(text)
     text = approximate_bicubic_with_linear(text)
+    text = single_flight_air_compile(text)
+    text = compact_draw_bundle_and_cached_state(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -2818,6 +2820,217 @@ def approximate_bicubic_with_linear(text):
         sp.mag_filter = (descriptor.magFilter != MTLSamplerMinMagFilterNearest)
             ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;""",
     )
+
+
+def single_flight_air_compile(text):
+    """Deduplicate concurrent identical AIR cold compiles on the same cacheKey (Wave 3A-3).
+
+    When multiple threads miss the disk/pack cache on the same shader key simultaneously
+    (e.g. cold app launch or parallel PSO creation), only one leader runs Mesa AIR->NIR->IR3
+    through `_airCompilerPool`; followers wait on the in-flight entry and clone the compiled
+    shader via `nm_air_shader_clone`. Set `NM_V2_DISABLE_SINGLE_FLIGHT=1` to bypass.
+    """
+    text = replace_once(
+        text,
+        "#include <mutex>",
+        "#include <condition_variable>\n#include <mutex>",
+    )
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+    x1e_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
+#endif""",
+        """#if NM_V2_HAS_AIR_COMPILER
+    x1e_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
+    std::mutex _airInFlightMutex;
+    std::unordered_map<std::string, std::shared_ptr<void>> _airInFlightCompiles;
+#endif""",
+    )
+    text = replace_once(
+        text,
+        """                bool needArmTeardown = false;
+                const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+                auto airLease = st->_airCompilerPool.acquire(airChipId, nm_v2_uptime_ns());
+                if (airLease.valid()) {
+                    ast = nm_air_compile(airLease.compiler, &req, &compiled);
+                    st->_airCompilerPool.release(airLease, nm_v2_uptime_ns(), &needArmTeardown);
+                } else {
+                    ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                }
+                if (ast == NM_AIR_OK && haveKey) {
+                    if (airPack) {
+                        uint8_t *blob = nullptr;
+                        size_t blobSize = 0;
+                        if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
+                            blob && blobSize > 0) {
+                            (void)airPack->store(cacheKey.bytes, blob, blobSize);
+                            free(blob);
+                        }
+                    } else if (cacheDir) {
+                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                    }
+                }
+                if (ast == NM_AIR_OK) {
+                    [st _scheduleDebouncedMallocRelief];
+                }
+                if (needArmTeardown) {
+                    [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+                }""",
+        """                struct NMV2AirInFlightEntry {
+                    std::mutex mtx;
+                    std::condition_variable cv;
+                    bool done = false;
+                    NmAirStatus status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                    NmAirCompiledShader result{};
+                    ~NMV2AirInFlightEntry() { nm_air_shader_free(&result); }
+                };
+                const char *disableSfEnv = getenv("NM_V2_DISABLE_SINGLE_FLIGHT");
+                const bool useSingleFlight = haveKey && !(disableSfEnv && disableSfEnv[0] == '1');
+                std::shared_ptr<NMV2AirInFlightEntry> leaderEntry;
+                std::shared_ptr<NMV2AirInFlightEntry> waitEntry;
+                std::string sfKey;
+                if (useSingleFlight) {
+                    sfKey.assign(cacheKey.hex);
+                    std::lock_guard<std::mutex> lk(st->_airInFlightMutex);
+                    auto it = st->_airInFlightCompiles.find(sfKey);
+                    if (it != st->_airInFlightCompiles.end()) {
+                        waitEntry = std::static_pointer_cast<NMV2AirInFlightEntry>(it->second);
+                    } else {
+                        leaderEntry = std::make_shared<NMV2AirInFlightEntry>();
+                        st->_airInFlightCompiles.emplace(sfKey, std::static_pointer_cast<void>(leaderEntry));
+                    }
+                }
+                if (waitEntry) {
+                    std::unique_lock<std::mutex> wlk(waitEntry->mtx);
+                    waitEntry->cv.wait(wlk, [&]() { return waitEntry->done; });
+                    ast = waitEntry->status;
+                    if (ast == NM_AIR_OK) {
+                        if (nm_air_shader_clone(&waitEntry->result, &compiled) != NM_AIR_OK) {
+                            ast = NM_AIR_ERR_OUT_OF_MEMORY;
+                        }
+                    } else if (waitEntry->result.error_detail_utf8) {
+                        const size_t n = strlen(waitEntry->result.error_detail_utf8) + 1u;
+                        compiled.error_detail_utf8 = static_cast<char *>(malloc(n));
+                        if (compiled.error_detail_utf8) {
+                            memcpy(compiled.error_detail_utf8, waitEntry->result.error_detail_utf8, n);
+                        }
+                    }
+                } else {
+                    bool needArmTeardown = false;
+                    const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+                    auto airLease = st->_airCompilerPool.acquire(airChipId, nm_v2_uptime_ns());
+                    if (airLease.valid()) {
+                        ast = nm_air_compile(airLease.compiler, &req, &compiled);
+                        st->_airCompilerPool.release(airLease, nm_v2_uptime_ns(), &needArmTeardown);
+                    } else {
+                        ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                    }
+                    if (ast == NM_AIR_OK && haveKey) {
+                        if (airPack) {
+                            uint8_t *blob = nullptr;
+                            size_t blobSize = 0;
+                            if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
+                                blob && blobSize > 0) {
+                                (void)airPack->store(cacheKey.bytes, blob, blobSize);
+                                free(blob);
+                            }
+                        } else if (cacheDir) {
+                            // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+                            (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                        }
+                    }
+                    if (leaderEntry) {
+                        {
+                            std::lock_guard<std::mutex> llk(leaderEntry->mtx);
+                            leaderEntry->status = ast;
+                            if (ast == NM_AIR_OK) {
+                                if (nm_air_shader_clone(&compiled, &leaderEntry->result) != NM_AIR_OK) {
+                                    leaderEntry->status = NM_AIR_ERR_OUT_OF_MEMORY;
+                                }
+                            } else if (compiled.error_detail_utf8) {
+                                const size_t n = strlen(compiled.error_detail_utf8) + 1u;
+                                leaderEntry->result.error_detail_utf8 = static_cast<char *>(malloc(n));
+                                if (leaderEntry->result.error_detail_utf8) {
+                                    memcpy(leaderEntry->result.error_detail_utf8, compiled.error_detail_utf8, n);
+                                }
+                            }
+                            leaderEntry->done = true;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(st->_airInFlightMutex);
+                            st->_airInFlightCompiles.erase(sfKey);
+                        }
+                        leaderEntry->cv.notify_all();
+                    }
+                    if (ast == NM_AIR_OK) {
+                        [st _scheduleDebouncedMallocRelief];
+                    }
+                    if (needArmTeardown) {
+                        [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+                    }
+                }""",
+    )
+    return text
+
+
+def compact_draw_bundle_and_cached_state(text):
+    """Avoid ~3.4 KiB per-draw stack zero-init and reuse cached device state in _flushDrawStateAndCommitDraw:."""
+    text = replace_once(
+        text,
+        """    NmV2DrawBundle bnd{};
+    NmV2RenderPipelineDesc pipeDesc{};
+    NmV2RenderPipelineMrtExt mrtExtOverride{};
+    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
+    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
+    uint64_t vbSizes[kNMV2MaxVertexBindings]{};""",
+        """    NmV2DrawBundle bnd{};
+    // 大结构体/数组按脏位全量初始化后再暴露给后端，省去每 draw 约 3.4 KiB 栈清零开销
+    NmV2RenderPipelineDesc pipeDesc;
+    NmV2RenderPipelineMrtExt mrtExtOverride;
+    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports];
+    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings];
+    uint64_t vbSizes[kNMV2MaxVertexBindings];
+    NMV2DeviceState *cachedDevSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);""",
+    )
+    text = replace_once(
+        text,
+        "        NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);",
+        "        NMV2DeviceState *sdsDevSt = cachedDevSt;",
+    )
+    text = replace_once(
+        text,
+        """    if (!_tier2HeapsBound) {
+        NMV2DeviceState *devSt = nm_v2_state(_cmdBuf->_device);
+        NmV2ResourceInfo t2Tex{}, t2Smp{};
+        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
+                                                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
+            _tier2HeapsBound = YES;
+        }
+    }
+
+    const BOOL emittedBindless = needVsBindless || needFsBindless;
+    NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;""",
+        """    BOOL tier2JustBound = NO;
+    if (!_tier2HeapsBound) {
+        NmV2ResourceInfo t2Tex{}, t2Smp{};
+        if (cachedDevSt && [cachedDevSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
+                                                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
+            tier2JustBound = YES;
+        }
+        _tier2HeapsBound = YES;
+    }
+
+    const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
+    NMV2DeviceState *constDevSt = emittedBindless ? cachedDevSt : nil;""",
+    )
+    return text
 
 
 if __name__ == "__main__":

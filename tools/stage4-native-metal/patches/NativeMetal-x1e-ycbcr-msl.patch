@@ -43,7 +43,7 @@
      if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
      const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
      const uint32_t isWrite = isWriteBool ? 1u : 0u;
-@@ -28579,6 +28597,422 @@
+@@ -28579,6 +28597,441 @@
      }
  }
  @end
@@ -216,6 +216,13 @@
 +    return sum;
 +}
 +
++@interface NMV2CommandBuffer (NMV2YCbCrCommitSPI)
++- (void)_ensureSubmittedIfOnSubmitQueue;
++@end
++@interface NMV2CommandQueue (NMV2YCbCrCommitSPI)
++- (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
++@end
++
 +static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
 +                                           id<MTLTexture> yTex,
 +                                           id<MTLTexture> uvTex,
@@ -247,6 +254,18 @@
 +    [enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
 +    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 +    [enc endEncoding];
++    // Wave 3A (96adabf): force inline submit and block on _submitDone so callers never race
++    // an asynchronous offload queue or beginExternalUpdate window reading an unfinished _rawTex.
++    NMV2CommandBuffer *nmCb =
++        [cb isKindOfClass:[NMV2CommandBuffer class]] ? (NMV2CommandBuffer *)cb : nil;
++    if (nmCb && nmCb->_queue) {
++        [nmCb->_queue _commitBuffer:nmCb preferInline:YES];
++        [nmCb _ensureSubmittedIfOnSubmitQueue];
++        [nmCb->_waitCond lock];
++        while (!nmCb->_submitDone) [nmCb->_waitCond wait];
++        [nmCb->_waitCond unlock];
++        return ([nmCb status] != MTLCommandBufferStatusError);
++    }
 +    return [(NMV2CommandBuffer *)cb commitAndWaitUntilSubmitted] ? true : false;
 +}
 +
