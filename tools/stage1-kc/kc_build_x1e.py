@@ -91,7 +91,31 @@ def page_shift_slot(path):
     return slots[0]
 
 
-module.KEPT_POINTER_REBINDS = [(page_shift_slot(Path(sys.argv[1])), "_k27_amfi_page_shift")]
+def sandbox_sysctlbyname_slot(path):
+    """Locate com.apple.security.sandbox's sole chained pointer to _sysctlbyname (Wave 1 A5)."""
+    kc = module.fileset_kc.Kernelcache(path.read_bytes())
+    kernel = kc.macho("com.apple.kernel")
+    targets = {value for name, kind, section, _, value in kc.symbols(kernel)
+               if name in ("_sysctlbyname", "_kernel_sysctlbyname")
+               and (kind & 0x0e) == 0x0e and not (kind & 0xe0) and section and value}
+    if not targets:
+        raise SystemExit("com.apple.kernel does not define _sysctlbyname")
+    sandbox = kc.macho("com.apple.security.sandbox")
+    ranges = [(s["va"], s["va"] + s["size"]) for s in sandbox["segments"]
+              if s["size"] and s["name"] != "__LINKEDIT"]
+    slots = [site for site, _, target, *_ in kc.chained_sites()
+             if target in targets and any(lo <= site < hi for lo, hi in ranges)]
+    if len(slots) != 1:
+        raise SystemExit(f"Expected one Sandbox _sysctlbyname pointer, found {len(slots)}")
+    print(f"Sandbox _sysctlbyname slot {slots[0]:#x} -> _k27_sandbox_sysctlbyname")
+    return slots[0]
+
+
+_kc_input_path = Path(sys.argv[1])
+module.KEPT_POINTER_REBINDS = [
+    (page_shift_slot(_kc_input_path), "_k27_amfi_page_shift"),
+    (sandbox_sysctlbyname_slot(_kc_input_path), "_k27_sandbox_sysctlbyname"),
+]
 
 # Stage 5 W4: clang places some constant u16 tables (Ath12kWifi mac.c switch tables) in __TEXT,__ustring;
 # keep them as read-only data instead of letting kc_native drop the section.

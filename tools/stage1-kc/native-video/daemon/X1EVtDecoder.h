@@ -47,11 +47,19 @@ struct DecStreamConfig {
     }
 
     bool sameParams(const DecStreamConfig &o) const {
-        return codecFourcc == o.codecFourcc &&
-               width == o.width && height == o.height &&
-               bitDepth == o.bitDepth &&
-               nalLenSize == o.nalLenSize &&
-               rawCfgAtom == o.rawCfgAtom;
+        if (codecFourcc != o.codecFourcc ||
+            bitDepth != o.bitDepth ||
+            nalLenSize != o.nalLenSize ||
+            rawCfgAtom != o.rawCfgAtom) {
+            return false;
+        }
+        // Wave 1 (A5): For H.264/HEVC, SPS parameter sets decide the coded dimensions;
+        // container sample descriptions may report 1080 vs 1088 for the same stream.
+        // VP9/AV1 configuration atoms carry no dimensions, so container width/height still count.
+        if (codecFourcc == cc("avc1") || codecFourcc == cc("hvc1")) {
+            return codedW == o.codedW && codedH == o.codedH;
+        }
+        return width == o.width && height == o.height;
     }
 };
 
