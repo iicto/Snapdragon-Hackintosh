@@ -32,6 +32,7 @@ extern "C" {
 #define X1E_XHCI_STORM_WINDOW_NS   100000000ULL /* 100 ms */
 #define X1E_XHCI_STORM_LIMIT       50000U       /* >= 50k IRQs / 100 ms -> fallback */
 #define X1E_XHCI_SAFETY_SWEEP_MS   1000U        /* 1 Hz safety watchdog when IRQ active */
+#define X1E_XHCI_IRQ_REARM_POLLS   50U          /* 空口连续静默 50 轮(~50 ms)后再武装 SPI */
 
 typedef struct {
 	uint32_t w1c_usbsts;      /* Exact RW1C value to write to USBSTS (ONLY EINT bit 3, never PCD!) */
@@ -91,11 +92,54 @@ x1e_usb_irq_storm_check(uint64_t now_ns, uint64_t *win_start_ns, uint32_t *win_c
 /*
  * Return wait interval in ms when native GICv3 IRQ mode is active (0 = use legacy
  * adaptive pollLoop; >0 = block on thread_wakeup event with safety sweep timeout).
+ * Legacy port-unaware helper kept for backward compatibility.
  */
 static inline uint32_t
 x1e_usb_irq_event_wait_ms(bool want_irq, bool spi_attached, bool storm_fallback)
 {
 	if (!want_irq || !spi_attached || storm_fallback) {
+		return 0U;
+	}
+	return X1E_XHCI_SAFETY_SWEEP_MS;
+}
+
+/*
+ * 混合模式空口静默计数器状态转移：
+ * - Qualcomm X1E80100 DWC3 单根平台 SPI (385/387/389) 仅连接 IR[0]（命令/端口热插拔/
+ *   2.048s MFINDEX Wrap），不响应 AppleUSBXHCI 用于 Bulk/UASP 块传输的 IR[1] 与 Isoch IR[2]。
+ * - 一旦检测到端口连接(has_connected_port)或 IR[1] 活跃传输(delivered_io)，立即归零退出
+ *   SPI 休眠，交由 250 us / 1 ms 自适应高速轮询服务所有数据端点。
+ * - 设备拔出后，在 50 轮排空窗口内若仍有断开善后事件(any_irq_fired)则继续保活排空；
+ *   进入纯空口稳态(>= 50 轮)后，每 2.048 s 一次的 IR[0] MFINDEX Wrap 不会打断 SPI 休眠。
+ */
+static inline uint32_t
+x1e_usb_irq_next_empty_polls(uint32_t cur_polls, bool has_connected_port,
+                             bool any_irq_fired, bool delivered_io)
+{
+	if (has_connected_port || delivered_io) {
+		return 0U;
+	}
+	if (cur_polls >= X1E_XHCI_IRQ_REARM_POLLS) {
+		return X1E_XHCI_IRQ_REARM_POLLS;
+	}
+	if (any_irq_fired) {
+		return 0U;
+	}
+	return cur_polls + 1U;
+}
+
+/*
+ * 端口感知的混合等待策略：仅当控制器处于纯空口稳态(无连接/无挂起 CSC 且已满 50 轮排空)时
+ * 才启用 GICv3 SPI + 1000 ms 安全看门狗休眠；有设备接入或排空期返回 0 走高速自适应轮询。
+ */
+static inline uint32_t
+x1e_usb_irq_hybrid_wait_ms(bool want_irq, bool spi_attached, bool storm_fallback,
+                           bool has_connected_port, uint32_t empty_idle_polls)
+{
+	if (!want_irq || !spi_attached || storm_fallback || has_connected_port) {
+		return 0U;
+	}
+	if (empty_idle_polls < X1E_XHCI_IRQ_REARM_POLLS) {
 		return 0U;
 	}
 	return X1E_XHCI_SAFETY_SWEEP_MS;

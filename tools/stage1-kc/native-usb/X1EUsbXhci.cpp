@@ -76,6 +76,7 @@ struct X1EUsbIrqTelemetry {
     uint32_t intid;
     uint32_t attached;
     uint32_t active;
+    uint32_t connected;
     uint32_t stormFallback;
     uint32_t readback;
     uint64_t router;
@@ -83,6 +84,7 @@ struct X1EUsbIrqTelemetry {
     uint64_t eintClears;
     uint64_t irqWakes;
     uint64_t safetySweeps;
+    uint64_t pollHandbacks;
 };
 
 static X1EUsbIrqTelemetry gUsbIrqTel[3] = {};
@@ -350,30 +352,6 @@ static uint32_t gSmmuPages = 0;
 // and without Apple Type-C PM resources the port remains stuck in PLS=3.
 //   - USB3 (port[2], index 1): write LWS=1, PLS=0 (U0) directly
 //   - USB2 (port[1], index 0): write LWS=1, PLS=15 (Resume), wait 20 ms, then LWS=1, PLS=0 (U0)
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-// Only the guardian advances the epoch. A busy root or a gap longer than
-// three guardian intervals ends the current uninterrupted idle interval.
-namespace p0Root
-{
-static uint64_t lastSample = 0;
-static uint32_t epoch = 1, published = 0;
-static void p0Idle(bool idle)
-{
-    const auto now = mach_absolute_time();
-    uint64_t gap = 0;
-    absolutetime_to_nanoseconds(now - __atomic_load_n(&lastSample, __ATOMIC_RELAXED), &gap);
-    if ((!idle || gap > 15000000ULL) && __atomic_load_n(&published, __ATOMIC_RELAXED)) {
-        __atomic_store_n(&published, 0u, __ATOMIC_RELEASE);
-        if (epoch != UINT32_MAX)
-            ++epoch;
-    }
-    __atomic_store_n(&lastSample, now, __ATOMIC_RELEASE);
-    if (idle && epoch != UINT32_MAX)
-        __atomic_store_n(&published, epoch, __ATOMIC_RELEASE);
-}
-} // namespace p0Root
-#endif
-
 static void usbU3GuardianThread(void *, wait_result_t)
 {
     IOMemoryMap *maps[3] = { nullptr, nullptr, nullptr };
@@ -381,9 +359,6 @@ static void usbU3GuardianThread(void *, wait_result_t)
     uint32_t capLens[3] = { 0, 0, 0 };
     uint32_t usb2ResumeCountdown[3] = { 0, 0, 0 };
     uint32_t wakeLogs = 0;
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-    bool hasP0Pair = false;
-#endif
 
     for (uint32_t i = 0; i < 3u; i++) {
 #if X1E_USB4_HANDOFF
@@ -399,10 +374,6 @@ static void usbU3GuardianThread(void *, wait_result_t)
         maps[i] = m;
         bases[i] = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
         capLens[i] = mmioRead32(bases[i], 0x00u) & 0xffu;
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-        if (kControllers[i].busNum == 2u && kControllers[i].phys == 0x0a600000ULL)
-            hasP0Pair = capLens[i] == 0x20u && (mmioRead32(bases[i], 0x04u) >> 24) == 2u;
-#endif
     }
 
     for (;;) {
@@ -417,9 +388,6 @@ static void usbU3GuardianThread(void *, wait_result_t)
             if (!base || capLens[i] < 0x20u) continue;
             uint32_t cmd = mmioRead32(base, capLens[i] + 0x00u);
             if (!(cmd & 1u)) {
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-                if (hasP0Pair && kControllers[i].busNum == 2u) p0Root::p0Idle(false);
-#endif
                 usb2ResumeCountdown[i] = 0;
                 continue; // controller halted / resetting
             }
@@ -457,10 +425,6 @@ static void usbU3GuardianThread(void *, wait_result_t)
             uint32_t p2 = mmioRead32(base, p2Off);
             if ((p2 & 1u) != 0u)
                 anyConnectedOrResuming = true;
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-            if (hasP0Pair && kControllers[i].busNum == 2u)
-                p0Root::p0Idle(p1 == 0x0e0002a0u && p2 == 0x0e0002a0u);
-#endif
             if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
                 uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
                 mmioWrite32(base, p2Off, wr0);
@@ -471,11 +435,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 }
             }
         }
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-        IOSleep(anyConnectedOrResuming ? 5 : (hasP0Pair ? 10 : 50));
-#else
         IOSleep(anyConnectedOrResuming ? 5 : 50);
-#endif
     }
 }
 
@@ -1115,9 +1075,21 @@ void X1EUsbXhciNub::pollLoop()
 
     const unsigned slot = (fBusNum >= 1u && fBusNum <= 3u) ? (fBusNum - 1u) : 0u;
     usbPoll::Window pollWindow{};
+    uint32_t emptyIdlePolls = 0u;
+    bool prevSpiActive = false;
     const bool pollCapable = rx && base && rtsOff >= 0x20u &&
                              rtsOff <= kXhciWindowBytes - 0x80u;
-    const uint32_t idx = (fBusNum < 3u) ? fBusNum : 0u;
+    const uint32_t idx = slot;
+    auto sampleConnectedPort = [&]() -> bool {
+        if (!base || capLen < 0x20u || capLen > 0x100u || maxPorts == 0u)
+            return true;
+        for (uint32_t p = 0u; p < maxPorts; ++p) {
+            const uint32_t portsc = mmioRead32(base, capLen + 0x400u + p * 0x10u);
+            if ((portsc & (1u | (1u << 17))) != 0u) // CCS or CSC
+                return true;
+        }
+        return false;
+    };
     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
         __atomic_add_fetch(&gUsbPollWakeups[idx], 1ULL, __ATOMIC_RELAXED);
         X1EPlatformShared *shared = x1ePlatformShared();
@@ -1128,6 +1100,8 @@ void X1EUsbXhciNub::pollLoop()
                 !__atomic_load_n(&fSpiMasked, __ATOMIC_ACQUIRE)) {
                 setGicSpiEnabled(false);
             }
+            prevSpiActive = false;
+            __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
             if (idx == 0u)
                 __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 4, __ATOMIC_RELEASE);
             __atomic_store_n(&gUsbPollCurMs[idx], 500u, __ATOMIC_RELAXED);
@@ -1140,39 +1114,29 @@ void X1EUsbXhciNub::pollLoop()
 
         const bool wantIrq = __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE) != 0u;
         const bool stormFb = __atomic_load_n(&fStormFallback, __ATOMIC_ACQUIRE) != 0u;
-        if (wantIrq && !stormFb && base && fSpiIntid >= 32u) {
-            if (!__atomic_load_n(&fSpiAttempted, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&fSpiAttempted, 1u, __ATOMIC_RELEASE);
-                if (capLen >= 0x20u && capLen <= 0x100u &&
-                    (mmioRead32(base, capLen + 0x04u) & X1E_XHCI_USBSTS_EINT_BIT)) {
-                    mmioWrite32(base, capLen + 0x04u, X1E_XHCI_USBSTS_EINT_BIT);
-                }
-                const IOReturn rc = armcpu_spi_attach(fSpiIntid, false, spiIrqHandler, this,
-                                                      &fSpiReadback, &fSpiRouter);
-                if (rc == kIOReturnSuccess) {
-                    __atomic_store_n(&fSpiAttached, 1u, __ATOMIC_RELEASE);
-                    __atomic_store_n(&fSpiMasked, 0u, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gUsbIrqTel[slot].attached, 1u, __ATOMIC_RELEASE);
-                    gUsbIrqTel[slot].readback = fSpiReadback;
-                    gUsbIrqTel[slot].router = fSpiRouter;
-                    IOLog("[x1e-usb] %s: attached GICv3 level INTID %u (rb=%#x router=%#llx)\n",
-                          getName(), fSpiIntid, fSpiReadback, static_cast<unsigned long long>(fSpiRouter));
-                } else {
-                    IOLog("[x1e-usb] %s: GICv3 INTID %u attach failed rc=%#x -> staying in poll mode\n",
-                          getName(), fSpiIntid, rc);
-                }
-            } else if (__atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) &&
-                       __atomic_load_n(&fSpiMasked, __ATOMIC_ACQUIRE)) {
-                setGicSpiEnabled(true);
+        if (wantIrq && !stormFb && base && fSpiIntid >= 32u &&
+            !__atomic_load_n(&fSpiAttempted, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&fSpiAttempted, 1u, __ATOMIC_RELEASE);
+            if (capLen >= 0x20u && capLen <= 0x100u &&
+                (mmioRead32(base, capLen + 0x04u) & X1E_XHCI_USBSTS_EINT_BIT)) {
+                mmioWrite32(base, capLen + 0x04u, X1E_XHCI_USBSTS_EINT_BIT);
             }
-        } else if (__atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) &&
-                   !__atomic_load_n(&fSpiMasked, __ATOMIC_ACQUIRE)) {
-            setGicSpiEnabled(false);
+            const IOReturn rc = armcpu_spi_attach(fSpiIntid, false, spiIrqHandler, this,
+                                                  &fSpiReadback, &fSpiRouter);
+            if (rc == kIOReturnSuccess) {
+                // 默认先屏蔽 SPI，待确认空口稳态后再按需武装，防止接有设备时与高速轮询竞争
+                setGicSpiEnabled(false);
+                __atomic_store_n(&fSpiAttached, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gUsbIrqTel[slot].attached, 1u, __ATOMIC_RELEASE);
+                gUsbIrqTel[slot].readback = fSpiReadback;
+                gUsbIrqTel[slot].router = fSpiRouter;
+                IOLog("[x1e-usb] %s: attached GICv3 level INTID %u (rb=%#x router=%#llx, hybrid empty-port SPI)\n",
+                      getName(), fSpiIntid, fSpiReadback, static_cast<unsigned long long>(fSpiRouter));
+            } else {
+                IOLog("[x1e-usb] %s: GICv3 INTID %u attach failed rc=%#x -> staying in poll mode\n",
+                      getName(), fSpiIntid, rc);
+            }
         }
-
-        const uint32_t waitMs = x1e_usb_irq_event_wait_ms(
-            wantIrq, __atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u, stormFb);
-        __atomic_store_n(&gUsbIrqTel[slot].active, waitMs > 0u ? 1u : 0u, __ATOMIC_RELEASE);
 
         const uint32_t queuedMask = __atomic_exchange_n(&fPendingDeliverMask, 0u, __ATOMIC_ACQ_REL);
         bool deliveredPendingIo = false;
@@ -1213,15 +1177,31 @@ void X1EUsbXhciNub::pollLoop()
                 }
             }
         }
-        if (waitMs > 0u && base && capLen >= 0x20u && capLen <= 0x100u &&
-            (mmioRead32(base, capLen + 0x04u) & X1E_XHCI_USBSTS_EINT_BIT)) {
-            mmioWrite32(base, capLen + 0x04u, X1E_XHCI_USBSTS_EINT_BIT);
-        }
+
+        // 混合模式判定：X1E DWC3 单根平台 SPI 仅连接 IR[0]，不响应 IR[1]（Bulk/UASP 块设备传输）。
+        // 仅在纯空口稳态时武装 GICv3 SPI 零轮询休眠；一旦任意根端口检测到 CCS/CSC，立即屏蔽 SPI
+        // 并无缝回切 250 us / 1 ms 自适应高速轮询，保证移动硬盘全速识别与读写。
+        const bool hasConnectedPort = sampleConnectedPort();
+        emptyIdlePolls = x1e_usb_irq_next_empty_polls(emptyIdlePolls, hasConnectedPort, anyIrqFired, deliveredPendingIo);
+        const bool spiAttached = __atomic_load_n(&fSpiAttached, __ATOMIC_ACQUIRE) != 0u;
+        const uint32_t waitMs = x1e_usb_irq_hybrid_wait_ms(
+            wantIrq, spiAttached, stormFb, hasConnectedPort, emptyIdlePolls);
+        __atomic_store_n(&gUsbIrqTel[slot].connected, hasConnectedPort ? 1u : 0u, __ATOMIC_RELEASE);
 
         if (waitMs > 0u && !deliveredPendingIo && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            if (base && capLen >= 0x20u && capLen <= 0x100u &&
+                (mmioRead32(base, capLen + 0x04u) & X1E_XHCI_USBSTS_EINT_BIT)) {
+                mmioWrite32(base, capLen + 0x04u, X1E_XHCI_USBSTS_EINT_BIT);
+            }
+            if (__atomic_load_n(&fSpiMasked, __ATOMIC_ACQUIRE)) {
+                setGicSpiEnabled(true);
+            }
+            prevSpiActive = true;
+            __atomic_store_n(&gUsbIrqTel[slot].active, 1u, __ATOMIC_RELEASE);
+
             __atomic_store_n(&fWakeHint, 0u, __ATOMIC_SEQ_CST);
             __atomic_store_n(&fSleeping, 1u, __ATOMIC_SEQ_CST);
-            bool hasPending = __atomic_load_n(&fPendingDeliverMask, __ATOMIC_ACQUIRE) != 0u;
+            bool hasPending = (__atomic_load_n(&fPendingDeliverMask, __ATOMIC_ACQUIRE) != 0u) || sampleConnectedPort();
             if (!hasPending && base && rtsOff >= 0x20u && rtsOff <= kXhciWindowBytes - 0x80u) {
                 for (unsigned s = 0; s < 3u; s++) {
                     if (mmioRead32(base, rtsOff + 0x20u + s * 0x20u) & X1E_XHCI_IMAN_IP_BIT) {
@@ -1246,17 +1226,17 @@ void X1EUsbXhciNub::pollLoop()
             }
             __atomic_store_n(&fSleeping, 0u, __ATOMIC_RELEASE);
         } else {
-            bool hasConnectedPort = true;
-            if (base && capLen >= 0x20u && capLen <= 0x100u && maxPorts > 0u) {
-                hasConnectedPort = false;
-                for (uint32_t p = 0u; p < maxPorts; ++p) {
-                    const uint32_t portsc = mmioRead32(base, capLen + 0x400u + p * 0x10u);
-                    if ((portsc & (1u | (1u << 17))) != 0u) { // CCS or CSC
-                        hasConnectedPort = true;
-                        break;
-                    }
+            if (spiAttached && !__atomic_load_n(&fSpiMasked, __ATOMIC_ACQUIRE)) {
+                setGicSpiEnabled(false);
+            }
+            if (prevSpiActive) {
+                prevSpiActive = false;
+                if (hasConnectedPort || deliveredPendingIo) {
+                    __atomic_add_fetch(&gUsbIrqTel[slot].pollHandbacks, 1ULL, __ATOMIC_RELAXED);
+                    pollWindow.idlePolls = 0u;
                 }
             }
+            __atomic_store_n(&gUsbIrqTel[slot].active, 0u, __ATOMIC_RELEASE);
             const bool eligible = pollCapable &&
                 __atomic_load_n(&rx->state, __ATOMIC_ACQUIRE) == 8u &&
                 __atomic_load_n(&rx->live, __ATOMIC_ACQUIRE) == usbRx::newRx &&
@@ -1803,17 +1783,6 @@ public:
             return kIOReturnSuccess;
         }
 #else
-        if (name && name->isEqualTo("X1EIdleEpochV1")) {
-            if (a || !b || isInactive()) return kIOReturnBadArgument;
-            auto n = __atomic_load_n(&p0Root::published, __ATOMIC_ACQUIRE);
-            auto t = __atomic_load_n(&p0Root::lastSample, __ATOMIC_ACQUIRE);
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
-            if (!n || ns > 15000000ULL || n != __atomic_load_n(&p0Root::published, __ATOMIC_ACQUIRE))
-                return kIOReturnNotReady;
-            *static_cast<uint32_t *>(b) = n;
-            return kIOReturnSuccess;
-        }
         if (name && name->isEqualTo(x1e_usb4::kHaltedFunction))
             return gBootIdle ? kIOReturnSuccess : kIOReturnNotReady;
         if (name && name->isEqualTo(x1e_usb4::kUsbLease)) {
@@ -2107,14 +2076,16 @@ static int x1eUsbIrqStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_
     for (unsigned i = 0; i < 3u; i++) {
         const auto &t = gUsbIrqTel[i];
         n = snprintf(text + off, sizeof(text) - off,
-                     " h%u(intid=%u att=%u act=%u irq=%llu eint=%llu wake=%llu sweep=%llu storm=%u)",
+                     " h%u(intid=%u att=%u act=%u conn=%u irq=%llu eint=%llu wake=%llu sweep=%llu hb=%llu storm=%u)",
                      i, t.intid,
                      __atomic_load_n(&t.attached, __ATOMIC_ACQUIRE),
                      __atomic_load_n(&t.active, __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&t.connected, __ATOMIC_ACQUIRE),
                      static_cast<unsigned long long>(__atomic_load_n(&t.irqCount, __ATOMIC_RELAXED)),
                      static_cast<unsigned long long>(__atomic_load_n(&t.eintClears, __ATOMIC_RELAXED)),
                      static_cast<unsigned long long>(__atomic_load_n(&t.irqWakes, __ATOMIC_RELAXED)),
                      static_cast<unsigned long long>(__atomic_load_n(&t.safetySweeps, __ATOMIC_RELAXED)),
+                     static_cast<unsigned long long>(__atomic_load_n(&t.pollHandbacks, __ATOMIC_RELAXED)),
                      __atomic_load_n(&t.stormFallback, __ATOMIC_ACQUIRE));
         if (n < 0 || static_cast<size_t>(n) >= sizeof(text) - off)
             break;
