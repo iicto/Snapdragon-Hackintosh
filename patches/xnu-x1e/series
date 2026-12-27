@@ -57,3 +57,7 @@
 0057-x1e-vm-kmem-contig-ungobble.patch
 0058-x1e-work-interval-instance-ctl-and-tg-release.patch
 0059-x1e-dual-edge-lid-pdc-and-launchd-psci-gate.patch
+0060-x1e-macos-vm-options-and-encrypted-swap.patch
+0061-x1e-vm-swap-budget-and-kva-bounded-compressor.patch
+0062-x1e-vm-4k-free-page-and-compressor-reserve-parity.patch
+0063-x1e-s2idle-drain-ipcc-doorbell.patch

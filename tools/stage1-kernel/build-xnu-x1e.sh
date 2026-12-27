@@ -90,6 +90,18 @@ if [ "$KCONF" = "DEVELOPMENT" ] && [ -e "$OBJDIR/iokit/${KCONF}/IOPlatformExpert
     touch -c "$OBJ/$dst_f"
   done
 fi
+if [ -e "$OBJDIR/osfmk/${KCONF}/encrypted_swap.h" ] && { ! grep -q "define ENCRYPTED_SWAP 1" "$OBJDIR/osfmk/${KCONF}/encrypted_swap.h" 2>/dev/null || ! grep -q "define JETSAM 0" "$OBJDIR/osfmk/${KCONF}/jetsam.h" 2>/dev/null; }; then
+  echo "==> Detected stale iOS VM_BASE obj tree (missing ENCRYPTED_SWAP=1 / JETSAM=0); purging $OBJDIR for clean Wave 2 rebuild..."
+  rm -rf "$OBJDIR"
+  mkdir -p "$OBJDIR"
+  ( cd "$DVM/k27/iig" && find DEVELOPMENT_ARM64_BCM2837 -type f ) | while read -r f; do
+    dst_f="${f/DEVELOPMENT_ARM64_BCM2837/${KCONF}_ARM64_BCM2837}"
+    dst_f="${dst_f/\/DEVELOPMENT\//\/${KCONF}\/}"
+    mkdir -p "$OBJ/$(dirname "$dst_f")"
+    cp "$DVM/k27/iig/$f" "$OBJ/$dst_f"
+    touch -c "$OBJ/$dst_f"
+  done
+fi
 
 ARM64E_FLAGS="-D__PTRAUTH_INTRINSICS__=1 -fptrauth-function-pointer-type-discrimination"
 X_CFLAGS="$ARM64E_FLAGS -DXNU_SOURCE_CORECRYPTO14=0 -DXNU_SOURCE_PTHREAD=0 -DXNU_NATIVE_PAN=1 -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -DXNU_NATIVE_CS_HASH_CACHE=1 -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"

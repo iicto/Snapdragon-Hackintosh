@@ -1,0 +1,352 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: drain APSS IPCC doorbell silently during s2idle and deep sleep
+
+Adapted from yzddmr6/onepluspad-2pro-macos (arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch)
+for Snapdragon X1E80100:
+- X1E80100 APSS MPROC IPCC lives at 0x00408000 (size 0x1000, GIC SPI 229 / INTID 261),
+  already EL1-verified by X1EBattery / X1ECdspService / X1EAdspPas.
+- In x1e_take_pending_int(), ACK INTID 261 via ICC_IAR1_EL1 while deferring EOIR1_EL1
+  until x1e_handle_ipcc_irq() drains RECV_ID (0x10) -> RECV_SIGNAL_CLEAR (0x1c) + dsb sy.
+- Add storm-disarm safeguard (8 consecutive zero-clear IRQs or 1024 IRQs per sleep)
+  and integrate across s2idle, pd_mode=4 native deep sleep, and legacy trampoline deep sleep.
+- Report ipcc=mapped/last/total/disarmed in machdep.x1e_sleep and wake logs.
+
+diff --git a/osfmk/arm64/x1e_ipcc.h b/osfmk/arm64/x1e_ipcc.h
+new file mode 100644
+index 0000000..4a1d9e0
+--- /dev/null
++++ b/osfmk/arm64/x1e_ipcc.h
+@@ -0,0 +1,83 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * X1E80100 APSS MPROC IPCC 门铃深睡静默排空（GIC SPI 229 / INTID 261）。
++ * 硬件基址依据 Linux arch/arm64/boot/dts/qcom/x1e80100.dtsi (ipcc: mailbox@408000)
++ * 与实机驱动 X1EBattery / X1ECdspService 核实：0x00408000（绝非 SM8750 的 0x00406000）。
++ */
++#ifndef _ARM64_X1E_IPCC_H_
++#define _ARM64_X1E_IPCC_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* X1E80100 APSS MPROC IPCC 物理基址与中断号 */
++#define X1E_IPCC_PHYS                  0x00408000ULL
++#define X1E_IPCC_SIZE                  0x1000u
++#define X1E_IPCC_INTID                 (32u + 229u)    /* 261: GIC_SPI 229 (0xe5) */
++
++/* Linux drivers/mailbox/qcom-ipcc.c 寄存器偏移 */
++#define X1E_IPCC_RECV_ID               0x10u
++#define X1E_IPCC_RECV_SIGNAL_CLEAR     0x1cu
++#define X1E_IPCC_NO_PENDING_IRQ        (~0u)
++#define X1E_IPCC_DRAIN_MAX             64u
++
++/* 深睡期异常风暴熔断上限（防非 MPROC 协议电平卡死） */
++#define X1E_IPCC_MAX_CONSEC_ZERO       8u
++#define X1E_IPCC_MAX_IRQS_PER_SLEEP    1024u
++#define X1E_IPCC_MAX_DEEP_RETRIES      16u
++
++#if defined(__aarch64__) && defined(KERNEL)
++static inline void
++x1e_ipcc_dsb(void)
++{
++	__builtin_arm_dsb(DSB_SY);
++}
++#else
++static inline void
++x1e_ipcc_dsb(void)
++{
++}
++#endif
++
++/*
++ * 按 qcom_ipcc_irq_fn 顺序排空挂起门铃：读 RECV_ID -> 写 RECV_SIGNAL_CLEAR -> dsb sy，
++ * 遇 0xFFFFFFFF 停止，单次硬上限 X1E_IPCC_DRAIN_MAX (64)。
++ */
++static inline uint32_t
++x1e_ipcc_drain_signals(uint32_t (*rd)(void *, uint32_t),
++    void (*wr)(void *, uint32_t, uint32_t), void *ctx)
++{
++	uint32_t cleared = 0u;
++	for (uint32_t i = 0u; i < X1E_IPCC_DRAIN_MAX; i++) {
++		uint32_t hwirq = rd(ctx, X1E_IPCC_RECV_ID);
++		if (hwirq == X1E_IPCC_NO_PENDING_IRQ) {
++			break;
++		}
++		wr(ctx, X1E_IPCC_RECV_SIGNAL_CLEAR, hwirq);
++		x1e_ipcc_dsb();
++		cleared++;
++	}
++	return cleared;
++}
++
++/*
++ * 跨循环风暴熔断裁决：若连续空读达 X1E_IPCC_MAX_CONSEC_ZERO 或单次睡眠累计中断达
++ * X1E_IPCC_MAX_IRQS_PER_SLEEP，返回 true 指示本次睡眠期间在 GICD 临时屏蔽 INTID 261。
++ */
++static inline bool
++x1e_ipcc_should_disarm(uint32_t cleared, uint32_t *consec_zero, uint32_t *total_irqs)
++{
++	if (total_irqs != NULL) {
++		(*total_irqs)++;
++	}
++	if (consec_zero != NULL) {
++		*consec_zero = (cleared == 0u) ? (*consec_zero + 1u) : 0u;
++	}
++	if (consec_zero != NULL && *consec_zero >= X1E_IPCC_MAX_CONSEC_ZERO) {
++		return true;
++	}
++	return (total_irqs != NULL && *total_irqs >= X1E_IPCC_MAX_IRQS_PER_SLEEP);
++}
++
++#endif /* _ARM64_X1E_IPCC_H_ */
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+index 363b545..c91a20e 100644
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -44,6 +44,7 @@
+ #include <arm64/x1e_rpmh_sleep.h>
+ #include <arm64/x1e_smem_stats.h>
+ #include <arm64/x1e_pdc_wake.h>
+ #include <arm64/x1e_psci_pd.h>
++#include <arm64/x1e_ipcc.h>
+ #include <arm/pmap.h>
+ #if __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
+@@ -347,6 +348,11 @@ static uint32_t           x1e_qtmr_cntfrq = 0u;
+ static uint32_t           x1e_qtmr_deep_slices = 0u;
+ static _Atomic uint32_t   x1e_qtmr_irq_fired = 0u;
+ static _Atomic uint32_t   x1e_lid_irq_fired = 0u;
++static volatile uint32_t *x1e_ipcc = NULL;
++static uint64_t           x1e_sleep_last_ipcc = 0ULL;
++static uint64_t           x1e_sleep_total_ipcc = 0ULL;
++static uint32_t           x1e_sleep_ipcc_disarmed = 0u;
++static void               x1e_gicd_disarm_wake_spi(uint32_t intid);
+ 
+ /* 原生 ArmCpu / cpu.c PSCI_CPU_OFF 与 PSCI_SYSTEM_SUSPEND 零跳板协同接口 */
+ extern int      armcpu_native_sleep_begin(void);
+@@ -900,6 +906,7 @@ x1e_s2idle_hw_setup(void)
+ 	x1e_pdc         = (volatile uint32_t *)ml_io_map(X1E_PDC_BASE_PHYS, X1E_PDC_MAP_SIZE);
+ 	x1e_gicr        = (volatile uint8_t *)ml_io_map(X1E_GICR_PHYS, X1E_GICR_SIZE);
+ 	x1e_qtmr        = (volatile uint32_t *)ml_io_map(X1E_QTMR_FRAME0_PHYS, X1E_QTMR_FRAME0_SIZE);
++	x1e_ipcc        = (volatile uint32_t *)ml_io_map(X1E_IPCC_PHYS, X1E_IPCC_SIZE);
+ 	if (x1e_qtmr != NULL) {
+ 		x1e_qtmr_cntfrq = x1e_qtmr[X1E_QTMR_CNTFRQ_W];
+ 		/* 确保初始处于屏蔽停用状态 */
+@@ -1520,7 +1527,8 @@ static uint32_t
+ x1e_take_pending_int(bool *ipi)
+ {
+ 	uint32_t id = (uint32_t)(__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xFFFFFFu);
+-	if (id >= 1020u || (id != X1E_INTID_VTIMER && !x1e_intid_is_ipi(id))) {
++	const bool is_ipcc = (id == X1E_IPCC_INTID && x1e_ipcc != NULL);
++	if (id >= 1020u || (id != X1E_INTID_VTIMER && !x1e_intid_is_ipi(id) && !is_ipcc)) {
+ 		return id;
+ 	}
+ 	id = (uint32_t)(__builtin_arm_rsr64(X1E_ICC_IAR1_EL1) & 0xFFFFFFu);
+@@ -1531,14 +1539,50 @@ x1e_take_pending_int(bool *ipi)
+ 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
+ 		__builtin_arm_isb(ISB_SY);
+ 	}
+-	__builtin_arm_wsr64(X1E_ICC_EOIR1_EL1, id);
+-	__builtin_arm_isb(ISB_SY);
++	/* 电平触发 IPCC SPI 须在排空 RECV_ID 锁存后再写 EOIR1_EL1，防止立刻重入 */
++	if (!(id == X1E_IPCC_INTID && x1e_ipcc != NULL)) {
++		__builtin_arm_wsr64(X1E_ICC_EOIR1_EL1, id);
++		__builtin_arm_isb(ISB_SY);
++	}
+ 	if (x1e_intid_is_ipi(id)) {
+ 		*ipi = true;
+ 	}
+ 	return id;
+ }
+ 
++static uint32_t
++x1e_ipcc_mmio_rd(void *ctx, uint32_t off)
++{
++	volatile uint32_t *base = (volatile uint32_t *)ctx;
++	return base[off >> 2];
++}
++
++static void
++x1e_ipcc_mmio_wr(void *ctx, uint32_t off, uint32_t val)
++{
++	volatile uint32_t *base = (volatile uint32_t *)ctx;
++	base[off >> 2] = val;
++}
++
++/* 静默排空 ADSP/AOP 非唤醒 IPCC 门铃并 EOI；若遇非 MPROC 协议电平卡死则本次睡眠内屏蔽 SPI 229 */
++static void
++x1e_handle_ipcc_irq(uint32_t *consec_zero, uint32_t *total_irqs)
++{
++	if (x1e_ipcc != NULL) {
++		uint32_t cleared = x1e_ipcc_drain_signals(x1e_ipcc_mmio_rd, x1e_ipcc_mmio_wr,
++		    (void *)(uintptr_t)x1e_ipcc);
++		uint64_t delta = cleared ? (uint64_t)cleared : 1ULL;
++		x1e_sleep_last_ipcc += delta;
++		x1e_sleep_total_ipcc += delta;
++		if (x1e_ipcc_should_disarm(cleared, consec_zero, total_irqs)) {
++			x1e_gicd_disarm_wake_spi(X1E_IPCC_INTID);
++			x1e_sleep_ipcc_disarmed++;
++		}
++	}
++	__builtin_arm_wsr64(X1E_ICC_EOIR1_EL1, X1E_IPCC_INTID);
++	__builtin_arm_isb(ISB_SY);
++}
++
+ static void
+ x1e_wait_pwrkey_release(bool *ipi)
+ {
+@@ -1553,7 +1597,10 @@ x1e_wait_pwrkey_release(bool *ipi)
+ 		x1e_timer_in(step);
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+-		(void)x1e_take_pending_int(ipi);
++		uint32_t wid = x1e_take_pending_int(ipi);
++		if (wid == X1E_IPCC_INTID && x1e_ipcc != NULL) {
++			x1e_handle_ipcc_irq(NULL, NULL);
++		}
+ 	}
+ }
+ 
+@@ -1607,6 +1654,8 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 	}
+ 
+ 	x1e_sleep_last_polls = 0ULL;
++	x1e_sleep_last_ipcc = 0ULL;
++	uint32_t ipcc_consec_zero = 0u, ipcc_irqs = 0u;
+ 	for (;;) {
+ 		int cur_lid = x1e_read_tlmm_io(x1e_gpio92);
+ 		if (cur_lid == 0) {
+@@ -1703,6 +1752,8 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 			/* 非电源键 SPMI 事件：本次睡眠屏蔽 SPMI SPI 防误醒风暴 */
+ 			x1e_gicd_disarm_wake_spi(X1E_PDC_INTID_SPMI);
+ 			spmi_irq_live = false;
++		} else if (id == X1E_IPCC_INTID && x1e_ipcc != NULL) {
++			x1e_handle_ipcc_irq(&ipcc_consec_zero, &ipcc_irqs);
+ 		} else if (id < 1020u && !x1e_intid_is_ipi(id)) {
+ 			x1e_sleep_last_irq = id;
+ 			return X1E_WAKE_IRQ;
+@@ -1832,6 +1883,15 @@ x1e_s2idle_enter_native_deep(uint32_t n, int boot, int lid_base,
+ 	uint32_t saved_gicd_en[32] = { 0 };
+ 	uint32_t masked_gicd_regs = x1e_gicd_mask_spis(saved_gicd_en, 32u);
+ 	const uint64_t cnt0 = x1e_cntvct();
++	x1e_sleep_last_ipcc = 0ULL;
++	if (x1e_ipcc != NULL) {
++		uint32_t pre_cleared = x1e_ipcc_drain_signals(x1e_ipcc_mmio_rd, x1e_ipcc_mmio_wr,
++		    (void *)(uintptr_t)x1e_ipcc);
++		if (pre_cleared != 0u) {
++			x1e_sleep_last_ipcc += pre_cleared;
++			x1e_sleep_total_ipcc += pre_cleared;
++		}
++	}
+ 
+ 	x1e_aop_stats_capture(x1e_rpmh_stats, &x1e_aop_entry_snap);
+ 	x1e_smem_capture_snap(x1e_smem, X1E_SMEM_SIZE, cnt0, &x1e_smem_entry_snap);
+@@ -1891,6 +1951,7 @@ x1e_s2idle_enter_native_deep(uint32_t n, int boot, int lid_base,
+ 	const uint64_t deep_limit_ticks = (uint64_t)deep_max_s * frq;
+ 	int reason = X1E_WAKE_NONE;
+ 	uint32_t consec_inline = 0u;
++	uint32_t ipcc_deep_retries = 0u;
+ 	uint32_t last_gic_kept = 0u, last_gic_ctlr = 0u;
+ 	x1e_qtmr_deep_slices = 0u;
+ 
+@@ -1968,6 +2029,16 @@ x1e_s2idle_enter_native_deep(uint32_t n, int boot, int lid_base,
+ 			x1e_pdc_diag_inst.qtmr_irq_wakes++;
+ 			continue;
+ 		}
++		if (x1e_ipcc != NULL && x1e_sys_suspend_hppir == X1E_IPCC_INTID &&
++		    ipcc_deep_retries < X1E_IPCC_MAX_DEEP_RETRIES) {
++			uint32_t cleared = x1e_ipcc_drain_signals(x1e_ipcc_mmio_rd, x1e_ipcc_mmio_wr,
++			    (void *)(uintptr_t)x1e_ipcc);
++			uint64_t delta = cleared ? (uint64_t)cleared : 1ULL;
++			x1e_sleep_last_ipcc += delta;
++			x1e_sleep_total_ipcc += delta;
++			consec_inline = 0u;
++			ipcc_deep_retries++;
++			continue;
++		}
+ 		if (consec_inline >= 2u) {
+ 			printf("[x1e-pd-native] suspend %u: SYSTEM_SUSPEND inline rc=%lld isr=%#llx hppir=%llu, abort loop\n",
+ 			    n, (long long)sres, (unsigned long long)x1e_sys_suspend_isr,
+@@ -2035,10 +2106,11 @@ x1e_s2idle_enter_native_deep(uint32_t n, int boot, int lid_base,
+ 	x1e_sleep_last_ms = ms;
+ 	x1e_sleep_total_ms += ms;
+ 	x1e_sleep_last_reason_val = reason;
+-	printf("[x1e-pd-native] suspend %u woke after %llu.%03llu s (reason=%s slices=%u sres=%lld off=%u gic_kept=%u gic_ctlr=%#x back=%#x/%#x)\n",
++	printf("[x1e-pd-native] suspend %u woke after %llu.%03llu s (reason=%s slices=%u sres=%lld off=%u gic_kept=%u gic_ctlr=%#x back=%#x/%#x ipcc=%llu)\n",
+ 	    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason),
+ 	    x1e_qtmr_deep_slices, (long long)x1e_sys_suspend_result, x1e_sys_suspend_off,
+-	    last_gic_kept, last_gic_ctlr, online_back, off_mask);
++	    last_gic_kept, last_gic_ctlr, online_back, off_mask,
++	    (unsigned long long)x1e_sleep_last_ipcc);
+ 	if (x1e_aop_entry_snap.mapped && x1e_aop_wake_snap.mapped) {
+ 		uint32_t dc0 = x1e_aop_wake_snap.soc[0].count - x1e_aop_entry_snap.soc[0].count;
+ 		uint32_t dc1 = x1e_aop_wake_snap.soc[1].count - x1e_aop_entry_snap.soc[1].count;
+@@ -2396,6 +2468,16 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 			const uint64_t deep_limit_ticks = (uint64_t)deep_max_s * frq;
+ 			x1e_pdc_diag_inst.last_armed_mask |= 4u;
+ 			x1e_qtmr_deep_slices = 0u;
++			x1e_sleep_last_ipcc = 0ULL;
++			uint32_t ipcc_consec_zero = 0u, ipcc_irqs = 0u, ipcc_deep_retries = 0u;
++			if (x1e_ipcc != NULL) {
++				uint32_t pre_cleared = x1e_ipcc_drain_signals(x1e_ipcc_mmio_rd, x1e_ipcc_mmio_wr,
++				    (void *)(uintptr_t)x1e_ipcc);
++				if (pre_cleared != 0u) {
++					x1e_sleep_last_ipcc += pre_cleared;
++					x1e_sleep_total_ipcc += pre_cleared;
++				}
++			}
+ 			for (;;) {
+ 				x1e_gwdt_ping();
+ 				uint64_t now = x1e_cntvct();
+@@ -2443,6 +2525,11 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 					x1e_pdc_diag_inst.qtmr_irq_wakes++;
+ 					/* 若未到 max_s 且仍合盖，下一轮喂狗后立刻再睡 */
+ 					continue;
++				} else if (wid == X1E_IPCC_INTID && x1e_ipcc != NULL &&
++				    ipcc_deep_retries < X1E_IPCC_MAX_DEEP_RETRIES) {
++					x1e_handle_ipcc_irq(&ipcc_consec_zero, &ipcc_irqs);
++					ipcc_deep_retries++;
++					continue;
+ 				} else {
+ 					/* 未知非定时事件早醒：安全退出避免死循环 */
+ 					reason = X1E_WAKE_IRQ;
+@@ -2549,11 +2636,13 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	x1e_sleep_last_reason_val = reason;
+ 
+ 	if (reason == X1E_WAKE_IRQ) {
+-		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (irq=%u, polls=%llu)\n",
+-		    n, ms / 1000ULL, ms % 1000ULL, x1e_sleep_last_irq, x1e_sleep_last_polls);
++		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (irq=%u, polls=%llu, ipcc=%llu)\n",
++		    n, ms / 1000ULL, ms % 1000ULL, x1e_sleep_last_irq, x1e_sleep_last_polls,
++		    (unsigned long long)x1e_sleep_last_ipcc);
+ 	} else {
+-		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (reason=%s, polls=%llu)\n",
+-		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls);
++		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (reason=%s, polls=%llu, ipcc=%llu)\n",
++		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls,
++		    (unsigned long long)x1e_sleep_last_ipcc);
+ 	}
+ 	if (x1e_aop_entry_snap.mapped && x1e_aop_wake_snap.mapped) {
+ 		uint32_t dc0 = x1e_aop_wake_snap.soc[0].count - x1e_aop_entry_snap.soc[0].count;
+@@ -2620,7 +2709,7 @@ x1e_sleep_format(char *buf, size_t len)
+ 		return 0u;
+ 	}
+ 	int n = snprintf(buf, len,
+-	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d psci=%d/%#x feat=%#x st=%#x ok=%llu cl=%llu/%llu ss3=%llu/%llu pd=%u/%llu/%llu/%llu/%llu(%d) err=%llu(%d) cancel=%llu(%s:%s) phase=%u rpmh=%#x/%s(%u/%u) pdc=%u/%#x(%u:%u)",
++	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d psci=%d/%#x feat=%#x st=%#x ok=%llu cl=%llu/%llu ss3=%llu/%llu pd=%u/%llu/%llu/%llu/%llu(%d) err=%llu(%d) cancel=%llu(%s:%s) phase=%u rpmh=%#x/%s(%u/%u) pdc=%u/%#x(%u:%u) ipcc=%d/%llu/%llu/%u",
+ 	    x1e_sleep_enabled() ? 1 : 0,
+ 	    x1e_sleep_count, x1e_sleep_aborts,
+ 	    x1e_s2idle_reason_name(x1e_sleep_last_reason_val), x1e_sleep_last_reason_val,
+@@ -2651,7 +2740,10 @@ x1e_sleep_format(char *buf, size_t len)
+ 	    x1e_rpmh_last_flush.sleep_cmds, x1e_rpmh_last_flush.wake_cmds,
+ 	    os_atomic_load(&x1e_sleep_pdc_mode, relaxed),
+ 	    x1e_pdc_diag_inst.version,
+-	    x1e_pdc_diag_inst.lid_irq_wakes, x1e_pdc_diag_inst.spmi_irq_wakes);
++	    x1e_pdc_diag_inst.lid_irq_wakes, x1e_pdc_diag_inst.spmi_irq_wakes,
++	    (x1e_ipcc != NULL) ? 1 : 0,
++	    (unsigned long long)x1e_sleep_last_ipcc, (unsigned long long)x1e_sleep_total_ipcc,
++	    x1e_sleep_ipcc_disarmed);
+ 	if (n < 0) {
+ 		return 0u;
+ 	}

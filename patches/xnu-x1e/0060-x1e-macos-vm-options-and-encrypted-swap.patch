@@ -1,0 +1,39 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: adopt macOS desktop VM options and encrypted swap
+
+Adapted from yzddmr6/onepluspad-2pro-macos (config-adopt-macos-vm-options-and-encrypted-swap.patch)
+on top of 0049/0050 MASTER.arm64.bcm2837:
+- Switch VM_BASE from iOS options (jetsam, freeze, vps_dynamic_prio, phantom_cache,
+  config_secluded_memory, config_cs_validation_bitmap, config_map_ranges) to macOS
+  desktop VM_BASE with real corecrypto AES-XTS encrypted_swap (ephemeral per-boot
+  256-bit keys, zero SEP dependency).
+- Guard the droidvm/0003 compressor_is_thrashing stub in vm_compressor.c with
+  #if CONFIG_JETSAM to avoid -Wunused-variable once CONFIG_JETSAM=0.
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 3cffbae..a9e2b10 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -89,7 +89,7 @@
+ #  VM_EXTRA =       [ ]
+ #  VM_EXTRA_DEV =   [ ]
+ #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
+-#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim VM_EXTRA ]
+ #  VM_RELEASE =     [ VM_BASE ]
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning VM_EXTRA_DEV ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 91bfbdc..5666b8b 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -2862,7 +2862,9 @@ compressor_needs_to_swap()
+ 	/*
+ 	 * Thrashing detection disabled.
+ 	 */
++#if CONFIG_JETSAM
+ 	bool compressor_is_thrashing = false; /* port: still read after the label below */
++#endif /* CONFIG_JETSAM */
+ #else /* (XNU_TARGET_OS_OSX && __arm64__) */
+ 
+ 	bool compressor_is_thrashing = vm_compressor_is_thrashing();
