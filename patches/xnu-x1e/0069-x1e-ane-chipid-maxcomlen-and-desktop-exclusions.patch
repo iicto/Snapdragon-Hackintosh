@@ -1,0 +1,57 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: fix MAXCOMLEN truncation and expand desktop exclusions in ANE chip-id hook
+
+Incremental hardening on top of 0040-x1e-ane-user-chip-id.patch (ported from k273/0031):
+1. proc_selfname() copies p->p_comm truncated to MAXCOMLEN (16 bytes), so full
+   strcmp() missed >=16-char desktop daemons like CoreServicesUIAgent and
+   NotificationCenter. Switch to char comm[MAXCOMLEN + 1] + strncmp(..., MAXCOMLEN).
+2. Add NotificationCenter, chronod, Spotlight, CoreServicesUIAgent, OSDUIHelper,
+   talagent plus prefix/substring exclusions (Wallpaper*, Neptune*, ScreenSaver*,
+   *Widg*, *ScreenSaver*).
+3. Use acquire atomic load for x1e_ane_chipid_enable while preserving X1E's
+   debug.x1e_ane_chipid sysctl name, X1E_ANE_COMPAT default, and static ADT
+   /arm-io/soc-generation.
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3757,10 +3757,17 @@ x1e_copy_user_ane_chipid(IORegistryEntry * regEntry, const char * name)
+ 		"SystemUIServer",
+ 		"ControlCenter",
+ 		"WallpaperAgent",
++		"NotificationCenter",
++		"chronod",
++		"Spotlight",
+ 		"universalaccessd",
++		"CoreServicesUIAgent",
++		"OSDUIHelper",
++		"talagent",
+ 	};
+ 
+-	if (!x1e_ane_chipid_enable || !regEntry || !name || strcmp(name, "chip-id") != 0) {
++	if (!__atomic_load_n(&x1e_ane_chipid_enable, __ATOMIC_ACQUIRE) ||
++	    !regEntry || !name || strcmp(name, "chip-id") != 0) {
+ 		return NULL;
+ 	}
+ 	if (current_task() == kernel_task) {
+@@ -3783,10 +3790,18 @@ x1e_copy_user_ane_chipid(IORegistryEntry * regEntry, const char * name)
+ 		return NULL;
+ 	}
+ 
+-	char comm[64] = {0};
++	/* proc_selfname() copies p->p_comm, which XNU truncates to MAXCOMLEN (16). */
++	char comm[MAXCOMLEN + 1] = {0};
+ 	proc_selfname(comm, sizeof(comm));
++	if (strncmp(comm, "Wallpaper", 9) == 0 ||
++	    strncmp(comm, "Neptune", 7) == 0 ||
++	    strncmp(comm, "ScreenSaver", 11) == 0 ||
++	    strnstr(comm, "Widg", sizeof(comm)) != NULL ||
++	    strnstr(comm, "ScreenSaver", sizeof(comm)) != NULL) {
++		return NULL;
++	}
+ 	for (size_t i = 0; i < sizeof(desktopCoreProcs) / sizeof(desktopCoreProcs[0]); ++i) {
+-		if (strcmp(comm, desktopCoreProcs[i]) == 0) {
++		if (strncmp(comm, desktopCoreProcs[i], MAXCOMLEN) == 0) {
+ 			return NULL;
+ 		}
+ 	}

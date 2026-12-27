@@ -1,0 +1,27 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: prevent unsigned underflow in ml_get_booter_memory_size
+
+Port k273/0029: when a loader passes usable bytes in BootArgs->memSizeActual
+that are smaller than BootArgs->memSize (e.g., excluded-range spans), subtracting
+memSize wraps unsigned and corrupts VM_KERN_COUNT_BOOT_STOLEN / wired totals in
+mach_memory_info (zprint). Clamp to 0 when memSizeActual != 0 && size < memSize.
+
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1274,6 +1274,15 @@ ml_get_booter_memory_size(void)
+ #if CONFIG_SPTM
+ 	size -= memSize;
+ #else
++	/*
++	 * The booter's memory is what DRAM has beyond the kernel's span. A loader that hands the kernel one span
++	 * with ranges it must not use (/chosen/darwinboot-memory-excluded) puts the usable bytes of the span in
++	 * memSizeActual, which is then smaller than memSize: the booter keeps nothing of the span, and the
++	 * difference would wrap and be subtracted from the wired total of mach_memory_info (zprint).
++	 */
++	if (BootArgs->memSizeActual != 0 && size < BootArgs->memSize) {
++		return 0;
++	}
+ 	size -= BootArgs->memSize;
+ #endif /* CONFIG_SPTM */
+ 

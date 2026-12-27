@@ -1,0 +1,55 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: add dsb sy barrier on WC/non-cacheable early return and tail in caches.c
+
+On Qualcomm Oryon (X1E80100), Write-Combining (VM_WIMG_WCOMB) and Device/IO
+mappings buffer stores in the core's write-combining merge buffer. Patch 0025
+short-circuits cache-line clean/invalidate loops for non-cacheable pages, but
+omitted a full-system DSB SY barrier before returning.
+
+Port the 5 targeted DSB SY barriers in dcache_incoherent_io_flush64() and
+dcache_incoherent_io_store64() from k273/0013 so WC stores are drained to PoC
+before non-coherent DMA consumers observe them. Deliberately excludes proc_reg.h
+(SCTLR_DSSBS_DEFAULT stays EL0-only and Inner Shareable remains gated for Wave 3C).
+
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -180,6 +180,7 @@ dcache_incoherent_io_flush64(
+ 		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
+ 			vm_size_t first_chunk = PAGE_SIZE - (paddr & PAGE_MASK);
+ 			if (size <= first_chunk) {
++				__builtin_arm_dsb(DSB_SY); /* Drain Oryon WC merge buffer to PoC */
+ 				return;
+ 			}
+ 			bool all_noncacheable = true;
+@@ -200,6 +201,7 @@ dcache_incoherent_io_flush64(
+ 				rem -= step;
+ 			}
+ 			if (all_noncacheable) {
++				__builtin_arm_dsb(DSB_SY); /* Drain Oryon WC merge buffer to PoC */
+ 				return;
+ 			}
+ 		}
+@@ -246,6 +248,7 @@ dcache_incoherent_io_flush64(
+ 		}
+ 	}
+ 
++	__builtin_arm_dsb(DSB_SY); /* Full-system PoC ordering after cache maintenance */
+ 	return;
+ }
+ 
+@@ -261,6 +264,7 @@ dcache_incoherent_io_store64(
+ 	if (isphysmem(paddr)) {
+ 		unsigned int wimg_bits = pmap_cache_attributes((ppnum_t) (paddr >> PAGE_SHIFT));
+ 		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
++			__builtin_arm_dsb(DSB_SY); /* Drain Oryon WC merge buffer to PoC */
+ 			return;
+ 		}
+ 	}
+@@ -304,5 +308,6 @@ dcache_incoherent_io_store64(
+ 		}
+ 	}
+ 
++	__builtin_arm_dsb(DSB_SY); /* Full-system PoC ordering after cache maintenance */
+ 	return;
+ }

@@ -258,6 +258,77 @@ test_launchd_boot_gate(void)
 	assert(x1e_psci_boot_mode_for_stage(99, true) == X1E_IDLE_MODE_WFI);
 }
 
+static void
+test_quick_return_and_residency_gate(void)
+{
+	/* 19.2 MHz and 0-Hz fallback tick conversion */
+	assert(x1e_psci_us_to_cnt_ticks(10U, 19200000ULL) == 192ULL);
+	assert(x1e_psci_us_to_cnt_ticks(10U, 0ULL) == 192ULL);
+	assert(x1e_psci_us_to_cnt_ticks(600U, 19200000ULL) == 11520ULL);
+	assert(x1e_psci_us_to_cnt_ticks(2500U, 19200000ULL) == 48000ULL);
+	assert(x1e_psci_us_to_cnt_ticks(9000U, 19200000ULL) == 172800ULL);
+
+	const uint64_t quick_cnt = x1e_psci_us_to_cnt_ticks(X1E_PSCI_QUICK_RETURN_US, 19200000ULL);
+	const uint64_t res_cnt = x1e_psci_us_to_cnt_ticks(X1E_PSCI_DEFAULT_CLUSTER_US, 19200000ULL);
+	uint32_t streak = 0U;
+	uint8_t dis_mask = 0U;
+	bool should_wfi = false;
+	bool newly_dis = false;
+
+	/* Pending IRQ exempts quick return from incrementing streak or triggering WFI */
+	assert(!x1e_psci_eval_quick_return(10ULL, quick_cnt, res_cnt, true, true,
+	    &streak, &dis_mask, X1E_PSCI_TIER_CLUSTER, &should_wfi, &newly_dis));
+	assert(streak == 0U && dis_mask == 0U && !should_wfi && !newly_dis);
+
+	/* 63 quick returns with ISR==0 trigger immediate WFI fallback but do not disable tier yet */
+	for (uint32_t i = 0; i < 63U; i++) {
+		assert(x1e_psci_eval_quick_return(quick_cnt - 1ULL, quick_cnt, res_cnt, false, true,
+		    &streak, &dis_mask, X1E_PSCI_TIER_CLUSTER, &should_wfi, &newly_dis));
+		assert(should_wfi && !newly_dis && dis_mask == 0U);
+	}
+	assert(streak == 63U);
+
+	/* quick_cnt <= slept < res_cnt MUST NOT reset streak (anti-jitter residency gate) */
+	assert(!x1e_psci_eval_quick_return(res_cnt - 1ULL, quick_cnt, res_cnt, false, true,
+	    &streak, &dis_mask, X1E_PSCI_TIER_CLUSTER, &should_wfi, &newly_dis));
+	assert(streak == 63U && !should_wfi && dis_mask == 0U);
+
+	/* 64th quick return disables cluster tier on this CPU */
+	assert(x1e_psci_eval_quick_return(0ULL, quick_cnt, res_cnt, false, true,
+	    &streak, &dis_mask, X1E_PSCI_TIER_CLUSTER, &should_wfi, &newly_dis));
+	assert(streak == 64U && should_wfi && newly_dis);
+	assert(dis_mask == X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CLUSTER));
+
+	/* quick_wfi_en == false suppresses WFI request while still tracking streak */
+	uint32_t s2 = 0U;
+	uint8_t d2 = 0U;
+	assert(x1e_psci_eval_quick_return(5ULL, quick_cnt, res_cnt, false, false,
+	    &s2, &d2, X1E_PSCI_TIER_CORE, &should_wfi, &newly_dis));
+	assert(s2 == 1U && !should_wfi);
+
+	/* slept >= res_cnt resets streak */
+	assert(!x1e_psci_eval_quick_return(res_cnt, quick_cnt, res_cnt, false, true,
+	    &s2, &d2, X1E_PSCI_TIER_CORE, &should_wfi, &newly_dis));
+	assert(s2 == 0U && !should_wfi);
+
+	/* Verify progressive tier demotion in x1e_psci_decide: domain -> cluster -> core -> WFI */
+	auto in = make_base_in();
+	in.mode = X1E_IDLE_MODE_OSI_DOMAIN;
+	in.osi_active = true;
+	in.cluster_all_idle = true;
+	in.domain_all_idle = true;
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_DOMAIN);
+
+	in.tier_disabled_mask = X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_DOMAIN);
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_CLUSTER);
+
+	in.tier_disabled_mask |= X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CLUSTER);
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_CORE);
+
+	in.tier_disabled_mask |= X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE);
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_WFI);
+}
+
 int
 main(void)
 {
@@ -268,6 +339,7 @@ main(void)
 	test_circuit_breaker_and_osi_denied();
 	test_version_validation();
 	test_launchd_boot_gate();
+	test_quick_return_and_residency_gate();
 	printf("test_psci_idle_policy: all assertions passed\n");
 	return 0;
 }

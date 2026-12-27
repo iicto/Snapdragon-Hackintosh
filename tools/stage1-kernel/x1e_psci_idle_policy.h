@@ -58,6 +58,15 @@ extern "C" {
 #define X1E_PSCI_DEFAULT_DOMAIN_US     9000U       /* DT domain-sleep-0 min-residency-us */
 #define X1E_PSCI_MAX_MIN_US            100000U
 #define X1E_PSCI_MAX_CONSEC_ERRS       3U
+#define X1E_PSCI_DEFAULT_CNTFRQ_HZ     19200000ULL /* X1E80100 architected timer frequency */
+#define X1E_PSCI_QUICK_RETURN_US       10U         /* <10 us SMC return with ISR==0 triggers quick-return guard */
+#define X1E_PSCI_MAX_QUICK_STREAK      64U         /* Disable tier for this CPU after 64 quick returns */
+
+#define X1E_PSCI_TIER_CORE             0U
+#define X1E_PSCI_TIER_CLUSTER          1U
+#define X1E_PSCI_TIER_DOMAIN           2U
+#define X1E_PSCI_TIER_COUNT            3U
+#define X1E_PSCI_TIER_MASK(t)          ((uint8_t)(1U << (t)))
 
 /* debug.x1e_cpu_idle_psci operating modes. */
 typedef enum {
@@ -99,6 +108,7 @@ typedef struct {
 	uint32_t core_param;
 	uint32_t cluster_param;
 	uint32_t domain_param;
+	uint8_t  tier_disabled_mask; /* Per-CPU bitmask of X1E_PSCI_TIER_MASK(tier) disabled by quick-return guard */
 } x1e_psci_decision_in_t;
 
 typedef struct {
@@ -192,6 +202,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 
 	if (in->mode == X1E_IDLE_MODE_OSI_DOMAIN) {
 		if (in->osi_active &&
+		    (in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_DOMAIN)) == 0U &&
 		    in->domain_all_idle &&
 		    in->domain_rem_ticks >= in->min_domain_ticks &&
 		    x1e_psci_param_is_safe_retention(in->domain_param)) {
@@ -204,6 +215,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 
 	if (in->mode == X1E_IDLE_MODE_OSI_CLUSTER || in->mode == X1E_IDLE_MODE_OSI_DOMAIN) {
 		if (in->osi_active &&
+		    (in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CLUSTER)) == 0U &&
 		    in->cluster_all_idle &&
 		    in->cluster_rem_ticks >= in->min_cluster_ticks &&
 		    x1e_psci_param_is_safe_retention(in->cluster_param)) {
@@ -211,7 +223,8 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 			out.power_state = in->cluster_param;
 			return out;
 		}
-		if (in->rem_ticks >= in->min_core_ticks) {
+		if ((in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE)) == 0U &&
+		    in->rem_ticks >= in->min_core_ticks) {
 			out.action = X1E_IDLE_ACT_CORE;
 			out.power_state = in->core_param;
 		}
@@ -219,7 +232,8 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 	}
 
 	if (in->mode == X1E_IDLE_MODE_CORE) {
-		if (in->rem_ticks >= in->min_core_ticks) {
+		if ((in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE)) == 0U &&
+		    in->rem_ticks >= in->min_core_ticks) {
 			out.action = X1E_IDLE_ACT_CORE;
 			out.power_state = in->core_param;
 		}
@@ -285,6 +299,59 @@ x1e_psci_version_supports_idle(int32_t psci_ver_raw, int32_t cpu_suspend_feat)
 		return false;
 	}
 	return cpu_suspend_feat >= 0;
+}
+
+static inline uint64_t
+x1e_psci_us_to_cnt_ticks(uint32_t us, uint64_t cntfrq_hz)
+{
+	uint64_t freq = (cntfrq_hz != 0ULL) ? cntfrq_hz : X1E_PSCI_DEFAULT_CNTFRQ_HZ;
+	return ((uint64_t)us * freq) / 1000000ULL;
+}
+
+/*
+ * Evaluate a successful PSCI CPU_SUSPEND return against the quick-return and
+ * target-residency gate (ported from k273/0015):
+ * - If slept_cnt < quick_cnt with no pending IRQ/FIQ/SError, increment *streak,
+ *   disable this tier on the current CPU once streak reaches 64, and request an
+ *   immediate WFI fallback when quick_wfi_en is set so the core does not spin.
+ * - Otherwise, reset *streak ONLY when slept_cnt >= target_residency_cnt so
+ *   intermittent short sleeps cannot continually reset a broken tier's counter.
+ * Returns true iff this return was classified as a quick return.
+ */
+static inline bool
+x1e_psci_eval_quick_return(uint64_t slept_cnt, uint64_t quick_cnt,
+    uint64_t target_residency_cnt, bool irq_pending, bool quick_wfi_en,
+    uint32_t *streak, uint8_t *disabled_mask, uint8_t tier,
+    bool *should_wfi, bool *newly_disabled)
+{
+	if (should_wfi) {
+		*should_wfi = false;
+	}
+	if (newly_disabled) {
+		*newly_disabled = false;
+	}
+	if (slept_cnt < quick_cnt && !irq_pending) {
+		if (streak) {
+			uint32_t s = ++(*streak);
+			if (s >= X1E_PSCI_MAX_QUICK_STREAK && disabled_mask && tier < X1E_PSCI_TIER_COUNT) {
+				uint8_t bit = X1E_PSCI_TIER_MASK(tier);
+				if ((*disabled_mask & bit) == 0U) {
+					*disabled_mask |= bit;
+					if (newly_disabled) {
+						*newly_disabled = true;
+					}
+				}
+			}
+		}
+		if (should_wfi) {
+			*should_wfi = quick_wfi_en;
+		}
+		return true;
+	}
+	if (streak && slept_cnt >= target_residency_cnt) {
+		*streak = 0U;
+	}
+	return false;
 }
 
 #ifdef __cplusplus

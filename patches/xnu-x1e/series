@@ -61,3 +61,10 @@
 0061-x1e-vm-swap-budget-and-kva-bounded-compressor.patch
 0062-x1e-vm-4k-free-page-and-compressor-reserve-parity.patch
 0063-x1e-s2idle-drain-ipcc-doorbell.patch
+0064-x1e-psci-cpuidle-quick-return-wfi.patch
+0065-x1e-arm64-caches-wc-dsb-sy.patch
+0066-x1e-sandbox-allow-hw-pagesize-read.patch
+0067-x1e-arm64-el0-mrs-timebase-emul.patch
+0068-x1e-vm-memwired-booter-size-accounting.patch
+0069-x1e-ane-chipid-maxcomlen-and-desktop-exclusions.patch
+0070-x1e-cs-native4k-parallel-prehash.patch

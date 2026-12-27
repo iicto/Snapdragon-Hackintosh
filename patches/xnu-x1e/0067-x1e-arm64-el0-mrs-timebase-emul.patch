@@ -1,0 +1,54 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: emulate trapped EL0 MRS timer reads with scaled mach_absolute_time
+
+When the 19.2 MHz architected counter is scaled to Darwin's 24 MHz timebase
+(ml_timebase_scale_num != ml_timebase_scale_den), direct EL0 reads of
+CNTPCT_EL0 / CNTVCT_EL0 / CNTPCTSS_EL0 / CNTVCTSS_EL0 trap into handle_msr_trap().
+Emulate these four read-only MRS instructions with scaled mach_absolute_time()
+when x1e-el0-mrs-emul=1 (default) instead of terminating the thread with SIGILL.
+
+Deliberately excludes SM8750 AMP E-core scheduling (processor.c) and status.c
+SSBS toggle (already handled by 0032).
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3014,14 +3014,17 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ }
+ 
+ 
+-__attribute__((noreturn))
++extern uint32_t ml_timebase_scale_num;
++extern uint32_t ml_timebase_scale_den;
++static TUNABLE(bool, x1e_el0_mrs_emul, "x1e-el0-mrs-emul", true);
++
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ {
+ 	exception_type_t exception = EXC_BAD_INSTRUCTION;
+ 	mach_exception_data_type_t codes[2] = {EXC_ARM_UNDEFINED};
+ 	mach_msg_type_number_t numcodes = 2;
+-	uint32_t instr;
++	uint32_t instr = 0;
+ 
+ 	if (!is_saved_state64(state)) {
+ 		panic_with_thread_kernel_state("MSR/MRS trap from 32-bit mode", state);
+@@ -3031,7 +3034,17 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ 		panic("MSR/MRS trap from kernel mode");
+ 	}
+ 
+-	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++	if (COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr)) == 0 &&
++	    x1e_el0_mrs_emul && ml_timebase_scale_num != ml_timebase_scale_den) {
++		uint32_t masked = instr & 0xFFFFFFE0u;
++		/* Emulate trapped EL0 MRS Xt, CNTPCT_EL0 / CNTVCT_EL0 / CNTPCTSS_EL0 / CNTVCTSS_EL0. */
++		if (masked == 0xD53BE020u || masked == 0xD53BE040u ||
++		    masked == 0xD53BE0A0u || masked == 0xD53BE0C0u) {
++			virt_compat_set_xreg(saved_state64(state), instr & 0x1Fu, mach_absolute_time(), false);
++			add_saved_state_pc(state, 4);
++			return;
++		}
++	}
+ 	codes[1] = instr;
+ 
+ 	exception_triage(exception, codes, numcodes);

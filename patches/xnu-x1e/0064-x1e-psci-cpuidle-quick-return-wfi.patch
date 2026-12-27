@@ -1,0 +1,564 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: runtime PSCI cpuidle quick-return WFI fallback, residency gate, and OSI_DENIED guard
+
+Port k273/0015 into both X1E80100 runtime PSCI idle paths (0048 x1e_cpu_idle_wait
+and 0045 x1e_cpuidle_wait) while preserving X1E's EARLY_BOOT OSI reuse and 19.2 MHz
+architected counter baseline:
+1. Measure actual SMC residency via raw CNTVCT_EL0 and CNTFRQ_EL0 (19.2 MHz fallback).
+2. On rc==0 with slept < 10 us and ISR_EL1==0, immediately execute DSB SY + WFI when
+   x1e-cpu-idle-quick-wfi=1 (default) to prevent idle SMC spin loops, count quick
+   returns per-CPU/per-tier, and disable the misbehaving tier for that CPU after 64
+   hits with automatic demotion (domain -> cluster -> core -> WFI).
+3. Reset the quick-return streak ONLY when slept >= target_residency_cnt.
+4. On OSI_DENIED with ISR_EL1==0, fall back to DSB SY + WFI instead of returning dry.
+
+diff --git a/osfmk/arm64/x1e_psci_idle_policy.h b/osfmk/arm64/x1e_psci_idle_policy.h
+--- a/osfmk/arm64/x1e_psci_idle_policy.h
++++ b/osfmk/arm64/x1e_psci_idle_policy.h
+@@ -56,6 +56,15 @@ extern "C" {
+ #define X1E_PSCI_DEFAULT_DOMAIN_US     9000U       /* DT domain-sleep-0 min-residency-us */
+ #define X1E_PSCI_MAX_MIN_US            100000U
+ #define X1E_PSCI_MAX_CONSEC_ERRS       3U
++#define X1E_PSCI_DEFAULT_CNTFRQ_HZ     19200000ULL /* X1E80100 architected timer frequency */
++#define X1E_PSCI_QUICK_RETURN_US       10U         /* <10 us SMC return with ISR==0 triggers quick-return guard */
++#define X1E_PSCI_MAX_QUICK_STREAK      64U         /* Disable tier for this CPU after 64 quick returns */
++
++#define X1E_PSCI_TIER_CORE             0U
++#define X1E_PSCI_TIER_CLUSTER          1U
++#define X1E_PSCI_TIER_DOMAIN           2U
++#define X1E_PSCI_TIER_COUNT            3U
++#define X1E_PSCI_TIER_MASK(t)          ((uint8_t)(1U << (t)))
+ 
+ /* debug.x1e_cpu_idle_psci operating modes. */
+ typedef enum {
+@@ -98,6 +107,7 @@ typedef struct {
+ 	uint32_t core_param;
+ 	uint32_t cluster_param;
+ 	uint32_t domain_param;
++	uint8_t  tier_disabled_mask; /* Per-CPU bitmask of X1E_PSCI_TIER_MASK(tier) disabled by quick-return guard */
+ } x1e_psci_decision_in_t;
+ 
+ typedef struct {
+@@ -191,6 +201,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 
+ 	if (in->mode == X1E_IDLE_MODE_OSI_DOMAIN) {
+ 		if (in->osi_active &&
++		    (in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_DOMAIN)) == 0U &&
+ 		    in->domain_all_idle &&
+ 		    in->domain_rem_ticks >= in->min_domain_ticks &&
+ 		    x1e_psci_param_is_safe_retention(in->domain_param)) {
+@@ -203,6 +214,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 
+ 	if (in->mode == X1E_IDLE_MODE_OSI_CLUSTER || in->mode == X1E_IDLE_MODE_OSI_DOMAIN) {
+ 		if (in->osi_active &&
++		    (in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CLUSTER)) == 0U &&
+ 		    in->cluster_all_idle &&
+ 		    in->cluster_rem_ticks >= in->min_cluster_ticks &&
+ 		    x1e_psci_param_is_safe_retention(in->cluster_param)) {
+@@ -210,7 +222,8 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 			out.power_state = in->cluster_param;
+ 			return out;
+ 		}
+-		if (in->rem_ticks >= in->min_core_ticks) {
++		if ((in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE)) == 0U &&
++		    in->rem_ticks >= in->min_core_ticks) {
+ 			out.action = X1E_IDLE_ACT_CORE;
+ 			out.power_state = in->core_param;
+ 		}
+@@ -218,7 +231,8 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 	}
+ 
+ 	if (in->mode == X1E_IDLE_MODE_CORE) {
+-		if (in->rem_ticks >= in->min_core_ticks) {
++		if ((in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE)) == 0U &&
++		    in->rem_ticks >= in->min_core_ticks) {
+ 			out.action = X1E_IDLE_ACT_CORE;
+ 			out.power_state = in->core_param;
+ 		}
+@@ -286,6 +300,59 @@ x1e_psci_version_supports_idle(int32_t psci_ver_raw, int32_t cpu_suspend_feat)
+ 	return cpu_suspend_feat >= 0;
+ }
+ 
++static inline uint64_t
++x1e_psci_us_to_cnt_ticks(uint32_t us, uint64_t cntfrq_hz)
++{
++	uint64_t freq = (cntfrq_hz != 0ULL) ? cntfrq_hz : X1E_PSCI_DEFAULT_CNTFRQ_HZ;
++	return ((uint64_t)us * freq) / 1000000ULL;
++}
++
++/*
++ * Evaluate a successful PSCI CPU_SUSPEND return against the quick-return and
++ * target-residency gate (ported from k273/0015):
++ * - If slept_cnt < quick_cnt with no pending IRQ/FIQ/SError, increment *streak,
++ *   disable this tier on the current CPU once streak reaches 64, and request an
++ *   immediate WFI fallback when quick_wfi_en is set so the core does not spin.
++ * - Otherwise, reset *streak ONLY when slept_cnt >= target_residency_cnt so
++ *   intermittent short sleeps cannot continually reset a broken tier's counter.
++ * Returns true iff this return was classified as a quick return.
++ */
++static inline bool
++x1e_psci_eval_quick_return(uint64_t slept_cnt, uint64_t quick_cnt,
++    uint64_t target_residency_cnt, bool irq_pending, bool quick_wfi_en,
++    uint32_t *streak, uint8_t *disabled_mask, uint8_t tier,
++    bool *should_wfi, bool *newly_disabled)
++{
++	if (should_wfi) {
++		*should_wfi = false;
++	}
++	if (newly_disabled) {
++		*newly_disabled = false;
++	}
++	if (slept_cnt < quick_cnt && !irq_pending) {
++		if (streak) {
++			uint32_t s = ++(*streak);
++			if (s >= X1E_PSCI_MAX_QUICK_STREAK && disabled_mask && tier < X1E_PSCI_TIER_COUNT) {
++				uint8_t bit = X1E_PSCI_TIER_MASK(tier);
++				if ((*disabled_mask & bit) == 0U) {
++					*disabled_mask |= bit;
++					if (newly_disabled) {
++						*newly_disabled = true;
++					}
++				}
++			}
++		}
++		if (should_wfi) {
++			*should_wfi = quick_wfi_en;
++		}
++		return true;
++	}
++	if (streak && slept_cnt >= target_residency_cnt) {
++		*streak = 0U;
++	}
++	return false;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -294,6 +294,11 @@ typedef struct __attribute__((aligned(64))) {
+ 	uint64_t wfi_ticks;
+ 	uint64_t irq_skips;
+ 	uint64_t psci_errs;
++	uint64_t quick_returns;
++	uint64_t quick_wfi_fallbacks;
++	uint64_t osi_denied_wfi;
++	uint32_t quick_streak[X1E_PSCI_TIER_COUNT];
++	uint8_t  tier_disabled_mask;
+ } x1e_idle_cpu_stats_t;
+ 
+ static x1e_idle_cpu_stats_t x1e_idle_stats[MAX_CPUS];
+@@ -319,6 +324,12 @@ static _Atomic uint32_t x1e_idle_cluster_us = X1E_PSCI_DEFAULT_CLUSTER_US;
+ static _Atomic uint64_t x1e_idle_cluster_ticks = 0ULL;
+ static _Atomic uint32_t x1e_idle_domain_us = X1E_PSCI_DEFAULT_DOMAIN_US;
+ static _Atomic uint64_t x1e_idle_domain_ticks = 0ULL;
++static _Atomic uint32_t x1e_idle_quick_wfi = 1U;
++static _Atomic uint64_t x1e_idle_cntfrq = X1E_PSCI_DEFAULT_CNTFRQ_HZ;
++static _Atomic uint64_t x1e_idle_quick_cnt = 192ULL;
++static _Atomic uint64_t x1e_idle_core_res_cnt = 11520ULL;
++static _Atomic uint64_t x1e_idle_cluster_res_cnt = 48000ULL;
++static _Atomic uint64_t x1e_idle_domain_res_cnt = 172800ULL;
+ static _Atomic uint32_t x1e_idle_core_param = X1E_PSCI_DEFAULT_CORE_PARAM;
+ static _Atomic uint32_t x1e_idle_cluster_param = X1E_PSCI_DEFAULT_CLUSTER_PARAM;
+ static _Atomic uint32_t x1e_idle_domain_param = X1E_PSCI_DEFAULT_DOMAIN_PARAM;
+@@ -564,6 +575,7 @@ x1e_cpu_idle_wait(cpu_data_t *cdp, uint64_t before)
+ 		.core_param        = os_atomic_load(&x1e_idle_core_param, relaxed),
+ 		.cluster_param     = os_atomic_load(&x1e_idle_cluster_param, relaxed),
+ 		.domain_param      = os_atomic_load(&x1e_idle_domain_param, relaxed),
++		.tier_disabled_mask = (st != NULL) ? st->tier_disabled_mask : 0U,
+ 	};
+ 
+ 	x1e_psci_decision_t dec = x1e_psci_decide(&in);
+@@ -601,34 +613,78 @@ x1e_cpu_idle_wait(cpu_data_t *cdp, uint64_t before)
+ 		bool is_cluster = (dec.action == X1E_IDLE_ACT_CLUSTER);
+ 		bool is_domain = (dec.action == X1E_IDLE_ACT_DOMAIN);
+ 		bool is_coord = (is_cluster || is_domain);
++		uint8_t tier = is_domain ? X1E_PSCI_TIER_DOMAIN :
++		    (is_cluster ? X1E_PSCI_TIER_CLUSTER : X1E_PSCI_TIER_CORE);
++		uint64_t called_cnt = __builtin_arm_rsr64("CNTVCT_EL0");
+ 		int32_t rc = x1e_psci_smc4(X1E_PSCI_FN_CPU_SUSPEND_64,
+ 		    (uint64_t)dec.power_state, 0ULL, 0ULL);
+-		uint64_t dt = mach_absolute_time() - before;
++		uint64_t slept_cnt = __builtin_arm_rsr64("CNTVCT_EL0") - called_cnt;
++		uint64_t now_abs = mach_absolute_time();
++		uint64_t dt = now_abs - before;
+ 		os_atomic_store(&x1e_idle_last_rc, rc, relaxed);
+ 		x1e_psci_result_class_t res = x1e_psci_classify_result(is_coord, rc, NULL, NULL);
+ 		if (res == X1E_PSCI_RES_OK) {
+ 			if (os_atomic_load(&x1e_idle_consec_errs, relaxed) != 0U) {
+ 				os_atomic_store(&x1e_idle_consec_errs, 0U, relaxed);
+ 			}
+-			if (st != NULL) {
+-				st->psci_entries++;
+-				st->psci_ticks += dt;
+-				if (is_domain) {
+-					st->domain_entries++;
+-					st->domain_ticks += dt;
+-				} else if (is_cluster) {
+-					st->cluster_entries++;
+-					st->cluster_ticks += dt;
++			uint64_t res_cnt = is_domain ? os_atomic_load(&x1e_idle_domain_res_cnt, relaxed) :
++			    (is_cluster ? os_atomic_load(&x1e_idle_cluster_res_cnt, relaxed) :
++			    os_atomic_load(&x1e_idle_core_res_cnt, relaxed));
++			uint64_t quick_cnt = os_atomic_load(&x1e_idle_quick_cnt, relaxed);
++			bool quick_wfi_en = os_atomic_load(&x1e_idle_quick_wfi, relaxed) != 0U;
++			bool post_irq = (__builtin_arm_rsr64("ISR_EL1") & 0x1C0ULL) != 0ULL;
++			bool do_wfi = false;
++			bool newly_dis = false;
++			bool is_quick = x1e_psci_eval_quick_return(slept_cnt, quick_cnt, res_cnt,
++			    post_irq, quick_wfi_en,
++			    (st != NULL) ? &st->quick_streak[tier] : NULL,
++			    (st != NULL) ? &st->tier_disabled_mask : NULL,
++			    tier, &do_wfi, &newly_dis);
++			if (is_quick) {
++				if (st != NULL) {
++					st->quick_returns++;
++				}
++				if (do_wfi) {
++					__builtin_arm_dsb(DSB_SY);
++					__builtin_arm_wfi();
++					if (st != NULL) {
++						st->quick_wfi_fallbacks++;
++						st->wfi_entries++;
++						st->wfi_ticks += (mach_absolute_time() - before);
++					}
++				} else if (st != NULL) {
++					st->psci_entries++;
++					st->psci_ticks += dt;
++				}
++			} else if (st != NULL) {
++				st->psci_entries++;
++				st->psci_ticks += dt;
++				if (is_domain) {
++					st->domain_entries++;
++					st->domain_ticks += dt;
++				} else if (is_cluster) {
++					st->cluster_entries++;
++					st->cluster_ticks += dt;
+ 				}
+ 			}
+ 		} else if (res == X1E_PSCI_RES_OSI_DENIED) {
+ 			if (st != NULL) {
+ 				if (is_domain) {
+ 					st->domain_denied++;
+ 				} else {
+ 					st->cluster_denied++;
+ 				}
+ 			}
++			if ((__builtin_arm_rsr64("ISR_EL1") & 0x1C0ULL) == 0ULL &&
++			    os_atomic_load(&x1e_idle_quick_wfi, relaxed) != 0U) {
++				__builtin_arm_dsb(DSB_SY);
++				__builtin_arm_wfi();
++				if (st != NULL) {
++					st->osi_denied_wfi++;
++					st->wfi_entries++;
++					st->wfi_ticks += (mach_absolute_time() - before);
++				}
++			}
+ 		} else {
+ 			if (st != NULL) {
+ 				st->psci_errs++;
+@@ -653,6 +700,8 @@ uint32_t x1e_cpu_idle_get_domain_us(void);
+ int x1e_cpu_idle_set_domain_us(uint32_t us);
+ uint32_t x1e_cpu_idle_get_param(void);
+ int x1e_cpu_idle_set_param(uint32_t param);
++uint32_t x1e_cpu_idle_get_quick_wfi(void);
++int x1e_cpu_idle_set_quick_wfi(uint32_t en);
+ size_t x1e_cpu_idle_format_psci_info(char *buf, size_t len);
+ size_t x1e_cpu_idle_format_stats(char *buf, size_t len);
+ size_t x1e_soc_sleep_stats_format(char *buf, size_t len);
+@@ -731,6 +780,12 @@ x1e_cpu_idle_set_mode(int new_mode)
+ 
+ 	os_atomic_store(&x1e_idle_consec_errs, 0U, relaxed);
+ 	os_atomic_store(&x1e_idle_circuit_tripped, 0, release);
++	for (unsigned int i = 0; i < MAX_CPUS; i++) {
++		for (unsigned int t = 0; t < X1E_PSCI_TIER_COUNT; t++) {
++			x1e_idle_stats[i].quick_streak[t] = 0U;
++		}
++		x1e_idle_stats[i].tier_disabled_mask = 0U;
++	}
+ 	os_atomic_store(&x1e_idle_mode, new_mode, release);
+ 	return 0;
+ }
+@@ -749,6 +806,8 @@ x1e_cpu_idle_set_min_us(uint32_t us)
+ 	nanoseconds_to_absolutetime((uint64_t)us * 1000ULL, &ticks);
+ 	os_atomic_store(&x1e_idle_min_us, us, relaxed);
+ 	os_atomic_store(&x1e_idle_min_ticks, ticks, release);
++	os_atomic_store(&x1e_idle_core_res_cnt,
++	    x1e_psci_us_to_cnt_ticks(us, os_atomic_load(&x1e_idle_cntfrq, relaxed)), release);
+ 	return 0;
+ }
+ 
+@@ -767,6 +826,8 @@ x1e_cpu_idle_set_cluster_us(uint32_t us)
+ 	nanoseconds_to_absolutetime((uint64_t)us * 1000ULL, &ticks);
+ 	os_atomic_store(&x1e_idle_cluster_us, us, relaxed);
+ 	os_atomic_store(&x1e_idle_cluster_ticks, ticks, release);
++	os_atomic_store(&x1e_idle_cluster_res_cnt,
++	    x1e_psci_us_to_cnt_ticks(us, os_atomic_load(&x1e_idle_cntfrq, relaxed)), release);
+ 	return 0;
+ }
+ 
+@@ -785,6 +846,8 @@ x1e_cpu_idle_set_domain_us(uint32_t us)
+ 	nanoseconds_to_absolutetime((uint64_t)us * 1000ULL, &ticks);
+ 	os_atomic_store(&x1e_idle_domain_us, us, relaxed);
+ 	os_atomic_store(&x1e_idle_domain_ticks, ticks, release);
++	os_atomic_store(&x1e_idle_domain_res_cnt,
++	    x1e_psci_us_to_cnt_ticks(us, os_atomic_load(&x1e_idle_cntfrq, relaxed)), release);
+ 	return 0;
+ }
+ 
+@@ -803,6 +866,22 @@ x1e_cpu_idle_set_param(uint32_t param)
+ 	return 0;
+ }
+ 
++uint32_t
++x1e_cpu_idle_get_quick_wfi(void)
++{
++	return os_atomic_load(&x1e_idle_quick_wfi, relaxed);
++}
++
++int
++x1e_cpu_idle_set_quick_wfi(uint32_t en)
++{
++	if (en > 1U) {
++		return -1;
++	}
++	os_atomic_store(&x1e_idle_quick_wfi, en, release);
++	return 0;
++}
++
+ size_t
+ x1e_cpu_idle_format_psci_info(char *buf, size_t len)
+ {
+@@ -834,6 +913,8 @@ x1e_cpu_idle_format_stats(char *buf, size_t len)
+ 	uint64_t tot_pe = 0, tot_pt = 0, tot_ce = 0, tot_ct = 0, tot_cd = 0;
+ 	uint64_t tot_de = 0, tot_dt = 0, tot_dd = 0;
+ 	uint64_t tot_we = 0, tot_wt = 0, tot_sk = 0, tot_er = 0;
++	uint64_t tot_qr = 0, tot_qw = 0, tot_odw = 0;
++	uint32_t dis_union = 0U;
+ 	uint64_t cl_pe[X1E_IDLE_CLUSTERS] = {0}, cl_pt[X1E_IDLE_CLUSTERS] = {0};
+ 	uint64_t cl_ce[X1E_IDLE_CLUSTERS] = {0}, cl_we[X1E_IDLE_CLUSTERS] = {0};
+ 	uint64_t cl_wt[X1E_IDLE_CLUSTERS] = {0}, cl_er[X1E_IDLE_CLUSTERS] = {0};
+@@ -853,6 +934,10 @@ x1e_cpu_idle_format_stats(char *buf, size_t len)
+ 		tot_de += de; tot_dt += dt; tot_dd += dd;
+ 		tot_we += we; tot_wt += wt;
+ 		tot_sk += sk; tot_er += er;
++		tot_qr += s->quick_returns;
++		tot_qw += s->quick_wfi_fallbacks;
++		tot_odw += s->osi_denied_wfi;
++		dis_union |= s->tier_disabled_mask;
+ 		if (i < X1E_IDLE_MAX_CLUSTER_CPUS) {
+ 			unsigned int cl = i >> 2;
+ 			cl_pe[cl] += pe; cl_pt[cl] += pt;
+@@ -881,7 +966,7 @@ x1e_cpu_idle_format_stats(char *buf, size_t len)
+ 	return (size_t)scnprintf(buf, len,
+ 	    "mode=%d ready=%d osi=%d tripped=%d core=0x%x clst=0x%x dom=0x%x min_us=%u clst_us=%u dom_us=%u last_rc=%d "
+ 	    "probe(n=%u cpu=%d rc=%d us=%llu param=0x%x) "
+-	    "tot(psci=%llu/%llums clst=%llu/%llums/den=%llu dom=%llu/%llums/den=%llu wfi=%llu/%llums skip=%llu err=%llu psci_pct=%llu.%llu%%) "
++	    "tot(psci=%llu/%llums clst=%llu/%llums/den=%llu dom=%llu/%llums/den=%llu wfi=%llu/%llums skip=%llu err=%llu qret=%llu qwfi=%llu odwfi=%llu tdis=0x%x psci_pct=%llu.%llu%%) "
+ 	    "c0(p=%llu/%llums c=%llu w=%llu/%llums e=%llu) "
+ 	    "c1(p=%llu/%llums c=%llu w=%llu/%llums e=%llu) "
+ 	    "c2(p=%llu/%llums c=%llu w=%llu/%llums e=%llu)",
+@@ -902,7 +987,7 @@ x1e_cpu_idle_format_stats(char *buf, size_t len)
+ 	    tot_ce, ct_ns / 1000000ULL, tot_cd,
+ 	    tot_de, dt_ns / 1000000ULL, tot_dd,
+ 	    tot_we, wt_ns / 1000000ULL,
+-	    tot_sk, tot_er, pct_x10 / 10ULL, pct_x10 % 10ULL,
++	    tot_sk, tot_er, tot_qr, tot_qw, tot_odw, dis_union, pct_x10 / 10ULL, pct_x10 % 10ULL,
+ 	    cl_pe[0], c_pt_ms[0], cl_ce[0], cl_we[0], c_wt_ms[0], cl_er[0],
+ 	    cl_pe[1], c_pt_ms[1], cl_ce[1], cl_we[1], c_wt_ms[1], cl_er[1],
+ 	    cl_pe[2], c_pt_ms[2], cl_ce[2], cl_we[2], c_wt_ms[2], cl_er[2]);
+@@ -2190,6 +2275,18 @@ cpu_machine_idle_init(boolean_t from_boot)
+ 		}
+ 
+ #if defined(BCM2837)
++		{
++			uint64_t cntfrq = __builtin_arm_rsr64("CNTFRQ_EL0");
++			if (cntfrq == 0ULL) {
++				cntfrq = X1E_PSCI_DEFAULT_CNTFRQ_HZ;
++			}
++			os_atomic_store(&x1e_idle_cntfrq, cntfrq, release);
++			os_atomic_store(&x1e_idle_quick_cnt,
++			    x1e_psci_us_to_cnt_ticks(X1E_PSCI_QUICK_RETURN_US, cntfrq), release);
++			uint32_t qwfi = 1U;
++			PE_parse_boot_argn("x1e-cpu-idle-quick-wfi", &qwfi, sizeof(qwfi));
++			os_atomic_store(&x1e_idle_quick_wfi, qwfi ? 1U : 0U, release);
++		}
+ 		uint32_t x1e_min_us = X1E_PSCI_DEFAULT_MIN_US;
+ 		PE_parse_boot_argn("x1e-cpu-idle-min-us", &x1e_min_us, sizeof(x1e_min_us));
+ 		if (x1e_cpu_idle_set_min_us(x1e_min_us) != 0) {
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -220,6 +220,11 @@ static _Atomic uint64_t x1e_cpuidle_cl1_ok = 0ULL;
+ static _Atomic uint64_t x1e_cpuidle_wfi_fb = 0ULL;
+ static _Atomic uint64_t x1e_cpuidle_denied = 0ULL;
+ static _Atomic uint64_t x1e_cpuidle_err = 0ULL;
++static _Atomic uint32_t x1e_cpuidle_quick_wfi = 1u;
++static _Atomic uint64_t x1e_cpuidle_quick_ret = 0ULL;
++static _Atomic uint64_t x1e_cpuidle_quick_wfi_cnt = 0ULL;
++static uint32_t         x1e_cpuidle_quick_streak[X1E_IDLE_MAX_CPUS][3];
++static uint8_t          x1e_cpuidle_tier_dis[X1E_IDLE_MAX_CPUS];
+ static int32_t          x1e_cpuidle_last_rc = 0;
+ static struct x1e_cpuidle_holds x1e_cpuidle_holds_tbl;
+ static SIMPLE_LOCK_DECLARE(x1e_cpuidle_lock, 0);
+@@ -3400,6 +3406,10 @@ x1e_cpuidle_set_level(int level)
+ 	/* 绝不在多核运行态动态调用 PSCI_SET_SUSPEND_MODE；OSI 已在 EARLY_BOOT 单核期一次性就绪 */
+ 	os_atomic_store(&x1e_cpuidle_disarmed, 0u, release);
+ 	os_atomic_store(&x1e_cpuidle_consec_err, 0u, release);
++	for (uint32_t i = 0u; i < X1E_IDLE_MAX_CPUS; i++) {
++		x1e_cpuidle_quick_streak[i][0] = x1e_cpuidle_quick_streak[i][1] = x1e_cpuidle_quick_streak[i][2] = 0u;
++		x1e_cpuidle_tier_dis[i] = 0u;
++	}
+ 	os_atomic_store(&x1e_cpuidle_level, (uint32_t)level, release);
+ 	printf("[x1e-cpuidle] level -> %d (psci=%d osi=%u)\n",
+ 	    level, x1e_psci_supported ? 1 : 0, os_atomic_load(&x1e_cpuidle_osi_on, relaxed));
+@@ -3466,36 +3476,85 @@ x1e_cpuidle_wait(int cpu, uint64_t now_abs, uint64_t rtc_pop)
+ 	uint32_t state = x1e_idle_sanitize_state(
+ 	    x1e_idle_pick_state(level, self_rem_us, cl_last, cl_rem_us, limit_us));
+ 
++	/* Per-CPU quick-return tier demotion: cl1 -> cl0 -> core -> WFI. */
++	uint8_t tdis = x1e_cpuidle_tier_dis[cpu];
++	if (state == X1E_IDLE_STATE_CLUST_1 && (tdis & (1u << 2))) {
++		state = X1E_IDLE_STATE_CLUST_0;
++	}
++	if (state == X1E_IDLE_STATE_CLUST_0 && (tdis & (1u << 1))) {
++		state = X1E_IDLE_STATE_CORE_RET;
++	}
++	if (state == X1E_IDLE_STATE_CORE_RET && (tdis & (1u << 0))) {
++		state = X1E_IDLE_STATE_WFI;
++	}
++
+ 	bool handled = false;
+ 	if (state == X1E_IDLE_STATE_WFI) {
+ 		os_atomic_inc(&x1e_cpuidle_wfi_fb, relaxed);
+ 	} else if (__builtin_arm_rsr64("ISR_EL1") != 0ULL) {
+ 		handled = true;
+ 	} else {
++		uint64_t cntfrq = __builtin_arm_rsr64("CNTFRQ_EL0");
++		if (cntfrq == 0ULL) {
++			cntfrq = 19200000ULL;
++		}
++		const uint64_t quick_cnt = (10ULL * cntfrq) / 1000000ULL;
++		const uint32_t tier = (state == X1E_IDLE_STATE_CLUST_1) ? 2u :
++		    ((state == X1E_IDLE_STATE_CLUST_0) ? 1u : 0u);
++		const uint32_t target_us = (tier == 2u) ? 5000u : ((tier == 1u) ? 2500u : 600u);
++		const uint64_t res_cnt = ((uint64_t)target_us * cntfrq) / 1000000ULL;
++
+ 		__builtin_arm_dsb(DSB_SY);
++		const uint64_t called_cnt = __builtin_arm_rsr64("CNTVCT_EL0");
+ 		int64_t rc = x1e_psci_smc4(X1E_PSCI_CPU_SUSPEND, (uint64_t)state, 0ULL, 0ULL);
++		const uint64_t slept_cnt = __builtin_arm_rsr64("CNTVCT_EL0") - called_cnt;
+ 		if (rc == 0) {
+ 			os_atomic_store(&x1e_cpuidle_consec_err, 0u, relaxed);
+-			if (state == X1E_IDLE_STATE_CLUST_1) {
+-				os_atomic_inc(&x1e_cpuidle_cl1_ok, relaxed);
+-			} else if (state == X1E_IDLE_STATE_CLUST_0) {
+-				os_atomic_inc(&x1e_cpuidle_cl0_ok, relaxed);
++			if (slept_cnt < quick_cnt && (__builtin_arm_rsr64("ISR_EL1") & 0x1C0ULL) == 0ULL) {
++				os_atomic_inc(&x1e_cpuidle_quick_ret, relaxed);
++				if (++x1e_cpuidle_quick_streak[cpu][tier] >= 64u) {
++					x1e_cpuidle_tier_dis[cpu] |= (uint8_t)(1u << tier);
++				}
++				if (os_atomic_load(&x1e_cpuidle_quick_wfi, relaxed) != 0u) {
++					__builtin_arm_dsb(DSB_SY);
++					__builtin_arm_wfi();
++					os_atomic_inc(&x1e_cpuidle_quick_wfi_cnt, relaxed);
++					os_atomic_inc(&x1e_cpuidle_wfi_fb, relaxed);
++				}
+ 			} else {
+-				os_atomic_inc(&x1e_cpuidle_core_ok, relaxed);
++				if (slept_cnt >= res_cnt) {
++					x1e_cpuidle_quick_streak[cpu][tier] = 0u;
++				}
++				if (state == X1E_IDLE_STATE_CLUST_1) {
++					os_atomic_inc(&x1e_cpuidle_cl1_ok, relaxed);
++				} else if (state == X1E_IDLE_STATE_CLUST_0) {
++					os_atomic_inc(&x1e_cpuidle_cl0_ok, relaxed);
++				} else {
++					os_atomic_inc(&x1e_cpuidle_core_ok, relaxed);
++				}
+ 			}
+ 			handled = true;
+ 		} else if (rc == X1E_PSCI_RET_DENIED) {
+ 			/* OSI 正常并发竞态：同簇其他核刚醒导致 Cluster 请求被拒，拆出单独计数且绝不计错或 disarm */
+ 			os_atomic_inc(&x1e_cpuidle_denied, relaxed);
+-			if (state != X1E_IDLE_STATE_CORE_RET && __builtin_arm_rsr64("ISR_EL1") == 0ULL) {
++			if (state != X1E_IDLE_STATE_CORE_RET &&
++			    (tdis & (1u << 0)) == 0u &&
++			    __builtin_arm_rsr64("ISR_EL1") == 0ULL) {
+ 				__builtin_arm_dsb(DSB_SY);
+ 				int64_t fb = x1e_psci_smc4(X1E_PSCI_CPU_SUSPEND, (uint64_t)X1E_IDLE_STATE_CORE_RET, 0ULL, 0ULL);
+ 				if (fb == 0) {
+ 					os_atomic_store(&x1e_cpuidle_consec_err, 0u, relaxed);
+ 					os_atomic_inc(&x1e_cpuidle_core_ok, relaxed);
+ 					handled = true;
+ 				}
+ 			}
++			if (!handled && (__builtin_arm_rsr64("ISR_EL1") & 0x1C0ULL) == 0ULL &&
++			    os_atomic_load(&x1e_cpuidle_quick_wfi, relaxed) != 0u) {
++				__builtin_arm_dsb(DSB_SY);
++				__builtin_arm_wfi();
++				os_atomic_inc(&x1e_cpuidle_wfi_fb, relaxed);
++				handled = true;
++			}
+ 		} else {
+ 			x1e_cpuidle_last_rc = (int32_t)rc;
+ 			os_atomic_inc(&x1e_cpuidle_err, relaxed);
+@@ -3517,7 +3574,7 @@ x1e_cpuidle_format(char *buf, size_t len)
+ 	uint32_t active_holds = 0u;
+ 	uint32_t limit_us = x1e_idle_hold_limit_us(&x1e_cpuidle_holds_tbl, &active_holds);
+ 	int n = snprintf(buf, len,
+-	    "level=%u psci=%d osi=%u disarmed=%u core_ok=%llu cl0_ok=%llu cl1_ok=%llu wfi_fb=%llu denied=%llu err=%llu(%d) holds=%u limit_us=%u",
++	    "level=%u psci=%d osi=%u disarmed=%u core_ok=%llu cl0_ok=%llu cl1_ok=%llu wfi_fb=%llu denied=%llu qret=%llu qwfi=%llu err=%llu(%d) holds=%u limit_us=%u",
+ 	    os_atomic_load(&x1e_cpuidle_level, relaxed),
+ 	    x1e_psci_supported ? 1 : 0,
+ 	    os_atomic_load(&x1e_cpuidle_osi_on, relaxed),
+@@ -3527,6 +3584,8 @@ x1e_cpuidle_format(char *buf, size_t len)
+ 	    (unsigned long long)os_atomic_load(&x1e_cpuidle_cl1_ok, relaxed),
+ 	    (unsigned long long)os_atomic_load(&x1e_cpuidle_wfi_fb, relaxed),
+ 	    (unsigned long long)os_atomic_load(&x1e_cpuidle_denied, relaxed),
++	    (unsigned long long)os_atomic_load(&x1e_cpuidle_quick_ret, relaxed),
++	    (unsigned long long)os_atomic_load(&x1e_cpuidle_quick_wfi_cnt, relaxed),
+ 	    (unsigned long long)os_atomic_load(&x1e_cpuidle_err, relaxed),
+ 	    x1e_cpuidle_last_rc,
+ 	    active_holds, active_holds ? limit_us : 0u);
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -814,6 +814,8 @@ extern uint32_t x1e_cpu_idle_get_domain_us(void);
+ extern int      x1e_cpu_idle_set_domain_us(uint32_t us);
+ extern uint32_t x1e_cpu_idle_get_param(void);
+ extern int      x1e_cpu_idle_set_param(uint32_t param);
++extern uint32_t x1e_cpu_idle_get_quick_wfi(void);
++extern int      x1e_cpu_idle_set_quick_wfi(uint32_t en);
+ extern size_t   x1e_cpu_idle_format_psci_info(char *buf, size_t len);
+ extern size_t   x1e_cpu_idle_format_stats(char *buf, size_t len);
+ extern size_t   x1e_soc_sleep_stats_format(char *buf, size_t len);
+@@ -967,4 +969,24 @@ SYSCTL_PROC(_debug, OID_AUTO, x1e_cpu_idle_param,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_debug_x1e_cpu_idle_param, "IU",
+     "X1E80100 PSCI CPU_SUSPEND core retention power_state param (powerdown bits rejected)");
++
++static int
++sysctl_debug_x1e_cpu_idle_quick_wfi SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	uint32_t val = x1e_cpu_idle_get_quick_wfi();
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	if (x1e_cpu_idle_set_quick_wfi(val) != 0) {
++		return EINVAL;
++	}
++	return 0;
++}
++
++SYSCTL_PROC(_debug, OID_AUTO, x1e_cpu_idle_quick_wfi,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_cpu_idle_quick_wfi, "IU",
++    "X1E80100 PSCI quick-return (<10 us, ISR==0) immediate WFI fallback (1=on, 0=off)");
+ #endif /* defined(__arm64__) && defined(BCM2837) */
