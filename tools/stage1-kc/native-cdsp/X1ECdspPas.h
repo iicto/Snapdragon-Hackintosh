@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "../native-display/X1EPlatformShared.h"
+#include "../native-display/X1EMmVotes.h"
 
 extern "C" {
 #include "../native-display/QcomGlink.h"
@@ -482,6 +483,50 @@ static void voteBusAndXo(bool enable)
     if (cnt > 0u) (void)rpmhSendLocked(addrs, vals, cnt);
 }
 
+static uint32_t cdspMmAddrCb(void *, unsigned r)
+{
+    return (r == X1E_MM_MXC) ? gMx.address : 0u;
+}
+
+static int cdspMmLevelCb(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl)
+{
+    if (r != X1E_MM_MXC || !hlvl) return -1;
+    return qcom_rpmh_level_index(&gMx, vlvl, hlvl);
+}
+
+static int cdspMmSendCb(void *, const X1EMmCmd *cmds, unsigned count)
+{
+    if (count == 0u) return 0;
+    uint32_t addrs[X1E_MM_RESOURCES] = {};
+    uint32_t vals[X1E_MM_RESOURCES] = {};
+    for (unsigned i = 0; i < count && i < X1E_MM_RESOURCES; ++i) {
+        addrs[i] = cmds[i].addr;
+        vals[i] = cmds[i].data;
+    }
+    bool done = false;
+    const int rc = rpmhSendLocked(addrs, vals, count, &done);
+    return (rc == 0 && done) ? 0 : -1;
+}
+
+static void cdspMmSleepCb(void *, uint32_t ms) { IOSleep(ms); }
+
+/* 独立 CDSP 槽位在 X1EMmVotes 中登记/撤回 MXC，防止 VPU/Camera 撤票拉低共享 mxc.lvl */
+static void cdspMmVoteMxc(bool active)
+{
+    X1EPlatformShared *shared = x1ePlatformShared();
+    if (!shared || !gMx.address) return;
+    static const X1EMmVotesOps mmOps = { nullptr, cdspMmAddrCb, cdspMmLevelCb, cdspMmSendCb, cdspMmSleepCb };
+    X1EMmVotes mm{};
+    mm.words = shared->mmVotesWords;
+    mm.lock = &shared->mmVotesOwner;
+    mm.tag = X1E_MM_TAG_CDSP;
+    mm.client = X1E_MM_CLIENT_CDSP;
+    mm.bound_ms = X1E_MM_DEFAULT_BOUND_MS;
+    mm.ops = &mmOps;
+    const uint32_t need[X1E_MM_RESOURCES] = { active ? 0xFFFFFFFFu : 0u, 0u, 0u };
+    (void)x1e_mm_votes_update(&mm, (1u << X1E_MM_MXC), need);
+}
+
 static inline void voteNspPerf(bool enable, uint32_t level)
 {
     if (!gRscW.va || !lookupRails()) return;
@@ -733,6 +778,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     gPas.stage = StQmp;
 
     const bool haveRails = (voteRails(gCxMax, gMxMax, gNspMax) == 0);
+    if (haveRails) cdspMmVoteMxc(true);
     gPas.stage = StRails;
 
     // 2. DTB (PAS 37): init_image -> load_segments -> auth_and_reset BEFORE Main PAS 18 (upstream qcom_pas_start)

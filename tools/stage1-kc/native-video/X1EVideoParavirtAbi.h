@@ -127,8 +127,9 @@ typedef struct X1EVtVpuDecSubmitReq {
     uint64_t token;
 } X1EVtVpuDecSubmitReq;
 
-#define X1E_VPU_DEC_POLL_DROPPED (1u << 0)
-#define X1E_VPU_DEC_POLL_LAST    (1u << 1)
+#define X1E_VPU_DEC_POLL_DROPPED     (1u << 0)
+#define X1E_VPU_DEC_POLL_LAST        (1u << 1)
+#define X1E_VPU_DEC_POLL_ZEROCOPY_OK (1u << 2) /* 仅 8-bit NV12 ('420v'/'420f') 允许零拷贝，10-bit 恒为 0 */
 
 typedef struct X1EVtVpuDecPollResp {
     uint64_t token;

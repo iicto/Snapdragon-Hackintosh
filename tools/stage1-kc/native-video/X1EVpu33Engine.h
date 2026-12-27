@@ -32,8 +32,11 @@
 #include "../native-display/QcomRpmh.h"
 #include "../native-display/QcomScm.h"
 #include "../native-display/X1EPlatformShared.h"
+#include "../native-display/X1EMmVotes.h"
 #include "X1EVpu33Hfi.h"
 #include "X1EVpuIdlePolicy.h"
+#include "X1EVpuOppPolicy.h"
+#include "X1EVpuZeroCopy.h"
 
 extern "C" {
 int  x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size);
@@ -104,9 +107,11 @@ static constexpr uint32_t kNonPixSlotBase = 0x81000000u; /* [0x80000000..0x80400
 static constexpr uint32_t kNonPixSlotSpan = 0x06000000u; /* 96 MiB x 4 = 384 MiB (covers 4K AVC 84 MiB & HEVC 70 MiB) */
 static constexpr uint32_t kPixSlotBase    = 0x99000000u; /* [0x99000000..0xAA000000) 4x68 MiB pixel slots (covers 4K 60 MiB) */
 static constexpr uint32_t kPixSlotSpan    = 0x04400000u; /* 68 MiB per encoder slot */
-static constexpr uint32_t kDecSlotBase[kMaxDecSessions] = { 0x40000000u, 0xAA000000u };
-static constexpr uint32_t kDecSlotEnd[kMaxDecSessions]  = { 0x7E000000u, 0xE0000000u }; /* 992 MiB + 864 MiB */
+static constexpr uint32_t kDecSlotBase[kMaxDecSessions] = { 0x62000000u, 0xAA000000u };
+static constexpr uint32_t kDecSlotEnd[kMaxDecSessions]  = { 0x7E000000u, 0xE0000000u }; /* 448 MiB + 864 MiB */
 static_assert(X1E_VPU33_IOVA_WIN_BASE == 0x40000000u && X1E_VPU33_IOVA_WIN_END == 0xE0000000u);
+static_assert(x1e_vpu33::zerocopy::kZeroCopyBase == X1E_VPU33_IOVA_WIN_BASE);
+static_assert(x1e_vpu33::zerocopy::kZeroCopyEnd <= kDecSlotBase[0]);
 static_assert(kDecSlotEnd[0] <= X1E_VPU33_UC_IOVA_BASE);
 static_assert(X1E_VPU33_UC_IOVA_BASE + X1E_HFI_UC_REGION_BYTES <= kNonPixSlotBase);
 static_assert(kNonPixSlotBase + kMaxSessions * kNonPixSlotSpan <= kPixSlotBase);
@@ -254,6 +259,20 @@ struct EngineState {
     volatile uint64_t sleepSkipBusy = 0u;
     volatile uint64_t sleepFail     = 0u;
     volatile uint64_t lastSleepMs   = 0u;
+    /* Wave 3B-1: 动态 OPP 与 8-bit NV12 零拷贝策略状态（默认均为 opt-in 关闭） */
+    bool              oppBootParsed = false;
+    bool              oppDynamic    = false;
+    uint32_t          currentOpp    = X1E_VPU_OPP_HIGH;
+    X1EVpuOppGovernor oppGov        = { X1E_VPU_OPP_HIGH, 0u };
+    uint64_t          oppSwitches   = 0u;
+    uint64_t          oppRollbacks  = 0u;
+    bool              zcBootParsed  = false;
+    bool              zcEnabled     = false;
+    zerocopy::Slots   zcSlots       = {};
+    bool              zcQuarantined = false;
+    uint64_t          zcHits        = 0u;
+    uint64_t          zcMisses      = 0u;
+    uint64_t          zcEvictions   = 0u;
     uint8_t           sampleHdr[24] = {};
     char              fwVersion[96] = {};
     char              detail[192]   = {};
@@ -510,106 +529,95 @@ static bool sendRpmhActiveBatch(const MmioWin &rscW, const QcomRscLayout &layout
     return done;
 }
 
-static bool voteRpmhVideoRails(bool enable)
+static bool voteRpmhVideoRails(bool enable,
+                               uint32_t mxcVlvl = 0xFFFFFFFFu,
+                               uint32_t mmcxVlvl = 0xFFFFFFFFu)
 {
-    if (!enable) {
-        /* APPS RSC 按资源地址覆盖写，无跨驱动引用计数聚合；mxc.lvl/mmcx.lvl/MM1 与 MDSS/DPU 共享，禁止撤票 */
-        IOLog("[x1e-vpu33] rpmh skip unvote: shared mxc/mmcx/MM1 rails kept alive for MDSS\n");
-        return true;
+    X1EPlatformShared *shared = x1ePlatformSharedWait(300u);
+    if (!shared) {
+        snprintf(gVpu.detail, sizeof(gVpu.detail), "rpmh: platform shared missing");
+        return false;
     }
-    X1ERpmhLockGuard rpmhGuard;     /* TCS 1 is shared with the display, ADSP, CDSP and camera votes */
+
+    struct VideoMmCtx {
+        uint8_t *cmdDb = nullptr;
+        uint32_t cmdDbSize = 0u;
+    } ctx{};
+
     MmioWin dbW{};
     if (!dbW.open(kCmdDbPhys, kCmdDbSize, kIOMapInhibitCache)) {
         snprintf(gVpu.detail, sizeof(gVpu.detail), "rpmh: cmd-db map failed");
         return false;
     }
-    uint8_t *dbCopy = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
-    if (!dbCopy) { dbW.close(); return false; }
+    ctx.cmdDb = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
+    if (!ctx.cmdDb) { dbW.close(); return false; }
+    ctx.cmdDbSize = kCmdDbSize;
     for (uint32_t i = 0; i < kCmdDbSize; i += 4u) {
         const uint32_t w = dbW.rd32(i);
-        memcpy(dbCopy + i, &w, 4u);
+        memcpy(ctx.cmdDb + i, &w, 4u);
     }
     dbW.close();
 
-    QcomRpmhResource mxc{}, mmcx{}, mm1{};
-    uint32_t mxcIdx = 0, mmcxIdx = 0;
-    const bool hasMxc  = (qcom_cmd_db_find(dbCopy, kCmdDbSize, "mxc.lvl", &mxc) == 0 &&
-                          qcom_rpmh_level_index(&mxc, 0xFFFFFFFFu, &mxcIdx) == 0);
-    const bool hasMmcx = (qcom_cmd_db_find(dbCopy, kCmdDbSize, "mmcx.lvl", &mmcx) == 0 &&
-                          qcom_rpmh_level_index(&mmcx, 0xFFFFFFFFu, &mmcxIdx) == 0);
-    static const char *const kBcmNames[1] = { "MM1" };
-    QcomRpmhResource bcms[1]{};
-    uint32_t bcmMask = 0u;
-    for (unsigned i = 0; i < 1u; ++i) {
-        if (qcom_cmd_db_find(dbCopy, kCmdDbSize, kBcmNames[i], &bcms[i]) == 0 && bcms[i].address != 0u)
-            bcmMask |= (1u << i);
-    }
-    mm1 = bcms[0];
-    const bool hasMm1 = (bcmMask & 1u) != 0u;
-    IOFree(dbCopy, kCmdDbSize);
-
-    if (!hasMxc && !hasMmcx && bcmMask == 0u) {
-        snprintf(gVpu.detail, sizeof(gVpu.detail), "rpmh: mxc/mmcx/BCMs missing in cmd-db");
-        IOLog("[x1e-vpu33] %s\n", gVpu.detail);
-        return false;
-    }
-
-    MmioWin rscW{};
-    if (!rscW.open(kAppsRscPhys, kAppsRscSize, kIOMapInhibitCache)) {
-        snprintf(gVpu.detail, sizeof(gVpu.detail), "rpmh: APPS RSC map failed");
-        return false;
-    }
-
-    constexpr unsigned kTcs = 1u;
-    const QcomRscLayout layout = qcom_rsc_layout(rscW.rd32(0x00u));
-
-    bool railDone = true;
-    uint32_t addrs[4] = {};
-    uint32_t vals[4]  = {};
-    uint32_t cnt = 0;
-    if (hasMxc)  { addrs[cnt] = mxc.address;  vals[cnt] = enable ? mxcIdx  : 0u; ++cnt; }
-    if (hasMmcx) { addrs[cnt] = mmcx.address; vals[cnt] = enable ? mmcxIdx : 0u; ++cnt; }
-    if (cnt > 0u) {
-        railDone = sendRpmhActiveBatch(rscW, layout, kTcs, addrs, vals, cnt);
-    }
-
-    /* BCM MM1 TCS vote: commit (bit 30) | valid (bit 29) | x=16 (bits 27:14) | y=0x41 (BIT(0) enable_mask + BW) */
-    const uint32_t bcmVoteVal = enable ? 0x60040041u : 0x40000000u;
-    bool mm1Done = true;
-    uint32_t bcmDoneMask = 0u;
-    for (unsigned base = 0; base < 1u; ) {
-        cnt = 0;
-        uint32_t batchBits[4] = {};
-        while (base < 1u && cnt < 4u) {
-            if ((bcmMask & (1u << base)) != 0u) {
-                addrs[cnt] = bcms[base].address;
-                vals[cnt]  = bcmVoteVal;
-                batchBits[cnt] = base;
-                ++cnt;
-            }
-            ++base;
+    static X1EMmVotesOps mmOps{};
+    mmOps.context = &ctx;
+    mmOps.address = [](void *c, unsigned r) -> uint32_t {
+        auto *d = static_cast<VideoMmCtx *>(c);
+        const char *name = (r == X1E_MM_MXC) ? "mxc.lvl"
+                         : ((r == X1E_MM_MMCX) ? "mmcx.lvl"
+                         : ((r == X1E_MM_MM1) ? "MM1" : nullptr));
+        if (!name || !d->cmdDb) return 0u;
+        QcomRpmhResource res{};
+        return (qcom_cmd_db_find(d->cmdDb, d->cmdDbSize, name, &res) == 0) ? res.address : 0u;
+    };
+    mmOps.arc_level = [](void *c, unsigned r, uint32_t vlvl, uint32_t *hlvl) -> int {
+        auto *d = static_cast<VideoMmCtx *>(c);
+        const char *name = (r == X1E_MM_MXC) ? "mxc.lvl" : ((r == X1E_MM_MMCX) ? "mmcx.lvl" : nullptr);
+        if (!name || !d->cmdDb || !hlvl) return -1;
+        QcomRpmhResource res{};
+        if (qcom_cmd_db_find(d->cmdDb, d->cmdDbSize, name, &res) != 0) return -1;
+        return qcom_rpmh_level_index(&res, vlvl, hlvl);
+    };
+    mmOps.send = [](void *, const X1EMmCmd *cmds, unsigned count) -> int {
+        X1ERpmhLockGuard rpmhGuard; /* TCS 1 与 Display / ADSP / CDSP / Camera 共享 */
+        MmioWin rscW{};
+        if (!rscW.open(kAppsRscPhys, kAppsRscSize, kIOMapInhibitCache)) return -1;
+        uint32_t addrs[X1E_MM_RESOURCES] = {};
+        uint32_t vals[X1E_MM_RESOURCES] = {};
+        for (unsigned i = 0; i < count && i < X1E_MM_RESOURCES; ++i) {
+            addrs[i] = cmds[i].addr;
+            vals[i] = cmds[i].data;
         }
-        if (cnt > 0u) {
-            const bool ok = sendRpmhActiveBatch(rscW, layout, kTcs, addrs, vals, cnt);
-            mm1Done = mm1Done && ok;
-            if (ok) {
-                for (uint32_t j = 0; j < cnt; ++j)
-                    bcmDoneMask |= (1u << batchBits[j]);
-            }
-        }
-    }
+        const bool ok = sendRpmhActiveBatch(rscW, qcom_rsc_layout(rscW.rd32(0x00u)), 1u, addrs, vals, count);
+        rscW.close();
+        return ok ? 0 : -1;
+    };
+    mmOps.sleep_ms = [](void *, uint32_t ms) { IOSleep(ms); };
 
-    rscW.close();
+    X1EMmVotes mm{};
+    mm.words = shared->mmVotesWords;
+    mm.lock = &shared->mmVotesOwner;
+    mm.tag = X1E_MM_TAG_VIDEO;
+    mm.client = X1E_MM_CLIENT_VIDEO;
+    mm.bound_ms = X1E_MM_DEFAULT_BOUND_MS;
+    mm.floor[X1E_MM_MMCX] = X1E_MM_DEFAULT_MMCX_FLOOR;
+    mm.ops = &mmOps;
+
+    /* BCM MM1: bit30 COMMIT | bit29 VALID | x=16 | y=0x41 */
+    const uint32_t bcmVoteVal = enable ? 0x60040041u : 0u;
+    const uint32_t need[X1E_MM_RESOURCES] = {
+        enable ? mxcVlvl : 0u,
+        enable ? mmcxVlvl : 0u,
+        bcmVoteVal
+    };
+    const int rc = x1e_mm_votes_update(&mm, X1E_MM_ALL, need);
+    IOFree(ctx.cmdDb, kCmdDbSize);
+
     snprintf(gVpu.detail, sizeof(gVpu.detail),
-             "rpmh en=%u mxc=%u(%#x) mmcx=%u(%#x) bcm=%#x/%#x mm1=%u(%#x) done=%u/%u",
-             enable ? 1u : 0u,
-             hasMxc ? (enable ? mxcIdx : 0u) : 99u, mxc.address,
-             hasMmcx ? (enable ? mmcxIdx : 0u) : 99u, mmcx.address,
-             bcmMask, bcmDoneMask,
-             hasMm1 ? 1u : 0u, mm1.address,
-             railDone ? 1u : 0u, mm1Done ? 1u : 0u);
+             "rpmh-agg en=%u mxc=%u mmcx=%u mm1=%#x rc=%d tx=%u sent=%#x",
+             enable ? 1u : 0u, mm.level[X1E_MM_MXC], mm.level[X1E_MM_MMCX],
+             mm.level[X1E_MM_MM1], rc, mm.transactions, mm.sentMask);
     IOLog("[x1e-vpu33] %s\n", gVpu.detail);
-    return railDone && mm1Done;
+    return rc == X1E_MM_OK;
 }
 
 static bool enableBranch(const MmioWin &w, uint32_t off, bool skipHalt)
@@ -1011,14 +1019,158 @@ static bool allocPtPage(IOBufferMemoryDescriptor *&desc, uint64_t *&va, uint64_t
     return true;
 }
 
-static void smmuTlbiCb()
+static bool smmuTlbiCb()
 {
-    if (!gVpu.smmu.va || gVpu.smmuBank == 0xFFFFFFFFu) return;
+    if (!gVpu.smmu.va || gVpu.smmuBank == 0xFFFFFFFFu) return false;
     const uint32_t cbOff = (gVpu.smmuPages + gVpu.smmuBank) * gVpu.smmuPgSz;
     gVpu.smmu.wr32(cbOff + 0x618u, 0xFFFFFFFFu); /* CB TLBIALL */
     gVpu.smmu.wr32(cbOff + 0x7F0u, 0xFFFFFFFFu); /* CB TLBSYNC */
-    for (int i = 0; i < 1000 && (gVpu.smmu.rd32(cbOff + 0x7F4u) & 1u); ++i)
+    for (int i = 0; i < 1000; ++i) {
+        if ((gVpu.smmu.rd32(cbOff + 0x7F4u) & 1u) == 0u)
+            return true;
         IODelay(1);
+    }
+    IOLog("[x1e-vpu33] WARNING: SMMU CB TLBSYNC timeout bank=%u\n", gVpu.smmuBank);
+    return false;
+}
+
+/* 清零指定 IOVA 范围的 L3 PTE 并执行 CB TLBI；仅当返回 true 时调用方才可释放对应物理页 */
+static bool smmuUnmapRange(uint32_t iovaBase, uint32_t bytes)
+{
+    if (bytes == 0u || (iovaBase & 4095u) != 0u || (bytes & 4095u) != 0u) return false;
+    if (iovaBase < X1E_VPU33_IOVA_WIN_BASE || iovaBase + bytes > X1E_VPU33_IOVA_WIN_END) return false;
+    for (uint32_t off = 0u; off < bytes; off += 4096u) {
+        const uint32_t rel = (iovaBase + off) - X1E_VPU33_IOVA_WIN_BASE;
+        const uint32_t l2Idx = rel >> 21;
+        const uint32_t l3Idx = (rel >> 12) & 0x1FFu;
+        if (l2Idx < kMaxL3Tables && gVpu.l3Va[l2Idx])
+            gVpu.l3Va[l2Idx][l3Idx] = 0ULL;
+    }
+    const uint32_t l2Start = (iovaBase - X1E_VPU33_IOVA_WIN_BASE) >> 21;
+    const uint32_t l2End   = ((iovaBase + bytes - 1u) - X1E_VPU33_IOVA_WIN_BASE) >> 21;
+    for (uint32_t idx = l2Start; idx <= l2End && idx < kMaxL3Tables; ++idx) {
+        if (gVpu.l3Va[idx]) cacheCleanRange(gVpu.l3Va[idx], 4096u);
+    }
+    return smmuTlbiCb();
+}
+
+static bool isZeroCopyEnabled()
+{
+    if (!gVpu.zcBootParsed) {
+        uint32_t arg = 0u;
+        if (PE_parse_boot_argn("x1e-vpu-zc", &arg, sizeof(arg)))
+            gVpu.zcEnabled = (arg != 0u);
+        gVpu.zcBootParsed = true;
+    }
+    return gVpu.zcEnabled && !gVpu.zcQuarantined;
+}
+
+static bool isDynamicOppEnabled()
+{
+    if (!gVpu.oppBootParsed) {
+        uint32_t arg = 0u;
+        if (PE_parse_boot_argn("x1e-vpu-opp", &arg, sizeof(arg)))
+            gVpu.oppDynamic = (arg != 0u);
+        gVpu.oppBootParsed = true;
+    }
+    return gVpu.oppDynamic;
+}
+
+/* 在 XO 停靠下安全切换 VPU33 OPP（升档先压后频，降档先频后压，PLL 锁失败回滚原档） */
+static bool applyVpuOppLocked(uint32_t targetOpp)
+{
+    if (targetOpp >= X1E_VPU_OPP_COUNT) return false;
+    if (!gVpu.clocksUp || !gVpu.vcc.va) {
+        gVpu.currentOpp = targetOpp;
+        gVpu.oppGov.current_opp = targetOpp;
+        return true;
+    }
+    if (targetOpp == gVpu.currentOpp) return true;
+
+    const uint32_t prevOpp = gVpu.currentOpp;
+    const X1EVpuOppLevel &prev = kX1EVpuOppTable[prevOpp];
+    const X1EVpuOppLevel &next = kX1EVpuOppTable[targetOpp];
+    const bool raising = (targetOpp > prevOpp);
+
+    if (raising && !voteRpmhVideoRails(true, next.mxc_vlvl, next.mmcx_vlvl))
+        return false;
+
+    if (!parkMvs0RcgOnXoLocked()) {
+        if (raising) (void)voteRpmhVideoRails(true, prev.mxc_vlvl, prev.mmcx_vlvl);
+        gVpu.oppRollbacks++;
+        return false;
+    }
+
+    const uint32_t existingL = gVpu.vcc.rd32(kVccPll0 + kPllLVal);
+    gVpu.vcc.upd32(kVccPll0 + kPllMode, 1u, 0u);
+    gVpu.vcc.wr32(kVccPll0 + kPllOpmode, 0u);
+    gVpu.vcc.wr32(kVccPll0 + kPllLVal, x1e_vpu_pll_merge_lval(existingL, next.l_val));
+    gVpu.vcc.wr32(kVccPll0 + kPllAlpha, next.alpha);
+    gVpu.vcc.wr32(kVccPll0 + kPllOpmode, 1u);
+
+    bool locked = false;
+    for (unsigned i = 0; i < 2000u; ++i) {
+        if (gVpu.vcc.rd32(kVccPll0 + kPllMode) & (1u << 31)) { locked = true; break; }
+        IODelay(1);
+    }
+    if (!locked) {
+        gVpu.vcc.wr32(kVccPll0 + kPllOpmode, 0u);
+        gVpu.vcc.wr32(kVccPll0 + kPllLVal, x1e_vpu_pll_merge_lval(existingL, prev.l_val));
+        gVpu.vcc.wr32(kVccPll0 + kPllAlpha, prev.alpha);
+        gVpu.vcc.wr32(kVccPll0 + kPllOpmode, 1u);
+        for (unsigned i = 0; i < 2000u && !(gVpu.vcc.rd32(kVccPll0 + kPllMode) & (1u << 31)); ++i)
+            IODelay(1);
+        gVpu.vcc.upd32(kVccPll0 + kPllUserCtl, 7u, 7u);
+        gVpu.vcc.upd32(kVccPll0 + kPllMode, 1u, 1u);
+        if (raising) (void)voteRpmhVideoRails(true, prev.mxc_vlvl, prev.mmcx_vlvl);
+        gVpu.oppRollbacks++;
+        return false;
+    }
+
+    gVpu.vcc.upd32(kVccPll0 + kPllUserCtl, 7u, 7u);
+    gVpu.vcc.upd32(kVccPll0 + kPllMode, 1u, 1u);
+    gVpu.vcc.upd32(kVccMvs0Rcg, (1u << 1), (1u << 1));
+    if (pollMmioMask(gVpu.vcc, kVccMvs0Rcg, (1u << 31), 0u, 1u, 500u)) {
+        const uint32_t rcgMask = 0x1Fu | (7u << 8) | (3u << 12) | (1u << 20);
+        gVpu.vcc.upd32(kVccMvs0Rcg + 4u, rcgMask, 1u | (1u << 8));
+        gVpu.vcc.upd32(kVccMvs0Rcg, 1u, 1u);
+        (void)pollMmioMask(gVpu.vcc, kVccMvs0Rcg, 1u, 0u, 1u, 500u);
+    }
+    gVpu.vcc.upd32(kVccMvs0Rcg, (1u << 1), 0u);
+
+    if (!raising)
+        (void)voteRpmhVideoRails(true, next.mxc_vlvl, next.mmcx_vlvl);
+
+    gVpu.currentOpp = targetOpp;
+    gVpu.oppGov.current_opp = targetOpp;
+    const uint32_t mvs0Div = (gVpu.vcc.rd32(kVccMvs0Div) & 0xFu) + 1u;
+    gVpu.mvs0Mhz = (next.pll_hz / 1000000u) / (mvs0Div ? mvs0Div : 1u);
+    gVpu.oppSwitches++;
+    return true;
+}
+
+/* 解除所有外部零拷贝 IOSurface SMMU 映射；TLBI 超时则 quarantine 并永久保留物理页防 DMA UAF */
+static void unbindAllExternalBuffers(bool quiesced)
+{
+    if (!quiesced || gVpu.zcSlots.activeCount() == 0u) return;
+    for (uint32_t i = 0u; i < gVpu.zcSlots.window.count && i < zerocopy::kMaxSlots; ++i) {
+        auto &e = gVpu.zcSlots.entries[i];
+        if (!e.active || e.leaked) continue;
+        if (gVpu.smmuReady && !smmuUnmapRange(e.iova, e.bytes)) {
+            gVpu.zcSlots.markTlbFailureQuarantine(i);
+            gVpu.zcQuarantined = true;
+            IOLog("[x1e-vpu33] ZC quarantine slot=%u iova=%#x bytes=%#x (TLBI timeout)\n",
+                  i, e.iova, e.bytes);
+            continue;
+        }
+        if (e.handle) {
+            auto *md = static_cast<IOMemoryDescriptor *>(e.handle);
+            md->complete();
+            md->release();
+            e.handle = nullptr;
+        }
+        gVpu.zcSlots.clearSlot(i);
+    }
 }
 
 static void smmuTlbiAll()
@@ -2725,6 +2877,7 @@ static int collapseVpuToIdleLocked(bool manual)
         gVpu.mboxes[i].count = 0u;
     }
 
+    unbindAllExternalBuffers(true);
     uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
     const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
     IODelay(2000);
@@ -2786,6 +2939,7 @@ static int collapseVpuToIdleLocked(bool manual)
     }
 
     gVpu.idleCollapseCount++;
+    (void)voteRpmhVideoRails(false);
     strlcpy(gVpu.detail, "IDLE-OFF", sizeof(gVpu.detail));
     IOLog("[x1e-vpu33] idle GDSC power-off complete (manual=%d count=%u mvs0c=%#x mvs0=%#x)\n",
           manual ? 1 : 0, gVpu.idleCollapseCount, mvs0cGdsc, mvs0Gdsc);
@@ -2877,6 +3031,7 @@ static int powerDownForSleepLocked(bool force)
     }
     cancelIdleCollapseLocked();
     gVpu.wasIdleCollapsed = false;
+    unbindAllExternalBuffers(true);
 
     uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
     const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
@@ -2918,6 +3073,7 @@ static int powerDownForSleepLocked(bool force)
     }
 
     const uint64_t dtMs = (nowUs() - t0Us) / 1000ULL;
+    (void)voteRpmhVideoRails(false);
     __atomic_store_n(&gVpu.lastSleepMs, dtMs, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gVpu.sleepOffOk, 1ULL, __ATOMIC_RELAXED);
     IOLog("[x1e-vpu33] sleep power-off OK in %llu ms (mvs0c=%#x mvs0=%#x)\n",

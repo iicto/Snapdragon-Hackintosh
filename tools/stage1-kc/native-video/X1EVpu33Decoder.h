@@ -1222,11 +1222,51 @@ static int runDecSelfTestLocked(bool hevc)
 /* =========================================================================
  * 对 X1EVideoParavirt 暴露的解码 IPC 包装接口
  * ========================================================================= */
+static inline void decReevalOppLocked(bool forceImmediate)
+{
+    if (!isDynamicOppEnabled()) return;
+    uint32_t totalMbps = 0u;
+    uint32_t activeSessions = 0u;
+    for (uint32_t i = 0u; i < kMaxDecSessions; ++i) {
+        if (!gDecSess[i] || !gDecSess[i]->active) continue;
+        const DecOpenCfg &c = gDecSess[i]->cfg;
+        const uint32_t w = c.activeW ? c.activeW : c.codedW;
+        const uint32_t h = c.activeH ? c.activeH : c.codedH;
+        totalMbps += x1e_vpu_session_mbps(w, h, 60u, c.bitDepth, false);
+        activeSessions++;
+    }
+    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+        if (!gVpu.sess[i].active) continue;
+        totalMbps += x1e_vpu_session_mbps(gVpu.sess[i].width, gVpu.sess[i].height,
+                                          gVpu.sess[i].fps, 8u, true);
+        activeSessions++;
+    }
+    const uint32_t target = x1e_vpu_opp_gov_step(&gVpu.oppGov, true, totalMbps,
+                                                 activeSessions, forceImmediate);
+    if (target != gVpu.currentOpp)
+        (void)applyVpuOppLocked(target);
+}
+
+static inline bool decCanZeroCopy8BitLocked(uint32_t slot, uint32_t pixelFormat,
+                                            uint32_t planeCount, uint64_t yOffset,
+                                            uint64_t yStride, uint64_t uvOffset,
+                                            uint64_t uvStride, uint64_t allocSize)
+{
+    if (!isZeroCopyEnabled()) return false;
+    if (slot >= kMaxDecSessions || !gDecSess[slot] || !gDecSess[slot]->active) return false;
+    const DecSession &s = *gDecSess[slot];
+    return zerocopy::isSurfaceEligible(s.cfg.bitDepth, pixelFormat, planeCount,
+                                       yOffset, yStride, uvOffset, uvStride, allocSize,
+                                       s.sz1.stride, s.sz1.uv_offset, s.sz1.raw_bytes,
+                                       s.cropX, s.cropY);
+}
+
 static inline int apiDecOpen(const DecOpenCfg &cfg, uint32_t &outSlot)
 {
     initLock();
     IOLockLock(gVpu.lock);
     int rc = decOpenLocked(cfg, outSlot);
+    if (rc == 0) decReevalOppLocked(false);
     IOLockUnlock(gVpu.lock);
     return rc;
 }
@@ -1281,6 +1321,7 @@ static inline void apiDecClose(uint32_t slot)
     initLock();
     IOLockLock(gVpu.lock);
     decCloseLocked(slot);
+    decReevalOppLocked(true);
     IOLockUnlock(gVpu.lock);
 }
 

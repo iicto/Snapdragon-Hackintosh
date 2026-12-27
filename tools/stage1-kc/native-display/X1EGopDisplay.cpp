@@ -66,6 +66,7 @@
 #include "X1EFastRpcStd.h"
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
+#include "X1EMmVotes.h"
 #include "X1EBoardPower.h"
 #include "X1EEdpLink.h"
 #include "X1EIomfbSwapCompat.h"
@@ -8578,6 +8579,15 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             cpuMs = x1eSleepCoordNowMs() - t0;
         }
         if (shared) {
+            auto mmWakeSleep = [](void *, uint32_t ms) { IOSleep(ms); };
+            const int mmInvRc = x1e_mm_votes_invalidate_sent(shared->mmVotesWords,
+                                                             &shared->mmVotesOwner,
+                                                             X1E_MM_TAG_WAKE,
+                                                             X1E_MM_DEFAULT_BOUND_MS,
+                                                             mmWakeSleep,
+                                                             nullptr);
+            if (mmInvRc != X1E_MM_OK)
+                IOLog("[x1e-sleep] mm-votes invalidate failed rc=%d\n", mmInvRc);
             x1eBoardGdscExitSleep();
             if (auto usbFn = __atomic_load_n(&shared->usbPostWakeFn, __ATOMIC_ACQUIRE)) {
                 usbFn();
@@ -8943,30 +8953,79 @@ static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
 bool x1e_typec_dp::raiseDisplayRails()
 {
     using namespace x1e_vpu33;
-    X1ERpmhLockGuard guard;
-    MmioWin database{}, rsc{};
+    X1EPlatformShared *shared = x1ePlatformSharedWait(300u);
+    if (!shared) return false;
+
+    struct DisplayMmCtx {
+        uint8_t *cmdDb = nullptr;
+        uint32_t cmdDbSize = 0u;
+    } ctx{};
+
+    MmioWin database{};
     if (!database.open(kCmdDbPhys, kCmdDbSize, kIOMapInhibitCache)) return false;
-    auto *copy = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
-    if (!copy) { database.close(); return false; }
+    ctx.cmdDb = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
+    if (!ctx.cmdDb) { database.close(); return false; }
+    ctx.cmdDbSize = kCmdDbSize;
     for (uint32_t at = 0; at < kCmdDbSize; at += 4u) {
         const uint32_t word = database.rd32(at);
-        memcpy(copy + at, &word, 4u);
+        memcpy(ctx.cmdDb + at, &word, 4u);
     }
     database.close();
-    static const char *const names[2] = {"mxc.lvl", "mmcx.lvl"};
-    uint32_t addresses[2] = {}, levels[2] = {};
-    bool found = true;
-    for (uint32_t index = 0; index < 2u; ++index) {
+
+    auto mmName = [](unsigned r) -> const char * {
+        if (r == X1E_MM_MXC) return "mxc.lvl";
+        if (r == X1E_MM_MMCX) return "mmcx.lvl";
+        return nullptr;
+    };
+    static X1EMmVotesOps mmOps{};
+    mmOps.context = &ctx;
+    mmOps.address = [](void *c, unsigned r) -> uint32_t {
+        auto *d = static_cast<DisplayMmCtx *>(c);
+        const char *name = (r == X1E_MM_MXC) ? "mxc.lvl" : ((r == X1E_MM_MMCX) ? "mmcx.lvl" : nullptr);
+        if (!name || !d->cmdDb) return 0u;
         QcomRpmhResource rail{};
-        found = found && !qcom_cmd_db_find(copy, kCmdDbSize, names[index], &rail) &&
-                !qcom_rpmh_level_index(&rail, 0xFFFFFFFFu, &levels[index]);
-        addresses[index] = rail.address;
-    }
-    IOFree(copy, kCmdDbSize);
-    if (!found || !rsc.open(kAppsRscPhys, kAppsRscSize, kIOMapInhibitCache)) return false;
-    const bool done = sendRpmhActiveBatch(rsc, qcom_rsc_layout(rsc.rd32(0)), 1u, addresses, levels, 2u);
-    rsc.close();
-    IOLog("X1EDp: display rails mxc=%u mmcx=%u done=%d\n", levels[0], levels[1], done ? 1 : 0);
+        return (qcom_cmd_db_find(d->cmdDb, d->cmdDbSize, name, &rail) == 0) ? rail.address : 0u;
+    };
+    mmOps.arc_level = [](void *c, unsigned r, uint32_t vlvl, uint32_t *hlvl) -> int {
+        auto *d = static_cast<DisplayMmCtx *>(c);
+        const char *name = (r == X1E_MM_MXC) ? "mxc.lvl" : ((r == X1E_MM_MMCX) ? "mmcx.lvl" : nullptr);
+        if (!name || !d->cmdDb || !hlvl) return -1;
+        QcomRpmhResource rail{};
+        if (qcom_cmd_db_find(d->cmdDb, d->cmdDbSize, name, &rail) != 0) return -1;
+        return qcom_rpmh_level_index(&rail, vlvl, hlvl);
+    };
+    mmOps.send = [](void *, const X1EMmCmd *cmds, unsigned count) -> int {
+        X1ERpmhLockGuard guard;
+        MmioWin rsc{};
+        if (!rsc.open(kAppsRscPhys, kAppsRscSize, kIOMapInhibitCache)) return -1;
+        uint32_t addrs[X1E_MM_RESOURCES] = {};
+        uint32_t vals[X1E_MM_RESOURCES] = {};
+        for (unsigned i = 0; i < count && i < X1E_MM_RESOURCES; ++i) {
+            addrs[i] = cmds[i].addr;
+            vals[i] = cmds[i].data;
+        }
+        const bool ok = sendRpmhActiveBatch(rsc, qcom_rsc_layout(rsc.rd32(0)), 1u, addrs, vals, count);
+        rsc.close();
+        return ok ? 0 : -1;
+    };
+    mmOps.sleep_ms = [](void *, uint32_t ms) { IOSleep(ms); };
+    (void)mmName;
+
+    X1EMmVotes mm{};
+    mm.words = shared->mmVotesWords;
+    mm.lock = &shared->mmVotesOwner;
+    mm.tag = X1E_MM_TAG_DISPLAY;
+    mm.client = X1E_MM_CLIENT_DISPLAY;
+    mm.bound_ms = X1E_MM_DEFAULT_BOUND_MS;
+    mm.floor[X1E_MM_MMCX] = X1E_MM_DEFAULT_MMCX_FLOOR;
+    mm.ops = &mmOps;
+
+    const uint32_t need[X1E_MM_RESOURCES] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0u };
+    const int rc = x1e_mm_votes_update(&mm, (1u << X1E_MM_MXC) | (1u << X1E_MM_MMCX), need);
+    IOFree(ctx.cmdDb, kCmdDbSize);
+    const bool done = (rc == X1E_MM_OK);
+    IOLog("X1EDp: display rails mxc=%u mmcx=%u rc=%d tx=%u done=%d\n",
+          mm.level[X1E_MM_MXC], mm.level[X1E_MM_MMCX], rc, mm.transactions, done ? 1 : 0);
     return done;
 }
 

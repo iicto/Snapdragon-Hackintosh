@@ -35,6 +35,7 @@
 #include "X1ECameraABI.h"
 #include "X1ECameraLadder.h"
 #include "X1EPlatformShared.h"
+#include "X1EMmVotes.h"
 
 extern "C" {
 #include "QcomRpmh.h"
@@ -163,8 +164,110 @@ struct KernelOps {
         return find(name, &res) && send(res.address + off, v);
     }
 
+    uint32_t camMmNeed[X1E_MM_RESOURCES] = {};
+    bool camMmVotesActive = false;
+
+    static uint32_t mmAddrCb(void *c, unsigned r)
+    {
+        auto *self = static_cast<Ops *>(c);
+        const char *name = (r == X1E_MM_MXC) ? "mxc.lvl" : ((r == X1E_MM_MMCX) ? "mmcx.lvl" : nullptr);
+        uint32_t addr = 0u;
+        return (name && self && self->rpmhAddr(name, &addr)) ? addr : 0u;
+    }
+
+    static int mmLevelCb(void *c, unsigned r, uint32_t vlvl, uint32_t *hlvl)
+    {
+        auto *self = static_cast<Ops *>(c);
+        const char *name = (r == X1E_MM_MXC) ? "mxc.lvl" : ((r == X1E_MM_MMCX) ? "mmcx.lvl" : nullptr);
+        if (!name || !self || !hlvl) return -1;
+        QcomRpmhResource res{};
+        return (self->find(name, &res) && qcom_rpmh_level_index(&res, vlvl, hlvl) == 0) ? 0 : -1;
+    }
+
+    static int mmSendCb(void *c, const X1EMmCmd *cmds, unsigned count)
+    {
+        auto *self = static_cast<Ops *>(c);
+        if (!self || !self->rscReady || count == 0u) return -1;
+        X1ERpmhLockGuard lock;
+        uint32_t addrs[X1E_MM_RESOURCES] = {};
+        uint32_t vals[X1E_MM_RESOURCES] = {};
+        for (unsigned i = 0; i < count && i < X1E_MM_RESOURCES; ++i) {
+            addrs[i] = cmds[i].addr;
+            vals[i] = cmds[i].data;
+        }
+        const uint32_t irqBit = 1u << kRscTcs;
+        QcomRpmhWrite writes[24]{};
+        const unsigned nw = qcom_rpmh_active_request(&self->layout, kRscTcs, addrs, vals, count, writes, 24u);
+        if (!nw) return -1;
+        const uint32_t irqEn = self->rsc.rd(kRscTcsOff);
+        if (!(irqEn & irqBit)) self->rsc.wr(kRscTcsOff, irqEn | irqBit);
+        self->rsc.wr(kRscTcsOff + self->layout.irq_clear, irqBit);
+        for (unsigned i = 0; i < nw; ++i) self->rsc.wr(kRscTcsOff + writes[i].offset, writes[i].value);
+        bool done = false;
+        for (unsigned i = 0; i < 200u && !done; ++i) {
+            done = (self->rsc.rd(kRscTcsOff + self->layout.irq_status) & irqBit) != 0u;
+            if (!done) IODelay(500);
+        }
+        const unsigned nf = qcom_rpmh_finish(&self->layout, kRscTcs, writes, 24u);
+        for (unsigned i = 0; i < nf; ++i) self->rsc.wr(kRscTcsOff + writes[i].offset, writes[i].value);
+        return done ? 0 : -1;
+    }
+
+    static void mmSleepCb(void *, uint32_t ms) { IOSleep(ms); }
+
+    bool voteCamMmRail(unsigned resIdx, uint32_t vlvl)
+    {
+        X1EPlatformShared *shared = x1ePlatformSharedWait(300u);
+        if (!shared || resIdx >= X1E_MM_RESOURCES) return false;
+        X1EMmVotesOps mmOps = { this, mmAddrCb, mmLevelCb, mmSendCb, mmSleepCb };
+        X1EMmVotes mm{};
+        mm.words = shared->mmVotesWords;
+        mm.lock = &shared->mmVotesOwner;
+        mm.tag = X1E_MM_TAG_CAMERA;
+        mm.client = X1E_MM_CLIENT_CAMERA;
+        mm.bound_ms = X1E_MM_DEFAULT_BOUND_MS;
+        mm.floor[X1E_MM_MMCX] = X1E_MM_DEFAULT_MMCX_FLOOR;
+        mm.ops = &mmOps;
+        uint32_t prev = camMmNeed[resIdx];
+        camMmNeed[resIdx] = vlvl;
+        const int rc = x1e_mm_votes_update(&mm, (1u << resIdx), camMmNeed);
+        if (rc != X1E_MM_OK) {
+            camMmNeed[resIdx] = prev;
+            return false;
+        }
+        camMmVotesActive = (camMmNeed[X1E_MM_MXC] != 0u || camMmNeed[X1E_MM_MMCX] != 0u);
+        return true;
+    }
+
+    void releaseCamMmVotes()
+    {
+        if (!camMmVotesActive) return;
+        X1EPlatformShared *shared = x1ePlatformShared();
+        if (!shared) return;
+        X1EMmVotesOps mmOps = { this, mmAddrCb, mmLevelCb, mmSendCb, mmSleepCb };
+        X1EMmVotes mm{};
+        mm.words = shared->mmVotesWords;
+        mm.lock = &shared->mmVotesOwner;
+        mm.tag = X1E_MM_TAG_CAMERA;
+        mm.client = X1E_MM_CLIENT_CAMERA;
+        mm.bound_ms = X1E_MM_DEFAULT_BOUND_MS;
+        mm.floor[X1E_MM_MMCX] = X1E_MM_DEFAULT_MMCX_FLOOR;
+        mm.ops = &mmOps;
+        const uint32_t zero[X1E_MM_RESOURCES] = { 0u, 0u, 0u };
+        const int rc = x1e_mm_votes_update(&mm, (1u << X1E_MM_MXC) | (1u << X1E_MM_MMCX), zero);
+        if (rc == X1E_MM_OK) {
+            camMmNeed[X1E_MM_MXC] = 0u;
+            camMmNeed[X1E_MM_MMCX] = 0u;
+            camMmVotesActive = false;
+        }
+    }
+
     bool rpmhArcMax(const char *name)
     {
+        if (name && strcmp(name, "mxc.lvl") == 0)
+            return voteCamMmRail(X1E_MM_MXC, 0xFFFFFFFFu);
+        if (name && strcmp(name, "mmcx.lvl") == 0)
+            return voteCamMmRail(X1E_MM_MMCX, 0xFFFFFFFFu);
         QcomRpmhResource res{};
         uint32_t idx = 0;
         return find(name, &res) && qcom_rpmh_level_index(&res, 0xFFFFFFFFu, &idx) == 0 && send(res.address, idx);
@@ -532,6 +635,7 @@ void streamThread(void *, wait_result_t)
     while (gStream.readers) IOLockSleep(gRunLock, &gStream.readers, THREAD_UNINT);
     streamLogLine(why);
     const int sr = gLadder->streamStop();
+    gOps.releaseCamMmVotes();
     if (!gStream.lastError) gStream.lastError = sr;
     gStream.mode = 0;
     gLastLevel = 4;
@@ -618,6 +722,7 @@ int runLevel(unsigned level)
     gLiveLevel = level;
     gLadder->rep.sink = liveLine;
     const int r = gLadder->run(level);
+    gOps.releaseCamMmVotes();
     gLastLevel = (int)level;
     gLastResult = r;
     /* every completed line already went to the log as it was added; only an unterminated tail is left */
