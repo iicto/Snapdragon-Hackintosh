@@ -140,10 +140,78 @@ static void testFallbackAndUnattached()
     CHECK(exitSleep(&st, nullptr, true, false, &pending) == 0u);
 }
 
+static void testOwnershipAndRadioTeardownGates()
+{
+    // mode=0 或驱动未就绪时由 PreSleep 提前屏蔽；mode>=1 且驱动就绪时移交 setPowerState(kOff)
+    CHECK(shouldMaskInPreSleep(0u, true));
+    CHECK(shouldMaskInPreSleep(0u, false));
+    CHECK(shouldMaskInPreSleep(1u, false));
+    CHECK(shouldMaskInPreSleep(2u, false));
+    CHECK(!shouldMaskInPreSleep(1u, true));
+    CHECK(!shouldMaskInPreSleep(2u, true));
+
+    // wifiSuspended=true 时 PostWake 不提前解屏，留给 setPowerState(kOn) 在退 ASPM 后执行
+    CHECK(shouldUnmaskInPostWake(false));
+    CHECK(!shouldUnmaskInPostWake(true));
+
+    // nw_wifi_power(0) 入队瞬间即置 NW_STA_OFF(0)，但 teardownPending!=0 时不得判定完成
+    CHECK(!isRadioOffComplete(0u, 0u, 1));
+    CHECK(!isRadioOffComplete(6u, 0u, 0));
+    CHECK(isRadioOffComplete(0u, 0u, 0));
+
+    // nw_wifi_power(1) 入队瞬间即置 NW_STA_IDLE(1)，必须等 teardownPending==0 才判定完成
+    CHECK(!isRadioOnComplete(1u, 0u, 1));
+    CHECK(!isRadioOnComplete(0u, 0u, 0));
+    CHECK(isRadioOnComplete(1u, 0u, 0));
+    CHECK(isRadioOnComplete(6u, 0u, 0));
+
+    // 端到端模拟 mode=2 休眠/唤醒全周期：PreSleep 不屏蔽 -> dev_close/M3 期间 MSI 畅通 ->
+    // kOff 停放后屏蔽 0x82C -> PostWake 跳过 -> kOn 退 ASPM 后排空并恢复 0x82C
+    FakeDbi dbi;
+    dbi.mask = 0x00000020u;
+    RegOps ops = { &dbi, fakeR32, fakeW32, fakeBarrier };
+    State st;
+    volatile uint32_t pending = 0u;
+    bool suspended = false;
+
+    // 1. PreSleep (mode=2, ready=true): 不应屏蔽 0x82C
+    if (shouldMaskInPreSleep(2u, true))
+        (void)enterSleep(&st, &ops, true, false, &pending);
+    CHECK(dbi.mask == 0x00000020u && st.maskedBySleep == 0u);
+
+    // 2. kOff 执行 dev_close 期间固件触发 WMI 完成 MSI：必须正常拉高中断线
+    dbi.status = 0x00000001u;
+    CHECK(dbi.irqAsserted());
+    dbi.status = 0u; // ISR 消费
+
+    // 3. dev_close + M3 + worker 停放完成后，kOff 屏蔽 0x82C 并置 suspended
+    (void)enterSleep(&st, &ops, true, false, &pending);
+    suspended = true;
+    CHECK(dbi.mask == 0xffffffffu && st.maskedBySleep == 1u);
+
+    // 4. 休眠期间到达的残余位被锁存在 0x830，中断线维持低电平
+    dbi.status = 0x00000004u;
+    CHECK(!dbi.irqAsserted());
+
+    // 5. PostWake (suspended=true): 不提前解屏，保持 0x82C 屏蔽直至 kOn 退出 ASPM
+    if (shouldUnmaskInPostWake(suspended))
+        (void)exitSleep(&st, &ops, true, false, &pending);
+    CHECK(dbi.mask == 0xffffffffu && st.maskedBySleep == 1u);
+
+    // 6. kOn 退出 ASPM 后解屏并排空 0x830，恢复原始 mask 0x20
+    uint32_t latched = exitSleep(&st, &ops, true, false, &pending);
+    suspended = false;
+    CHECK(latched == 0x00000004u);
+    CHECK(!dbi.unmaskedWhileStatusPending);
+    CHECK(dbi.mask == 0x00000020u && st.maskedBySleep == 0u && st.sleeping == 0u);
+    CHECK(pending == 0x00000004u);
+}
+
 int main()
 {
     testMaskDrainAndRestore();
     testFallbackAndUnattached();
+    testOwnershipAndRadioTeardownGates();
     if (gFailures != 0) {
         std::fprintf(stderr, "test_wifi_sleep_mask: %d failure(s)\n", gFailures);
         return 1;
