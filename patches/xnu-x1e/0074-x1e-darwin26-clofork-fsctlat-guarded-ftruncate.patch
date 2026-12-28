@@ -2,6 +2,7 @@ From: Wave3B <wave3b@local>
 Subject: [PATCH] x1e: darwin26 FD_CLOFORK, F_DUPFD_CLOFORK and fchflagsat semantics
 
 整合 k273/0005 + k273/0006（严格保留 0017 pipe2 retval ABI 与 x1e_amfi_off，不引入 pipe2 copyout）。
+在 0017 新增的 fchflagsat(214) 上扩展支持 AT_SYMLINK_NOFOLLOW_ANY / AT_RESOLVE_BENEATH 并拒绝 AT_UNIQUE。
 
 diff --git a/bsd/kern/k27_fd_clofork.h b/bsd/kern/k27_fd_clofork.h
 new file mode 100644
@@ -106,12 +107,23 @@ diff --git a/bsd/sys/fcntl.h b/bsd/sys/fcntl.h
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -8124,7 +8124,7 @@ fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *ret
+@@ -8026,12 +8026,18 @@ fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *ret
+ 	int error;
  	struct nameidata nd;
- 	uint32_t wantparent = 0;
  
--	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
-+	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH)) {
+-	if (uap->atflag & ~AT_SYMLINK_NOFOLLOW) {
++	if (uap->atflag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH)) {
  		return EINVAL;
  	}
- 
+ 	AUDIT_ARG(fflags, uap->flags);
+ 	NDINIT(&nd, LOOKUP, OP_SETATTR, ((uap->atflag & AT_SYMLINK_NOFOLLOW) ? NOFOLLOW : FOLLOW) | AUDITVNPATH1,
+ 	    UIO_USERSPACE, uap->path, ctx);
++	if (uap->atflag & AT_SYMLINK_NOFOLLOW_ANY) {
++		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
++	}
++	if (uap->atflag & AT_RESOLVE_BENEATH) {
++		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
++	}
+ 	error = nameiat(&nd, uap->fd);
+ 	if (error) {
+ 		return error;

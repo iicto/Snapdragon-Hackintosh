@@ -13,7 +13,7 @@ SSBS toggle (already handled by 0032).
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -3014,14 +3014,17 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+@@ -3118,8 +3118,11 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
  }
  
  
@@ -25,16 +25,9 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  static void
  handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
  {
- 	exception_type_t exception = EXC_BAD_INSTRUCTION;
- 	mach_exception_data_type_t codes[2] = {EXC_ARM_UNDEFINED};
- 	mach_msg_type_number_t numcodes = 2;
--	uint32_t instr;
-+	uint32_t instr = 0;
- 
- 	if (!is_saved_state64(state)) {
- 		panic_with_thread_kernel_state("MSR/MRS trap from 32-bit mode", state);
-@@ -3031,7 +3034,17 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
- 		panic("MSR/MRS trap from kernel mode");
+ 	exception_type_t           exception = EXC_BAD_INSTRUCTION;
+@@ -3135,7 +3138,17 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ 		panic("MSR/MRS trap (ESR 0x%llx) from kernel", esr);
  	}
  
 -	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));

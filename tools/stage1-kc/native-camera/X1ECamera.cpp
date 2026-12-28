@@ -169,7 +169,7 @@ struct KernelOps {
 
     static uint32_t mmAddrCb(void *c, unsigned r)
     {
-        auto *self = static_cast<Ops *>(c);
+        auto *self = static_cast<KernelOps *>(c);
         const char *name = (r == X1E_MM_MXC) ? "mxc.lvl" : ((r == X1E_MM_MMCX) ? "mmcx.lvl" : nullptr);
         uint32_t addr = 0u;
         return (name && self && self->rpmhAddr(name, &addr)) ? addr : 0u;
@@ -177,7 +177,7 @@ struct KernelOps {
 
     static int mmLevelCb(void *c, unsigned r, uint32_t vlvl, uint32_t *hlvl)
     {
-        auto *self = static_cast<Ops *>(c);
+        auto *self = static_cast<KernelOps *>(c);
         const char *name = (r == X1E_MM_MXC) ? "mxc.lvl" : ((r == X1E_MM_MMCX) ? "mmcx.lvl" : nullptr);
         if (!name || !self || !hlvl) return -1;
         QcomRpmhResource res{};
@@ -186,7 +186,7 @@ struct KernelOps {
 
     static int mmSendCb(void *c, const X1EMmCmd *cmds, unsigned count)
     {
-        auto *self = static_cast<Ops *>(c);
+        auto *self = static_cast<KernelOps *>(c);
         if (!self || !self->rscReady || count == 0u) return -1;
         X1ERpmhLockGuard lock;
         uint32_t addrs[X1E_MM_RESOURCES] = {};
