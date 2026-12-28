@@ -630,18 +630,38 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     if (req->newptr)
         return EPERM;
     constexpr size_t kBufSize = 3584u;
-    char *buf = static_cast<char *>(IOMallocData(kBufSize));
-    if (!buf)
+    struct AwdlStatsScratch {
+        char buf[kBufSize];
+        nw_wifi_awdl_status drv;
+        nw_awdl_ua_stats ua;
+        nw_awdl_dp_stats dps;
+        nw_awdl_txq_stats txq;
+        uint32_t reoErr[NW_AWDL_RX_ERR_N];
+        uint32_t rxdmaErr[NW_AWDL_RX_ERR_N];
+        uint32_t txDrops[NW_AWDL_RX_ERR_N];
+        uint32_t dpPhase[NW_AWDL_DP_PHASE_N];
+        uint32_t mon[NW_AWDL_MON_DBG_N];
+        char reoText[96];
+        char rxdmaText[96];
+        char dropText[96];
+        char phaseText[112];
+    };
+    auto *sc = static_cast<AwdlStatsScratch *>(IOMallocZero(sizeof(AwdlStatsScratch)));
+    if (!sc)
         return ENOMEM;
+    char *buf = sc->buf;
     int pos = 0;
     if (!gAwdlStarted || !gAwdlLock || !gAwdlState) {
         pos = snprintf(buf, kBufSize, "started=0 attached=%u\n", gAwdlEthAttached ? 1u : 0u);
         const int err = SYSCTL_OUT(req, buf, static_cast<size_t>(pos > 0 ? pos : 0));
-        IOFreeData(buf, kBufSize);
+        IOFree(sc, sizeof(AwdlStatsScratch));
         return err;
     }
 
-    nw_wifi_awdl_status drv = {};
+    auto &drv = sc->drv;
+    auto &ua = sc->ua;
+    auto &dps = sc->dps;
+    auto &txq = sc->txq;
     nw_wifi_awdl_status_get(&drv);
     uint8_t syncEn = 0, powerOn = 0, sleeping = 0;
     uint32_t operMode = 0, peerTr = 0, explTr = 0, infraTr = 0, svcCnt = 0, advCnt = 0, masterCh = 0, secCh = 0;
@@ -664,28 +684,21 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     memcpy(selfMac, gAwdlState->mac, 6);
     IOLockUnlock(gAwdlLock);
 
-    nw_awdl_ua_stats ua = {};
     const int hasUa = nw_awdl_bridge_ua_stats_get(&ua);
-    nw_awdl_dp_stats dps = {};
     nw_awdl_get_dp_stats(&dps);
     uint32_t capMs = 0u, capGap = 0u, capN = 0u;
     nw_awdl_get_capture(&capMs, &capGap, &capN);
     uint32_t dpStallResets = 0u, dpStallReleases = 0u;
     const uint32_t dpStall = nw_awdl_get_dp_stall(&dpStallResets, &dpStallReleases);
-    uint32_t reoErr[NW_AWDL_RX_ERR_N], rxdmaErr[NW_AWDL_RX_ERR_N];
-    uint32_t txDrops[NW_AWDL_RX_ERR_N];
-    char reoText[96], rxdmaText[96], dropText[96], phaseText[112];
-    uint32_t dpPhase[NW_AWDL_DP_PHASE_N], dpAirCalls = 0u;
-    const int dpAir = nw_awdl_get_dp_airtime(dpPhase, &dpAirCalls);
-    phaseText[0] = '\0';
-    for (unsigned i = 0, n = 0; i < NW_AWDL_DP_PHASE_N && n < sizeof(phaseText); i++)
-        n += static_cast<unsigned>(snprintf(phaseText + n, sizeof(phaseText) - n, i ? ",%u" : "%u", dpPhase[i]));
-    const uint32_t dpDeclined = nw_awdl_get_dp_tx_drops(txDrops);
-    awdlFormatErrors(dropText, sizeof(dropText), txDrops);
-    (void)nw_awdl_get_dp_rx_errors(reoErr, rxdmaErr);
-    awdlFormatErrors(reoText, sizeof(reoText), reoErr);
-    awdlFormatErrors(rxdmaText, sizeof(rxdmaText), rxdmaErr);
-    nw_awdl_txq_stats txq = {};
+    uint32_t dpAirCalls = 0u;
+    const int dpAir = nw_awdl_get_dp_airtime(sc->dpPhase, &dpAirCalls);
+    for (unsigned i = 0, n = 0; i < NW_AWDL_DP_PHASE_N && n < sizeof(sc->phaseText); i++)
+        n += static_cast<unsigned>(snprintf(sc->phaseText + n, sizeof(sc->phaseText) - n, i ? ",%u" : "%u", sc->dpPhase[i]));
+    const uint32_t dpDeclined = nw_awdl_get_dp_tx_drops(sc->txDrops);
+    awdlFormatErrors(sc->dropText, sizeof(sc->dropText), sc->txDrops);
+    (void)nw_awdl_get_dp_rx_errors(sc->reoErr, sc->rxdmaErr);
+    awdlFormatErrors(sc->reoText, sizeof(sc->reoText), sc->reoErr);
+    awdlFormatErrors(sc->rxdmaText, sizeof(sc->rxdmaText), sc->rxdmaErr);
     nw_awdl_get_txq_stats(&txq);
     uint32_t dpEntries = 0u;
     const uint32_t dpBulk = nw_awdl_get_dp_bulk(&dpEntries);
@@ -693,46 +706,54 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const uint32_t ucHold = nw_awdl_get_uc_hold(&ucDrop);
     nw_awdl_get_tx_inflight(&inflCap, &inflBurst);
     uint32_t monPpdu = 0u, monMpdu = 0u;
-    uint32_t mon[NW_AWDL_MON_DBG_N] = {};
-    (void)nw_awdl_mon_stats_get(&monPpdu, &monMpdu, mon);
+    (void)nw_awdl_mon_stats_get(&monPpdu, &monMpdu, sc->mon);
     const uint32_t avgTxUs = (hasUa == 0 && ua.txl_n > 0u) ? (ua.txl_sum_us / ua.txl_n) : 0u;
     const uint32_t avgRocMs = (hasUa == 0 && ua.roc_lat_n > 0u) ? (ua.roc_lat_sum_ms / ua.roc_lat_n) : 0u;
 
-    pos = snprintf(
-        buf, kBufSize,
+    auto appendFmt = [&](int w) {
+        if (w > 0) {
+            pos += w;
+            if (static_cast<size_t>(pos) >= kBufSize)
+                pos = static_cast<int>(kBufSize - 1u);
+        }
+    };
+    appendFmt(snprintf(
+        buf + pos, kBufSize - static_cast<size_t>(pos),
         "started=1 attached=%u power=%u sleep=%u sync=%u drv_en=%u oper_mode=%u is_master=%u ch6_active=%u coex2g=%u idle_ps=%u freq=%u cc=%s%s master_ch=%u sec_ch=%u\n"
         "mac: self=%02x:%02x:%02x:%02x:%02x:%02x master=%02x:%02x:%02x:%02x:%02x:%02x\n"
         "ctrl: traffic=%u(explicit=%u infra=%u) services=%u advertisers=%u\n"
         "proto: psf_tx=%u psf_rx=%u mif_tx=%u mif_rx=%u drv_tx=%u drv_rx=%u drv_drop=%u\n"
-        "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n"
-        "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u again=%u lost=%u free=%u/%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
-        "mon: rxcfg=%d/%d hold=%d cap=%u/%u n=%u uchold=%u ucdrop=%u infl=%u/%u ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n"
-        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u q=%u pass=%u/%u stall=%u:%u/%u reo=%s rxdma=%s bacfg=%u/%u/%u/%u decl=%u drop=%s air=%d:%u deaf=%u phase=%s\n"
-        "peers: count=%u\n",
+        "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n",
         gAwdlEthAttached ? 1u : 0u, powerOn, sleeping, syncEn, drv.enabled, operMode, drv.is_master, drv.ch6_active,
         __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), __atomic_load_n(&gAwdlIdlePs, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, ccLocked ? "(locked)" : "", masterCh, secCh,
         selfMac[0], selfMac[1], selfMac[2], selfMac[3], selfMac[4], selfMac[5],
         drv.master_mac[0], drv.master_mac[1], drv.master_mac[2], drv.master_mac[3], drv.master_mac[4], drv.master_mac[5],
         peerTr, explTr, infraTr, svcCnt, advCnt,
         drv.tx_psf, drv.rx_psf, drv.tx_mif, drv.rx_mif, drv.tx_data, drv.rx_data, drv.rx_dropped,
-        gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop, gAwdlAfRxCount, gAwdlAfRxDrop,
+        gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop, gAwdlAfRxCount, gAwdlAfRxDrop));
+    appendFmt(snprintf(
+        buf + pos, kBufSize - static_cast<size_t>(pos),
+        "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u again=%u lost=%u free=%u/%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
+        "mon: rxcfg=%d/%d hold=%d cap=%u/%u n=%u uchold=%u ucdrop=%u infl=%u/%u ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n",
         ua.txl_n, avgTxUs, ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_OK], ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_DISCARD],
         ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_NOACK], ua.txd_uc_again, ua.dp_lost, ua.txd_uc_free, ua.dp_slots_only, ua.rxd_self_retry, avgRocMs,
         __atomic_load_n(&gAwdlTxp0, __ATOMIC_RELAXED), __atomic_load_n(&gAwdlTxp1, __ATOMIC_RELAXED),
         nw_awdl_diag_rxcfg(0, 0), nw_awdl_get_rxcfg_default(), nw_awdl_get_discovery_hold(), capMs, capGap, capN, ucHold, ucDrop, inflCap, inflBurst, monPpdu, monMpdu,
-        mon[17], mon[18], mon[29], mon[19], mon[12], mon[13], mon[14], mon[15], mon[33], mon[32],
+        sc->mon[17], sc->mon[18], sc->mon[29], sc->mon[19], sc->mon[12], sc->mon[13], sc->mon[14], sc->mon[15], sc->mon[33], sc->mon[32]));
+    appendFmt(snprintf(
+        buf + pos, kBufSize - static_cast<size_t>(pos),
+        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u q=%u pass=%u/%u stall=%u:%u/%u reo=%s rxdma=%s bacfg=%u/%u/%u/%u decl=%u drop=%s air=%d:%u deaf=%u phase=%s\n"
+        "peers: count=%u\n",
         dps.dp_mode, dpBulk, dpEntries, dps.vdev_active, dps.vdev_freq_mhz, dps.vdev_bw_mhz, dps.peers,
         static_cast<unsigned long long>(dps.tcl_tx_ok), static_cast<unsigned long long>(dps.tcl_tx_err),
         static_cast<unsigned long long>(dps.tcl_compl_ok), static_cast<unsigned long long>(dps.tcl_compl_fail),
         dps.last_pkt_type, dps.last_mcs, dps.last_sgi,
         dps.ba_req_rx, dps.ba_resp_tx, dps.ba_req_tx, dps.ba_resp_rx,
         txq.queued, txq.passes_sent, txq.passes_waiting,
-        dpStall, dpStallResets, dpStallReleases, reoText, rxdmaText,
+        dpStall, dpStallResets, dpStallReleases, sc->reoText, sc->rxdmaText,
         nw_awdl_get_dp_ba(NW_AWDL_DP_BA_REQUEST), nw_awdl_get_dp_ba(NW_AWDL_DP_BA_AMPDU),
-        nw_awdl_get_dp_ba(NW_AWDL_DP_BA_RETRIES), nw_awdl_get_dp_ba(NW_AWDL_DP_BA_DECLINE), dpDeclined, dropText, dpAir, dpAirCalls, nw_awdl_get_dp_rebuilds(), phaseText,
-        drv.peer_count);
-    if (pos < 0)
-        pos = 0;
+        nw_awdl_get_dp_ba(NW_AWDL_DP_BA_RETRIES), nw_awdl_get_dp_ba(NW_AWDL_DP_BA_DECLINE), dpDeclined, sc->dropText, dpAir, dpAirCalls, nw_awdl_get_dp_rebuilds(), sc->phaseText,
+        drv.peer_count));
     const unsigned pcnt = drv.peer_count < NW_WIFI_AWDL_MAX_PEERS ? drv.peer_count : NW_WIFI_AWDL_MAX_PEERS;
     for (unsigned i = 0; i < pcnt && static_cast<size_t>(pos) + 176u < kBufSize; i++) {
         const auto &p = drv.peers[i];
@@ -752,7 +773,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         pos = static_cast<int>(kBufSize - 1u);
     buf[pos] = '\0';
     const int err = SYSCTL_OUT(req, buf, static_cast<size_t>(pos + 1));
-    IOFreeData(buf, kBufSize);
+    IOFree(sc, sizeof(AwdlStatsScratch));
     return err;
 }
 

@@ -835,7 +835,7 @@ void NativeAdrenoUserClient::cleanupAllBos()
     if (!fLock || !fBos) return;
     const uint64_t cid = fClientId;
     for (;;) {
-        DetachedBo batch[64];
+        DetachedBo batch[16];
         uint32_t n = 0u;
         bool hasPinned = false;
         IOLockLock(fLock);
@@ -846,10 +846,10 @@ void NativeAdrenoUserClient::cleanupAllBos()
                 hasPinned = true;
                 continue;
             }
-            if (n < 64u) {
+            if (n < 16u) {
                 detachBoSlotLocked(&fBos[i], batch[n++]);
             }
-            if (n == 64u)
+            if (n == 16u)
                 break;
         }
         IOLockUnlock(fLock);
@@ -2498,26 +2498,23 @@ void x1eAdrenoServiceRefreshTelemetry()
 
     X1EGpuFuseInfo fi{};
     x1eGmuGetFuseInfo(&fi);
-    char fb[224];
-    snprintf(fb, sizeof(fb),
+    snprintf(tb, sizeof(tb),
              "ok=%u raw=%#x bin=%u fuseMax=%u cmdDbMax=%u ocMax=%u effMax=%u tmCap=%d contig2m=%d",
              fi.fuseReadOk ? 1u : 0u, fi.rawWord, fi.speedBin,
              fi.fuseMaxOpp, fi.cmdDbMaxOpp, fi.ocMaxOpp, fi.effMaxOpp,
              static_cast<int>(__atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED)),
              __atomic_load_n(&gX1EGpuContig2mAlloc, __ATOMIC_RELAXED));
-    svc->setProperty("X1EGpuFuse", fb);
+    svc->setProperty("X1EGpuFuse", tb);
     svc->setProperty("X1EGpuContig2mMiB",
                      __atomic_load_n(&gContig2mLiveBytes, __ATOMIC_RELAXED) >> 20, 64);
     if (X1EPlatformShared *shared = x1ePlatformShared())
         svc->setProperty("X1EScmCalls", __atomic_load_n(&shared->scmCallCount, __ATOMIC_RELAXED), 64);
-    char sb[256];
-    scanWatchFormat(sb, sizeof(sb), nullptr);
-    svc->setProperty("X1EScanoutSync", sb);
+    scanWatchFormat(tb, sizeof(tb), nullptr);
+    svc->setProperty("X1EScanoutSync", tb);
 
     X1EGpuPreemptStats ps{};
     x1eGpuGetPreemptStats(&ps);
-    char pb[256];
-    snprintf(pb, sizeof(pb),
+    snprintf(tb, sizeof(tb),
              "mode=%u active=%u dead=%u ib1=%u aperture=%#x/%#x r0=%llu r1=%llu trig=%llu comp=%llu nudge=%llu tmo=%llu cpSw=%llu lastUs=%u",
              ps.mode, ps.active ? 1u : 0u, ps.dead ? 1u : 0u, ps.ib1List ? 1u : 0u,
              ps.apertureAvail, ps.apertureRet,
@@ -2529,11 +2526,11 @@ void x1eAdrenoServiceRefreshTelemetry()
              static_cast<unsigned long long>(ps.timeouts),
              static_cast<unsigned long long>(ps.irqCpSw),
              ps.lastSwitchUs);
-    svc->setProperty("X1EGpuPreempt", pb);
+    svc->setProperty("X1EGpuPreempt", tb);
     if (const auto *wt = x1eGpuWaitTelemetry()) {
-        char wb[256] = {};
-        wt->format(wb, sizeof(wb));
-        svc->setProperty("X1EGpuWaitHist", wb);
+        tb[0] = '\0';
+        wt->format(tb, sizeof(tb));
+        svc->setProperty("X1EGpuWaitHist", tb);
     }
 
     x1e_gpu::X1EScanoutUbwcStats us{};
@@ -2542,14 +2539,13 @@ void x1eAdrenoServiceRefreshTelemetry()
         us = gScanoutUbwc.stats();
         IOLockUnlock(gScanoutUbwcLock);
     }
-    char ub[192];
-    snprintf(ub, sizeof(ub), "en=%u active=%u binds=%llu unbinds=%llu lookups=%llu hits=%llu",
+    snprintf(tb, sizeof(tb), "en=%u active=%u binds=%llu unbinds=%llu lookups=%llu hits=%llu",
              x1eGpuGetScanoutUbwcEnabled() ? 1u : 0u, us.activeCount,
              static_cast<unsigned long long>(us.binds),
              static_cast<unsigned long long>(us.unbinds),
              static_cast<unsigned long long>(us.lookups),
              static_cast<unsigned long long>(us.hits));
-    svc->setProperty("X1EGpuScanoutUbwc", ub);
+    svc->setProperty("X1EGpuScanoutUbwc", tb);
 
     X1EGpuSlumberStats ss{};
     x1eGpuGetSlumberStats(&ss);
@@ -2558,10 +2554,9 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuGxPowered", ss.gxPowered);
     uint32_t sc0 = 0u, sc1 = 0u;
     x1eGpuReadScacheRegs(&sc0, &sc1);
-    char lb[96];
-    snprintf(lb, sizeof(lb), "en=%u cntl0=%#x cntl1=%#x",
+    snprintf(tb, sizeof(tb), "en=%u cntl0=%#x cntl1=%#x",
              x1eGpuGetLlcc() ? 1u : 0u, sc0, sc1);
-    svc->setProperty("X1EGpuLlcc", lb);
+    svc->setProperty("X1EGpuLlcc", tb);
 }
 
 void x1eAdrenoServicePeriodicTelemetry()

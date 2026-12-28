@@ -1134,29 +1134,33 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
 static int aneTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr) return EPERM;
-    char buf[1536]{};
+    constexpr size_t kBufLen = 1536u;
+    char *buf = static_cast<char *>(IOMallocZero(kBufLen));
+    if (!buf) return ENOMEM;
     int pos = 0;
     uint32_t opens = __atomic_load_n(&gAneTrace.opens, __ATOMIC_RELAXED);
     uint32_t closes = __atomic_load_n(&gAneTrace.closes, __ATOMIC_RELAXED);
     uint32_t calls = __atomic_load_n(&gAneTrace.calls, __ATOMIC_RELAXED);
-    pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+    pos += snprintf(buf + pos, kBufLen - static_cast<size_t>(pos),
                     "opens=%u closes=%u calls=%u\n", opens, closes, calls);
     if (gAneTrace.lock) {
         IOLockLock(gAneTrace.lock);
         uint32_t total = gAneTrace.wrIdx;
         uint32_t cnt = (total < 16u) ? total : 16u;
         uint32_t start = total - cnt;
-        for (uint32_t i = start; i < total && pos < static_cast<int>(sizeof(buf)) - 80; ++i) {
+        for (uint32_t i = start; i < total && pos < static_cast<int>(kBufLen) - 80; ++i) {
             const AneTraceEntry &e = gAneTrace.ring[i & 31u];
-            pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+            pos += snprintf(buf + pos, kBufLen - static_cast<size_t>(pos),
                             "[%u] pid=%d ucType=%u sel=%u scIn=%u inSz=%u outSz=%u async=%u\n",
                             i, e.pid, e.ucType, e.selector, e.scalarInCnt, e.structInSz, e.structOutSz, e.isAsync);
         }
         IOLockUnlock(gAneTrace.lock);
     }
     if (pos < 0) pos = 0;
-    if (static_cast<size_t>(pos) >= sizeof(buf)) pos = static_cast<int>(sizeof(buf)) - 1;
-    return SYSCTL_OUT(req, buf, static_cast<size_t>(pos) + 1u);
+    if (static_cast<size_t>(pos) >= kBufLen) pos = static_cast<int>(kBufLen) - 1;
+    const int rc = SYSCTL_OUT(req, buf, static_cast<size_t>(pos) + 1u);
+    IOFree(buf, kBufLen);
+    return rc;
 }
 
 static IOService *gIoSurfaceRoot = nullptr;
@@ -2392,6 +2396,14 @@ IOReturn X1ECdspUserClient::handleAneDequeue(IOExternalMethodArguments *args)
     return ret;
 }
 
+struct AneRespHeap {
+    X1ECdspAneResp *ptr = nullptr;
+    AneRespHeap() : ptr(static_cast<X1ECdspAneResp *>(IOMallocZero(sizeof(X1ECdspAneResp)))) {}
+    ~AneRespHeap() { if (ptr) IOFree(ptr, sizeof(X1ECdspAneResp)); }
+    AneRespHeap(const AneRespHeap &) = delete;
+    AneRespHeap &operator=(const AneRespHeap &) = delete;
+};
+
 IOReturn X1ECdspUserClient::handleAneComplete(IOExternalMethodArguments *args)
 {
     if (!args || (!args->structureInput && !args->structureInputDescriptor) ||
@@ -2402,7 +2414,9 @@ IOReturn X1ECdspUserClient::handleAneComplete(IOExternalMethodArguments *args)
     if (__atomic_load_n(&gAneBridgeInit, __ATOMIC_ACQUIRE) != 2u) return kIOReturnNotReady;
     AneBridgeState *br = gAneBridge;
 
-    X1ECdspAneResp localResp{};
+    AneRespHeap respHeap;
+    if (!respHeap.ptr) return kIOReturnNoMemory;
+    X1ECdspAneResp &localResp = *respHeap.ptr;
     if (args->structureInput) {
         memcpy(&localResp, args->structureInput, sizeof(localResp));
     } else {
@@ -2703,6 +2717,10 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
     if (!args || stInSz > X1E_ANE_MAX_STRUCT || scInCnt > 16u || (scInCnt && !args->scalarInput))
         return kIOReturnBadArgument;
 
+    AneRespHeap respHeap;
+    if (!respHeap.ptr) return kIOReturnNoMemory;
+    X1ECdspAneResp &localResp = *respHeap.ptr;
+
     uint64_t ticks = 0ULL;
     nanoseconds_to_absolutetime(15000ULL * 1000000ULL, &ticks);
     const uint64_t endAbs = mach_absolute_time() + ticks;
@@ -2795,7 +2813,6 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
         }
     }
 
-    X1ECdspAneResp localResp{};
     if (slot.state == ANE_SLOT_DONE) {
         // Completion won the race with timeout or interruption.
         waitErr = kIOReturnSuccess;

@@ -1472,12 +1472,16 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         return EPERM;
     if (!gStatsLock)
         return ENOENT;
-    char copy[sizeof(gStatsText)];
+    char *copy = static_cast<char *>(IOMallocData(sizeof(gStatsText)));
+    if (!copy)
+        return ENOMEM;
     IOSimpleLockLock(gStatsLock);
-    const size_t n = gStatsLen < sizeof(copy) ? gStatsLen : sizeof(copy);
+    const size_t n = gStatsLen < sizeof(gStatsText) ? gStatsLen : sizeof(gStatsText);
     memcpy(copy, gStatsText, n);
     IOSimpleLockUnlock(gStatsLock);
-    return SYSCTL_OUT(req, copy, n);
+    const int rc = SYSCTL_OUT(req, copy, n);
+    IOFreeData(copy, sizeof(gStatsText));
+    return rc;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
                   nullptr, 0, statsSysctl, "", "X1E W10: Wi-Fi IRQ, worker, DMA, buffer & ring telemetry");
@@ -1753,16 +1757,26 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_rddm_inject,
                   nullptr, 0, wifiRddmInjectSysctl, "I",
                   "X1E B6: root-only RDDM fault injection (1 with x1e-wifi-debug=1, or 0x5244444d)");
 
+__attribute__((noinline))
 void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint64_t cpuMs, uint64_t stepMs,
                          uint64_t maxStepUs, uint64_t rounds, uint64_t yields, uint32_t framesDelta, uint64_t irqsDelta)
 {
     if (!gStatsLock)
         return;
-    char link[128] = {}, txr[160] = {}, rxs[240] = {}, rings[240] = {};
-    nw_wifi_link_state(link, sizeof(link));
-    nw_wifi_tx_reasons(txr, sizeof(txr));
-    nw_wifi_rx_state(rxs, sizeof(rxs));
-    nw_wifi_ring_state(rings, sizeof(rings));
+    struct StatsScratch {
+        char link[128];
+        char txr[160];
+        char rxs[240];
+        char rings[240];
+        char buf[sizeof(gStatsText)];
+    };
+    auto *sc = static_cast<StatsScratch *>(IOMallocZero(sizeof(StatsScratch)));
+    if (!sc)
+        return;
+    nw_wifi_link_state(sc->link, sizeof(sc->link));
+    nw_wifi_tx_reasons(sc->txr, sizeof(sc->txr));
+    nw_wifi_rx_state(sc->rxs, sizeof(sc->rxs));
+    nw_wifi_ring_state(sc->rings, sizeof(sc->rings));
     nw_buffer_stats bs = {};
     nw_wifi_buffer_stats_get(&bs);
     nw_tx_queue_stats txq = {};
@@ -1801,9 +1815,8 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         rddmSnap = gWifiRddm;
         IOSimpleLockUnlock(gWifiRddmLock);
     }
-    char buf[sizeof(gStatsText)];
     const int n = snprintf(
-        buf, sizeof(buf),
+        sc->buf, sizeof(sc->buf),
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x router=%#llx count=%llu bits=%#x empty=%u msi_delivered=%llu\n"
         "worker: active_permille=%llu cpu_ms=%llu step_ms=%llu max_step_us=%llu rounds=%llu yields=%llu frames_delta=%u irqs_delta=%llu\n"
         "station: stage=%u state=%u freq=%u sig=%d rate_100kbps=%u scans=%u frames=%u bss=%u err=%d\n"
@@ -1826,7 +1839,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         nw_wifi_stats.stage, st.state, st.freq_mhz, st.signal_dbm, st.tx_rate_100kbps,
         nw_wifi_stats.scans, nw_wifi_stats.frames, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err,
         regCc[0] ? regCc : "00", regHw, regActive, reg2g, reg5g, regDfs, reg6g,
-        link[0] ? link : "(none)",
+        sc->link[0] ? sc->link : "(none)",
         static_cast<unsigned long long>(gPoolUsed >> 10), static_cast<unsigned long long>(gPoolPeak >> 10),
         static_cast<unsigned long long>(gPoolLen >> 10), static_cast<unsigned long long>(gPoolFails),
         static_cast<unsigned long long>(bs.skb_allocations), static_cast<unsigned long long>(bs.skb_frees),
@@ -1838,7 +1851,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         static_cast<unsigned long long>(bs.pool_cached_bytes >> 10),
         static_cast<unsigned long long>(bs.pool_cached_blocks),
         static_cast<unsigned long long>(txRefused), static_cast<unsigned long long>(wakeCalls),
-        static_cast<unsigned long long>(wakeSkipped), txr[0] ? txr : "(none)",
+        static_cast<unsigned long long>(wakeSkipped), sc->txr[0] ? sc->txr : "(none)",
         txq.queued_packets, txq.max_packets, txq.peak_packets, txq.peak_bytes >> 10,
         static_cast<unsigned long long>(txq.enqueued), static_cast<unsigned long long>(txq.dequeued),
         static_cast<unsigned long long>(txq.refused_full), static_cast<unsigned long long>(txq.refused_down),
@@ -1846,18 +1859,19 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         static_cast<unsigned long long>(avgBatchTenths % 10ULL),
         static_cast<unsigned long long>(txq.netdev_busy), static_cast<unsigned long long>(txq.netdev_qfull),
         static_cast<unsigned long long>(txq.netdev_peak_packets),
-        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)",
+        sc->rxs[0] ? sc->rxs : "(none)", sc->rings[0] ? sc->rings : "(none)",
         x1e_wifi_rddm::stateName(rddmSnap.state), rddmSnap.crashes,
         rddmSnap.recOk, rddmSnap.recFail, rddmSnap.consecAttempts, rddmSnap.maxAttempts,
         rddmSnap.state == x1e_wifi_rddm::State::Capped ? 1u : 0u);
-    if (n <= 0)
-        return;
-    const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
-    IOSimpleLockLock(gStatsLock);
-    memcpy(gStatsText, buf, len);
-    gStatsText[len] = '\0';
-    gStatsLen = len;
-    IOSimpleLockUnlock(gStatsLock);
+    if (n > 0) {
+        const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
+        IOSimpleLockLock(gStatsLock);
+        memcpy(gStatsText, sc->buf, len);
+        gStatsText[len] = '\0';
+        gStatsLen = len;
+        IOSimpleLockUnlock(gStatsLock);
+    }
+    IOFree(sc, sizeof(StatsScratch));
 }
 
 // Kernel control and sysctl need the BSD layer; wait for it (the worker starts at IOKit time).

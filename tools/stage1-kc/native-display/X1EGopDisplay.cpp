@@ -5008,26 +5008,22 @@ static void x1eBattPublishIoreg()
         gX1EBattSnap.publishCount, gX1EBattSnap.suppressCount, gX1EBattSnap.acGlitchAbsorbed);
     gX1EDisplay->setProperty("X1EBattery", buf);
 
-    char gbuf[384];
-    snprintf(gbuf, sizeof(gbuf),
+    snprintf(buf, sizeof(buf),
         "ver=%d broken=%d rxMsg=%u txMsg=%u rxData=%u unk=%u[%s]",
         (int)gX1EGlink.version_agreed, (int)gX1EGlink.broken,
         gX1EGlink.rx_messages, gX1EGlink.tx_messages, gX1EGlink.rx_data,
         gX1EGlink.unknown_opens, gX1EGlink.unknown_names);
-    gX1EDisplay->setProperty("X1EGlinkStatus", gbuf);
-    char abuf[160];
-    snprintf(abuf, sizeof(abuf), "up=%d sent=%d rx=%u op=0x%08x spfStatus=0x%08x",
+    gX1EDisplay->setProperty("X1EGlinkStatus", buf);
+    snprintf(buf, sizeof(buf), "up=%d sent=%d rx=%u op=0x%08x spfStatus=0x%08x",
              gX1EAudioUp ? 1 : 0, gX1EAudioQuerySent ? 1 : 0, gX1EAudioRxCount,
              gX1EAudioLastOp, gX1EAudioSpfStatus);
-    gX1EDisplay->setProperty("X1EAudioApmProbe", abuf);
+    gX1EDisplay->setProperty("X1EAudioApmProbe", buf);
     if (gX1EQrtrInited || gX1EQrtrEnabled) {
-        char qbuf[512];
-        x1e_qrtr::formatSummary(&gX1EQrtrState, gX1EQrtrChan != nullptr, qbuf, sizeof(qbuf));
-        gX1EDisplay->setProperty("X1EQrtrProbe", qbuf);
+        x1e_qrtr::formatSummary(&gX1EQrtrState, gX1EQrtrChan != nullptr, buf, 512u);
+        gX1EDisplay->setProperty("X1EQrtrProbe", buf);
     }
     if (auto *tp = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE)) {
-        char tbuf[384];
-        snprintf(tbuf, sizeof(tbuf),
+        snprintf(buf, sizeof(buf),
             "en=%d sent=%d rx=%u ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,n=%u,nc=%u)",
             __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED),
             tp->enableSent ? 1 : 0, tp->rxTotal, tp->acksSent,
@@ -5035,12 +5031,11 @@ static void x1eBattPublishIoreg()
             tp->ports[1].valid ? 1 : 0, tp->ports[1].orientation, tp->ports[1].mux, tp->ports[1].pinAssign, tp->ports[1].hpd ? 1 : 0, tp->ports[1].svid,
             tp->ports[2].valid ? 1 : 0, tp->ports[2].orientation, tp->ports[2].mux, tp->ports[2].pinAssign, tp->ports[2].hpd ? 1 : 0, tp->ports[2].svid,
             tp->ucsi.step, tp->ucsi.version ? 1 : 0, tp->ucsi.version, tp->ucsi.cci, tp->ucsi.notifies, tp->ucsi.numConn);
-        gX1EDisplay->setProperty("X1ETypecPan", tbuf);
+        gX1EDisplay->setProperty("X1ETypecPan", buf);
     }
     if (__atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE)) {
-        char dbuf[512];
-        x1e_typec_dp::getStatus(dbuf, sizeof(dbuf));
-        gX1EDisplay->setProperty("X1EDp0Status", dbuf);
+        x1e_typec_dp::getStatus(buf, 512u);
+        gX1EDisplay->setProperty("X1EDp0Status", buf);
     }
 }
 
@@ -6005,10 +6000,14 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_status, CTLTYPE_STRING | CTLFLAG_RD 
 static int x1eAudioStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char out[1536];
-    x1e_audio::formatStatus(out, sizeof(out));
+    constexpr size_t kBufLen = 1536u;
+    char *out = static_cast<char *>(IOMallocZero(kBufLen));
+    if (!out) return ENOMEM;
+    x1e_audio::formatStatus(out, kBufLen);
     if (gX1EDisplay) gX1EDisplay->setProperty("X1EAudioStatus", out);
-    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+    const int rc = SYSCTL_OUT(req, out, strlen(out) + 1u);
+    IOFree(out, kBufLen);
+    return rc;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             nullptr, 0, x1eAudioStatusSysctl, "A",
@@ -11948,8 +11947,12 @@ void XnuDisplay::tracePublish(bool summary)
     }
     if (!summary)
         return;
-    uint32_t intervalBins[kTraceBins];
-    uint32_t latencyBins[kTraceBins];
+    constexpr size_t kBinsBytes = sizeof(uint32_t) * kTraceBins * 2u;
+    uint32_t *bins = static_cast<uint32_t *>(IOMallocZero(kBinsBytes));
+    if (!bins)
+        return;
+    uint32_t *intervalBins = bins;
+    uint32_t *latencyBins = bins + kTraceBins;
     uint32_t hwFrames[6];
     uint64_t presents = 0;
     for (uint32_t i = 0; i < kTraceBins; i++) {
@@ -11967,6 +11970,7 @@ void XnuDisplay::tracePublish(bool summary)
               traceBinPercentile(latencyBins, kTraceBins, 99), hwFrames[0], hwFrames[1], hwFrames[2], hwFrames[3],
               hwFrames[4], hwFrames[5], fTraceMerged, fDpuMilliHz);
     }
+    IOFree(bins, kBinsBytes);
 }
 
 void XnuDisplay::publishDpuDiagProperties_gated()

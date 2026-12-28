@@ -1401,6 +1401,15 @@ static bool allocAndMapDma(DmaBuf &buf, uint32_t iovaBase, uint32_t bytes)
 /* =========================================================================
  * 3. Firmware MDT load + PAS 9 + MP_VIDEO_VAR + VPU33 Boot & SYS_INIT
  * ========================================================================= */
+/* Heap-backed QcomMdtImage (~3.8 KiB) to stay well under the 2 KiB kernel stack frame limit. */
+struct MdtHeapBuf {
+    QcomMdtImage *ptr = nullptr;
+    MdtHeapBuf() : ptr(static_cast<QcomMdtImage *>(IOMallocZero(sizeof(QcomMdtImage)))) {}
+    ~MdtHeapBuf() { if (ptr) IOFree(ptr, sizeof(QcomMdtImage)); }
+    MdtHeapBuf(const MdtHeapBuf &) = delete;
+    MdtHeapBuf &operator=(const MdtHeapBuf &) = delete;
+};
+
 static int loadAndAuthFirmwareLocked()
 {
     if (gVpu.fwAuthed) return 0;
@@ -1413,7 +1422,13 @@ static int loadAndAuthFirmwareLocked()
         return -2;
     }
 
-    QcomMdtImage mdt{};
+    MdtHeapBuf mdtBuf;
+    if (!mdtBuf.ptr) {
+        x1e_adsp_fw_close(file);
+        setFail(11, -12, "qcom_mdt alloc failed");
+        return -12;
+    }
+    QcomMdtImage &mdt = *mdtBuf.ptr;
     rc = qcom_mdt_parse(&mdt, fsz, fwReadAdapter, file);
     if (rc != 0) {
         x1e_adsp_fw_close(file);
@@ -2585,8 +2600,10 @@ static int runReadOnlyProbeLocked()
     void *file = nullptr;
     uint64_t fsz = 0;
     int frc = x1e_adsp_fw_open(kDefaultFwPath, &file, &fsz);
-    QcomMdtImage mdt{};
-    int mrc = (frc == 0 && file) ? qcom_mdt_parse(&mdt, fsz, fwReadAdapter, file) : -2;
+    MdtHeapBuf mdtBuf;
+    int mrc = (frc == 0 && file && mdtBuf.ptr) ? qcom_mdt_parse(mdtBuf.ptr, fsz, fwReadAdapter, file) : -2;
+    const uint32_t mdtSegs = mdtBuf.ptr ? mdtBuf.ptr->count : 0u;
+    const uint32_t mdtRel = (mdtBuf.ptr && mdtBuf.ptr->relocatable) ? 1u : 0u;
     if (file) x1e_adsp_fw_close(file);
 
     ScmResult sup = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED,
@@ -2637,7 +2654,7 @@ static int runReadOnlyProbeLocked()
     gVpu.lastErr = 0;
     snprintf(gVpu.detail, sizeof(gVpu.detail),
              "probe fw=%lluB mdt=%d(segs=%u,rel=%u) pas9=%lld/%#llx gccAhb=%#x axi0=%#x db=%#x/%#x/%#x smr=%d/%d",
-             (unsigned long long)fsz, mrc, mdt.count, mdt.relocatable ? 1u : 0u,
+             (unsigned long long)fsz, mrc, mdtSegs, mdtRel,
              (long long)sup.x0, (unsigned long long)sup.x1, ahb, axi0,
              mxcAddr, mmcxAddr, mm1Addr, smrHit0, smrHit1);
     IOLog("[x1e-vpu33] %s\n", gVpu.detail);
