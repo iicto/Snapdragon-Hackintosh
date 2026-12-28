@@ -251,11 +251,64 @@ static void test_8threads_x_200_concurrent_with_teardown() {
            (unsigned long long)reapedTotal.load());
 }
 
+static void test_dynamic_max_workers_scaling() {
+    using Pool = AirCompilerPool<FakeCompiler>;
+    FakeFactory fac;
+    Pool pool;
+    assert(pool.init(4u, &FakeFactory::create, &FakeFactory::destroy, &fac));
+    assert(pool.maxWorkers() == 4u);
+
+    // Hold all 4 initial slots, then raise maxWorkers to 8 from another thread while a 5th waiter blocks.
+    Pool::Lease held[4];
+    for (int i = 0; i < 4; ++i) {
+        held[i] = pool.acquire(0x43050c01u, mono_ns());
+        assert(held[i].valid());
+    }
+    std::atomic<bool> fifthEntered{false};
+    std::atomic<int> fifthSlot{-1};
+    std::thread waiter([&]() {
+        fifthEntered.store(true, std::memory_order_release);
+        auto l = pool.acquire(0x43050c01u, mono_ns());
+        assert(l.valid());
+        fifthSlot.store(l.slot, std::memory_order_release);
+        bool arm = false;
+        pool.release(l, mono_ns(), &arm);
+    });
+    while (!fifthEntered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(fifthSlot.load(std::memory_order_acquire) == -1);
+
+    assert(pool.setMaxWorkers(8u) == 8u);
+    assert(pool.maxWorkers() == 8u);
+    waiter.join();
+    assert(fifthSlot.load(std::memory_order_acquire) >= 4);
+
+    // Shrink back to 4 while a high slot (>=4) is in flight and ensure release() does not leak it.
+    auto high = pool.acquire(0x43050c01u, mono_ns());
+    assert(high.valid() && high.slot >= 4);
+    assert(pool.setMaxWorkers(4u) == 4u);
+    bool arm = false;
+    pool.release(high, mono_ns(), &arm);
+    for (int i = 0; i < 4; ++i) {
+        pool.release(held[i], mono_ns(), &arm);
+    }
+
+    uint64_t rearm = 0ULL;
+    const uint32_t reaped = pool.teardownIdle(mono_ns() + 1000000000ULL, 1000ULL, &rearm);
+    assert(reaped == 5u && rearm == 0ULL && !pool.hasAnyAlive());
+    pool.shutdown();
+    assert(fac.created.load() == fac.destroyed.load());
+    printf("PASS: test_dynamic_max_workers_scaling\n");
+}
+
 int main() {
     test_env_parser();
     test_warm_reuse_and_idle_teardown();
     test_workers_one_serial();
     test_8threads_x_200_concurrent_with_teardown();
+    test_dynamic_max_workers_scaling();
     printf("ALL X1EAirCompilerPool TESTS PASSED!\n");
     return 0;
 }

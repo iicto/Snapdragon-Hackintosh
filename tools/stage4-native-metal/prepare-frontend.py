@@ -1251,7 +1251,7 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
             if (asyncSt->_dev) {
                 const uint64_t now = nm_v2_uptime_ns();
                 const uint64_t left = (now < asyncDeadlineNs) ? (asyncDeadlineNs - now) : 1ULL;
-                const int32_t wrc = nm_v2_wait_fence(asyncSt->_dev, asyncFence, left);
+                const int32_t wrc = nm_v2_wait_fence_no_spin(asyncSt->_dev, asyncFence, left);
                 const BOOL tailRetired = (wrc == NM_V2_OK);
                 allRetired = (asyncAllSegRetired && tailRetired);
                 finalRc = (wrc == NM_V2_ERR_TIMEOUT)
@@ -1397,6 +1397,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = approximate_bicubic_with_linear(text)
     text = single_flight_air_compile(text)
     text = compact_draw_bundle_and_cached_state(text)
+    text = wave4a_parallel_compile_and_device_spi(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -2167,14 +2168,15 @@ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
         sCompileSem = dispatch_semaphore_create(3);
     });""",
         """// Bounded async shader/PSO compile helper: dispatches on the caller's QoS queue (capped at
-// USER_INITIATED via nm_v2_async_compile_queue) while capping concurrent compilations to 4 so
-// all 4 AIR compiler pool slots stay fed without starving foreground render/submit threads.
+// USER_INITIATED via nm_v2_async_compile_queue) while capping concurrent compilations to 8 so
+// dynamic 4 -> 8 worker scaling (shouldMaximizeConcurrentCompilation) stays fed; AirCompilerPool
+// itself enforces the active 4 or 8 concurrency ceiling.
 static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
     if (!block) return;
     static dispatch_semaphore_t sCompileSem = nil;
     static dispatch_once_t sOnce;
     dispatch_once(&sOnce, ^{
-        sCompileSem = dispatch_semaphore_create(4);
+        sCompileSem = dispatch_semaphore_create(8);
     });""",
     )
     # Replace BOTH single-compiler acquire blocks in nm_v2_compile_air_function_ex (cached & non-cached #else)
@@ -3029,6 +3031,75 @@ def compact_draw_bundle_and_cached_state(text):
 
     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
     NMV2DeviceState *constDevSt = emittedBindless ? cachedDevSt : nil;""",
+    )
+    return text
+
+
+def wave4a_parallel_compile_and_device_spi(text):
+    """Port TurnipMetal 48ec2c3 multi-process XPC compiler SPI + dynamic shouldMaximizeConcurrentCompilation (4 -> 8)."""
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+    x1e_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
+    std::mutex _airInFlightMutex;
+    std::unordered_map<std::string, std::shared_ptr<void>> _airInFlightCompiles;
+#endif""",
+        """#if NM_V2_HAS_AIR_COMPILER
+    x1e_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
+    std::mutex _airInFlightMutex;
+    std::unordered_map<std::string, std::shared_ptr<void>> _airInFlightCompiles;
+#endif
+    std::atomic<bool> _maximizeConcurrentCompile;""",
+    )
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+    (void)_airCompilerPool.init(nm_v2_air_compiler_workers_from_env(),
+                                &nm_v2_air_pool_create_cb,
+                                &nm_v2_air_pool_destroy_cb,
+                                nullptr);
+#endif""",
+        """    _maximizeConcurrentCompile.store(false, std::memory_order_relaxed);
+#if NM_V2_HAS_AIR_COMPILER
+    (void)_airCompilerPool.init(nm_v2_air_compiler_workers_from_env(),
+                                &nm_v2_air_pool_create_cb,
+                                &nm_v2_air_pool_destroy_cb,
+                                nullptr);
+#endif""",
+    )
+    text = replace_once(
+        text,
+        "- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }\n- (NSUInteger)maxThreadgroupMemoryLength { return 32768; }",
+        """- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
+- (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+// Wave 4A (TurnipMetal 48ec2c3): Apple's MTLCompilerService serializes third-party drivers
+// inside one XPC process. Request 1 thread per process (4 default, 8 max on 12-core X1E) so
+// source/cl2Metal compiles run in parallel without unbounded memory blowup, and scale the
+// in-process X1EAirCompilerPool from 4 -> 8 workers when shouldMaximizeConcurrentCompilation=YES.
+- (int)threadsPerCompilerProcess { return 1; }
+- (int)defaultCompilerProcessesCount { return 4; }
+- (int)maximumCompilerProcessesCount { return 8; }
+- (BOOL)shouldMaximizeConcurrentCompilation {
+    NMV2DeviceState *st = nm_v2_state(self);
+    return (st && st->_maximizeConcurrentCompile.load(std::memory_order_acquire)) ? YES : NO;
+}
+- (void)setShouldMaximizeConcurrentCompilation:(BOOL)maximize {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st) return;
+    st->_maximizeConcurrentCompile.store(maximize ? true : false, std::memory_order_release);
+#if NM_V2_HAS_AIR_COMPILER
+    const uint32_t baseWorkers = nm_v2_air_compiler_workers_from_env();
+    const uint32_t target = maximize ? x1e_air_pool::AirCompilerPool<NmAirCompiler>::kMaxWorkers : baseWorkers;
+    (void)st->_airCompilerPool.setMaxWorkers(target);
+#endif
+}
+- (NSUInteger)maximumConcurrentCompilationTaskCount {
+    NMV2DeviceState *st = nm_v2_state(self);
+#if NM_V2_HAS_AIR_COMPILER
+    if (st) return (NSUInteger)st->_airCompilerPool.maxWorkers();
+#endif
+    return (st && st->_maximizeConcurrentCompile.load(std::memory_order_acquire)) ? 8u : 4u;
+}""",
     )
     return text
 

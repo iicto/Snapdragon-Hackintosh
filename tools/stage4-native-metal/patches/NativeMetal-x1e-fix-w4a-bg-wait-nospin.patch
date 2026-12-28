@@ -1,0 +1,111 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1375b40..8d014f8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7337,7 +7337,7 @@ - (void)_retireOrDeferDirectLease:(uint64_t)leaseId
+             NmV2Device *d = box ? box->_dev : nullptr;
+             int32_t reapRc = NM_V2_ERR_FAULT;
+             if (d) {
+-                reapRc = nm_v2_wait_fence(d, fenceValue, nm_v2_fence_wait_timeout_ns());
++                reapRc = nm_v2_wait_fence_no_spin(d, fenceValue, nm_v2_fence_wait_timeout_ns());
+             }
+             if (strongSelf) {
+                 [strongSelf _endInFlightDirectLease:leaseId fenceRetired:(reapRc == NM_V2_OK)];
+@@ -21816,7 +21816,7 @@ - (void)_executeCommitOnSubmitQueue {
+                             NMV2BackendBox *sigBox = st->_backendBox;
+                             dispatch_async(st->_completionQueue, ^{
+                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
+-                                if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
++                                if (sigDev && nm_v2_wait_fence_no_spin(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
+                                     for (NMV2PendingEventOp *sig in asyncSigs) {
+                                         if (sig->_event) {
+                                             [sig->_event _signalFromGpuOrCpu:sig->_value];
+@@ -22281,7 +22281,7 @@ - (void)_executeCommitOnSubmitQueue {
+                 const int32_t wrc = x1e_surface::wait(
+                     &self->_surfaceWait, self->_deviceState == st && self->_fenceValue == submittedFence,
+                     remainingWaitNs(), [&](uint64_t budget) {
+-                        return nm_v2_wait_fence(st->_dev, submittedFence, budget);
++                        return nm_v2_wait_fence_no_spin(st->_dev, submittedFence, budget);
+                     });
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index de1b9ba..5045d3f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -1027,6 +1027,7 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
+                                       uint32_t import_seed_count,
+                                       uint64_t *out_fence_value);
+ int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
++int32_t nm_v2_wait_fence_no_spin(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
+ 
+ uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
+ uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 1e9afd6..9aeb151 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -8618,12 +8618,13 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
+     })
+ }
+ 
+-#[unsafe(no_mangle)]
+-pub extern "C" fn nm_v2_wait_fence(
++fn nm_v2_wait_fence_impl(
+     dev: *mut NmV2Device,
+     fence_value: u64,
+     timeout_ns: u64,
++    allow_spin: bool,
+ ) -> i32 {
++    let _ = allow_spin;
+     guard_ffi(|| {
+         if dev.is_null() {
+             return NM_V2_ERR_INVALID_ARG;
+@@ -8677,7 +8678,7 @@ pub extern "C" fn nm_v2_wait_fence(
+                                 }
+                             }
+                         }
+-                        if !hw_already_retired && timeout_ns > 0 {
++                        if allow_spin && !hw_already_retired && timeout_ns > 0 {
+                             let spin_ns = wait_spin_budget_ns().min(timeout_ns);
+                             if spin_ns > 0 {
+                                 let spin_limit = std::time::Duration::from_nanos(spin_ns);
+@@ -8889,6 +8890,29 @@ pub extern "C" fn nm_v2_wait_fence(
+ }
+ 
+ /// Required linear row alignment for `requiredLinearTextureBytesPerRowForDescriptor:` SPI.
++/// Foreground fence wait (keeps the 45 us user-space status-page spin budget for
++/// low-latency synchronous `waitUntilCompleted` / inline waits).
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_wait_fence(
++    dev: *mut NmV2Device,
++    fence_value: u64,
++    timeout_ns: u64,
++) -> i32 {
++    nm_v2_wait_fence_impl(dev, fence_value, timeout_ns, true)
++}
++
++/// Wave 4A (TurnipMetal def7af6): Background completion / retirement fence wait.
++/// Performs the lock-free `retired_fence` and single RO status-page check, then sleeps
++/// directly in Method 22 (`WAIT_FENCE`) without burning 45 us spinning across cores.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_wait_fence_no_spin(
++    dev: *mut NmV2Device,
++    fence_value: u64,
++    timeout_ns: u64,
++) -> i32 {
++    nm_v2_wait_fence_impl(dev, fence_value, timeout_ns, false)
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_required_linear_bytes_per_row(
+     pixel_format: u16,
+@@ -11647,6 +11671,8 @@ mod tests {
+         let mut fence3 = 0u64;
+         assert_eq!(nm_v2_batch_commit(dev, batch3, &mut fence3), NM_V2_OK);
+         assert_eq!(nm_v2_wait_fence(dev, fence3, 1_000_000), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence_no_spin(dev, fence3, 1_000_000), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence_no_spin(dev, 0, 0), NM_V2_OK);
+         nm_v2_batch_destroy(batch3);
+ 
+         let mut t3 = NmV2TelemetrySnapshot::default();

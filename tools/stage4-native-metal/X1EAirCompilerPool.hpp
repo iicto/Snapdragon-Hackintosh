@@ -101,7 +101,26 @@ public:
     }
 
     uint32_t maxWorkers() const noexcept {
-        return maxWorkers_;
+        return __atomic_load_n(&maxWorkers_, __ATOMIC_ACQUIRE);
+    }
+
+    // Dynamically adjust active concurrency bound (e.g. Metal shouldMaximizeConcurrentCompilation
+    // toggling 4 -> 8 workers). Existing in-flight slots >= newMax remain valid and can be
+    // released/reaped safely because release()/teardownIdle() bound-check against kMaxWorkers.
+    uint32_t setMaxWorkers(uint32_t workers) noexcept {
+        const uint32_t clamped = clampWorkerCount(workers);
+        if (!initialized_) {
+            __atomic_store_n(&maxWorkers_, clamped, __ATOMIC_RELEASE);
+            return clamped;
+        }
+        pthread_mutex_lock(&mu_);
+        const uint32_t prev = maxWorkers_;
+        __atomic_store_n(&maxWorkers_, clamped, __ATOMIC_RELEASE);
+        if (clamped > prev) {
+            pthread_cond_broadcast(&cv_);
+        }
+        pthread_mutex_unlock(&mu_);
+        return clamped;
     }
 
     // Acquire an exclusive compiler handle for the calling thread.
@@ -170,7 +189,7 @@ public:
         if (outNeedArmTeardown) {
             *outNeedArmTeardown = false;
         }
-        if (!initialized_ || lease.slot < 0 || static_cast<uint32_t>(lease.slot) >= maxWorkers_) {
+        if (!initialized_ || lease.slot < 0 || static_cast<uint32_t>(lease.slot) >= kMaxWorkers) {
             return;
         }
         pthread_mutex_lock(&mu_);
