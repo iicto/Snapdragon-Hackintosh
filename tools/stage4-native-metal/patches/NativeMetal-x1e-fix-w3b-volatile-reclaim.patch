@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 8753b68..257010c 100644
+index 8753b68..1375b40 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -11509,8 +11509,40 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
@@ -123,7 +123,7 @@ index 8753b68..257010c 100644
                  _purgedAllocBytes = _res.size_bytes;
                  toDestroy = _res;
                  _res = NmV2ResourceInfo{};
-@@ -12517,12 +12584,10 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+@@ -12517,12 +12584,9 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
              if (untrack) [st _untrackVolatileResource:self expectedGen:newGen];
              if (oldSlot != 0u) [st _freeTier2TexSlot:oldSlot];
          }
@@ -136,7 +136,6 @@ index 8753b68..257010c 100644
 +        if (toDestroy.token_id != 0 && dev) {
 +            nm_v2_resource_destroy(dev, toDestroy.token_id, toDestroy.token_generation,
 +                                   toDestroy.token_kind, toDestroy.token_flags);
-+        }
          }
          return prev;
      }

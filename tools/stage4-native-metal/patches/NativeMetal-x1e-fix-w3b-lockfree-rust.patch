@@ -1,5 +1,5 @@
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index 5e1c168..4c14a81 100644
+index 5e1c168..a2def42 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
 @@ -1760,6 +1760,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
@@ -18,7 +18,7 @@ index 5e1c168..4c14a81 100644
          if st.faults != self.last_faults {
              let before = self.last_faults;
              self.last_faults = st.faults;
-@@ -1786,6 +1795,356 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -1786,6 +1795,398 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
          Ok(st)
      }
  
@@ -114,18 +114,24 @@ index 5e1c168..4c14a81 100644
 +        prep: PreparedOwnedBoAlloc,
 +        outcome: PreparedOwnedBoAllocOutcome,
 +    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
++        self.last_failed_rollback_token = None;
 +        let mapped = match outcome.result {
 +            Ok(m) => m,
 +            Err(e) => {
++                let iova_rng = if self.address_space_generation == prep.as_generation {
++                    Some((prep.iova, prep.aligned_sz))
++                } else {
++                    None
++                };
 +                if let Some((handle, rem_tok, rem_ptr)) = outcome.failed_cleanup {
 +                    self.cleanup_or_quarantine_alloc_bo(
 +                        prep.req.kind,
 +                        handle,
 +                        rem_tok,
 +                        rem_ptr,
-+                        Some((prep.iova, prep.aligned_sz)),
++                        iova_rng,
 +                    );
-+                } else {
++                } else if self.address_space_generation == prep.as_generation {
 +                    self.iova_alloc.free(prep.iova, prep.aligned_sz);
 +                }
 +                return Err(e);
@@ -137,9 +143,11 @@ index 5e1c168..4c14a81 100644
 +                mapped.handle,
 +                mapped.cpu_token,
 +                mapped.cpu_ptr,
-+                Some((prep.iova, prep.aligned_sz)),
++                None,
 +            );
-+            return Err(XnuAdrenoError::StaleGeneration);
++            return Err(XnuAdrenoError::InvalidArgument(
++                "address_space_generation changed during unlocked BO alloc",
++            ));
 +        }
 +        if prep.is_ubwc && mapped.cpu_ptr.is_some_and(|p| !p.is_null()) && prep.ubwc_flag_bytes > 0 {
 +            if let Some(ptr) = mapped.cpu_ptr {
@@ -230,6 +238,14 @@ index 5e1c168..4c14a81 100644
 +        host_ptr: u64,
 +    ) -> Result<PreparedHostImport, XnuAdrenoError> {
 +        self.last_failed_rollback_token = None;
++        if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
++            return Err(XnuAdrenoError::InvalidArgument(
++                "UBWC 4.0 layout is not supported for external host-imported surfaces",
++            ));
++        }
++        if (self.params.flags & params_flags::HOST_IMPORT) == 0 {
++            return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
++        }
 +        let page_sz = u64::from(ADRENO740_PAGE_BYTES);
 +        let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
 +        if !align.is_power_of_two() {
@@ -267,18 +283,24 @@ index 5e1c168..4c14a81 100644
 +        prep: PreparedHostImport,
 +        outcome: PreparedHostImportOutcome,
 +    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
++        self.last_failed_rollback_token = None;
 +        let mapped = match outcome.result {
 +            Ok(m) => m,
 +            Err(e) => {
++                let iova_rng = if self.address_space_generation == prep.as_generation {
++                    Some((prep.iova, prep.aligned_sz))
++                } else {
++                    None
++                };
 +                if let Some(handle) = outcome.failed_cleanup_handle {
 +                    self.cleanup_or_quarantine_alloc_bo(
 +                        prep.req.kind,
 +                        handle,
 +                        None,
 +                        None,
-+                        Some((prep.iova, prep.aligned_sz)),
++                        iova_rng,
 +                    );
-+                } else {
++                } else if self.address_space_generation == prep.as_generation {
 +                    self.iova_alloc.free(prep.iova, prep.aligned_sz);
 +                }
 +                return Err(e);
@@ -290,15 +312,33 @@ index 5e1c168..4c14a81 100644
 +                mapped.handle,
 +                None,
 +                None,
-+                Some((prep.iova, prep.aligned_sz)),
++                None,
 +            );
-+            return Err(XnuAdrenoError::StaleGeneration);
++            return Err(XnuAdrenoError::InvalidArgument(
++                "address_space_generation changed during unlocked host import",
++            ));
 +        }
 +        let ro_scanout_flag = if metal_plan::is_compressed_format(prep.req.pixel_format) {
 +            0
 +        } else {
 +            visibility_flags::SCANOUT_COMPATIBLE
 +        };
++        let mut gmem_flag = 0u32;
++        let bpp = metal_plan::bytes_per_pixel_gmem(prep.req.pixel_format);
++        if prep.req.width > 0
++            && prep.req.height > 0
++            && bpp > 0
++            && prep.req.stride_bytes > 0
++            && (prep.req.stride_bytes & 63) == 0
++        {
++            let aligned_w = ((prep.req.width + 15) / 16) * 16;
++            let aligned_h = ((prep.req.height + 3) / 4) * 4;
++            let req_row = u64::from(aligned_w).saturating_mul(u64::from(bpp));
++            let req_bytes = u64::from(prep.req.stride_bytes).saturating_mul(u64::from(aligned_h));
++            if u64::from(prep.req.stride_bytes) >= req_row && prep.aligned_sz >= req_bytes {
++                gmem_flag = visibility_flags::GMEM_APPROVED_BY_BACKEND;
++            }
++        }
 +        let effective_gpu_ro = (mapped.mapped_permissions & map_perm::WRITE) == 0;
 +        let (eff_coherency, eff_vis_flags, eff_gpu_access_mask) = if effective_gpu_ro {
 +            if prep.owned_coherent {
@@ -317,12 +357,14 @@ index 5e1c168..4c14a81 100644
 +                )
 +            }
 +        } else {
++            let mut rw_flags = visibility_flags::EXTERNAL_SHARED | ro_scanout_flag | gmem_flag;
++            if !prep.owned_coherent || prep.force_import_nc {
++                rw_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
++                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
++            }
 +            (
 +                CoherencyMode::HostImportExplicitMaint,
-+                visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
-+                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU
-+                    | visibility_flags::EXTERNAL_SHARED
-+                    | ro_scanout_flag,
++                rw_flags,
 +                map_perm::READ | map_perm::WRITE,
 +            )
 +        };
@@ -363,7 +405,7 @@ index 5e1c168..4c14a81 100644
 +                iova: mapped.mapped_iova,
 +                size_bytes: prep.aligned_sz,
 +                as_generation: self.address_space_generation,
-+                cpu_ptr: None,
++                cpu_ptr: Some(prep.host_ptr as *mut u8),
 +                cpu_token: None,
 +                is_imported: true,
 +                descriptor,
@@ -375,7 +417,7 @@ index 5e1c168..4c14a81 100644
      pub fn query_timestamp(&mut self) -> Result<u64, XnuAdrenoError> {
          let mut ts = NativeAdrenoAbiTimestamp::default();
          self.transport
-@@ -2762,6 +3121,301 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
+@@ -2762,6 +3163,301 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
      }
  }
  
@@ -1041,7 +1083,7 @@ index c25c8c8..fa8e551 100644
                  body_words = body_words.saturating_add(44);
                  any_vp = true;
 diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
-index 45282f7..8232248 100644
+index 45282f7..1517a96 100644
 --- a/rust/metal-plan/src/resource.rs
 +++ b/rust/metal-plan/src/resource.rs
 @@ -285,11 +285,26 @@ impl BindlessDescriptorPool {
@@ -1161,6 +1203,14 @@ index 45282f7..8232248 100644
          for (key, prev) in self.tx_undo.drain(..).rev() {
              match prev {
                  Some(v) => {
+@@ -773,6 +831,7 @@ impl ResourceRegistry {
+             leases: FxHashMap::with_capacity_and_hasher(requested.len(), Default::default()),
+             tx_active: false,
+             tx_undo: Vec::new(),
++            recent: [((0, 0), 0); 64],
+         };
+         for (token, access) in requested.iter() {
+             let first = self.get_live(token)?;
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
 index ac3ac73..1e9afd6 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
