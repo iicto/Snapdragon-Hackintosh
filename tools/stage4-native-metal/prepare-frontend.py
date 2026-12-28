@@ -1399,6 +1399,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = compact_draw_bundle_and_cached_state(text)
     text = wave4a_parallel_compile_and_device_spi(text)
     text = wave4b_compute_wg256_and_rog_barrier(text)
+    text = wave5a_volatile_coherent_skip(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -3489,6 +3490,33 @@ def wave4b_compute_wg256_and_rog_barrier(text):
         """    _lastRecordedReadIbEnd = 0ULL;
     _orderedFsTracker.reset();
     memset(_useMemo, 0, sizeof(_useMemo));""",
+    )
+    return text
+
+
+def wave5a_volatile_coherent_skip(text):
+    """Wave 5A: Skip redundant FFI mark_cpu_written on volatile re-alloc zeroing when BO is OwnedCoherent."""
+    text = replace_once(
+        text,
+        """                        memset(info.cpu_ptr, 0, (size_t)zb);
+                        nm_v2_resource_mark_cpu_written(dev, info.token_id, info.token_generation,
+                                                        info.token_kind, info.token_flags);""",
+        """                        memset(info.cpu_ptr, 0, (size_t)zb);
+                        if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+                            nm_v2_resource_mark_cpu_written(dev, info.token_id, info.token_generation,
+                                                            info.token_kind, info.token_flags);
+                        }""",
+    )
+    text = replace_once(
+        text,
+        """                            memset(info.cpu_ptr, 0, (size_t)zb);
+                            nm_v2_resource_mark_cpu_written(dev, info.token_id, info.token_generation,
+                                                            info.token_kind, info.token_flags);""",
+        """                            memset(info.cpu_ptr, 0, (size_t)zb);
+                            if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+                                nm_v2_resource_mark_cpu_written(dev, info.token_id, info.token_generation,
+                                                                info.token_kind, info.token_flags);
+                            }""",
     )
     return text
 
