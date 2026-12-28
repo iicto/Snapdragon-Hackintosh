@@ -1,0 +1,142 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8753b68..257010c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11509,8 +11509,40 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+         }
+     }
+     if (state == MTLPurgeableStateEmpty) {
+-        NmV2ResourceInfo toDestroy{};
++        NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
++        NmV2ResourceInfo cand{};
+         MTLPurgeableState prev = MTLPurgeableStateNonVolatile;
++        NMV2_LOCK_RAW(_purgeLock) {
++            prev = nm_v2_effective_purge_state(_purgeableState, _backingPurged);
++            if (![self _isPurgeableEligibleLocked]) {
++                _purgeableState = MTLPurgeableStateNonVolatile;
++                _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
++                return prev;
++            }
++            cand = _res;
++        }
++        if (cand.token_id != 0 && dev) {
++            uint32_t reusable = 0u;
++            if (nm_v2_resource_try_retire_for_reuse(dev, cand.token_id, cand.token_generation,
++                                                    cand.token_kind, cand.token_flags, &reusable) != NM_V2_OK ||
++                reusable == 0u) {
++                // Volatile BO still has active GPU leases: defer physical release to immediate-TTL
++                // Volatile sweep so it is freed as soon as in-flight GPU work completes.
++                BOOL track = NO;
++                NMV2_LOCK_RAW(_purgeLock) {
++                    prev = nm_v2_effective_purge_state(_purgeableState, _backingPurged);
++                    if (!_backingPurged && [self _isPurgeableEligibleLocked]) {
++                        _purgeableState = MTLPurgeableStateVolatile;
++                        _volatileSinceNs = 0ULL;
++                        _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
++                        track = YES;
++                    }
++                }
++                if (track && st) [st _trackVolatileResource:self];
++                return prev;
++            }
++        }
++        NmV2ResourceInfo toDestroy{};
+         BOOL untrack = NO;
+         uint64_t newGen = 0ULL;
+         NMV2_LOCK_RAW(_purgeLock) {
+@@ -11521,6 +11553,10 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+                 return prev;
+             }
+             if (_res.token_id != 0) {
++                if (cand.token_id != 0 &&
++                    (_res.token_id != cand.token_id || _res.token_generation != cand.token_generation)) {
++                    return prev;
++                }
+                 _purgedAllocBytes = _res.size_bytes ? _res.size_bytes : (uint64_t)_length;
+                 toDestroy = _res;
+                 _res = NmV2ResourceInfo{};
+@@ -11532,12 +11568,9 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+             untrack = YES;
+         }
+         if (untrack && st) [st _untrackVolatileResource:self expectedGen:newGen];
+-        if (toDestroy.token_id != 0) {
+-            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+-            if (dev) {
+-                nm_v2_resource_destroy(dev, toDestroy.token_id, toDestroy.token_generation,
+-                                       toDestroy.token_kind, toDestroy.token_flags);
+-            }
++        if (toDestroy.token_id != 0 && dev) {
++            nm_v2_resource_destroy(dev, toDestroy.token_id, toDestroy.token_generation,
++                                   toDestroy.token_kind, toDestroy.token_flags);
+         }
+         return prev;
+     }
+@@ -12486,9 +12519,39 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+         }
+     }
+     if (state == MTLPurgeableStateEmpty) {
++        NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
++        NmV2ResourceInfo cand{};
++        MTLPurgeableState prev = MTLPurgeableStateNonVolatile;
++        NMV2_LOCK_RAW(_purgeLock) {
++            prev = nm_v2_effective_purge_state(_purgeableState, _backingPurged);
++            if (![self _isPurgeableEligibleLocked]) {
++                _purgeableState = MTLPurgeableStateNonVolatile;
++                _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
++                return prev;
++            }
++            cand = _res;
++        }
++        if (cand.token_id != 0 && dev) {
++            uint32_t reusable = 0u;
++            if (nm_v2_resource_try_retire_for_reuse(dev, cand.token_id, cand.token_generation,
++                                                    cand.token_kind, cand.token_flags, &reusable) != NM_V2_OK ||
++                reusable == 0u) {
++                BOOL track = NO;
++                NMV2_LOCK_RAW(_purgeLock) {
++                    prev = nm_v2_effective_purge_state(_purgeableState, _backingPurged);
++                    if (!_backingPurged && [self _isPurgeableEligibleLocked]) {
++                        _purgeableState = MTLPurgeableStateVolatile;
++                        _volatileSinceNs = 0ULL;
++                        _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
++                        track = YES;
++                    }
++                }
++                if (track && st) [st _trackVolatileResource:self];
++                return prev;
++            }
++        }
+         NmV2ResourceInfo toDestroy{};
+         uint32_t oldSlot = 0u;
+-        MTLPurgeableState prev = MTLPurgeableStateNonVolatile;
+         BOOL untrack = NO;
+         uint64_t newGen = 0ULL;
+         NMV2_LOCK_RAW(_purgeLock) {
+@@ -12499,6 +12562,10 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+                 return prev;
+             }
+             if (_res.token_id != 0) {
++                if (cand.token_id != 0 &&
++                    (_res.token_id != cand.token_id || _res.token_generation != cand.token_generation)) {
++                    return prev;
++                }
+                 _purgedAllocBytes = _res.size_bytes;
+                 toDestroy = _res;
+                 _res = NmV2ResourceInfo{};
+@@ -12517,12 +12584,10 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+             if (untrack) [st _untrackVolatileResource:self expectedGen:newGen];
+             if (oldSlot != 0u) [st _freeTier2TexSlot:oldSlot];
+         }
+-        if (toDestroy.token_id != 0) {
+-            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+-            if (dev) {
+-                nm_v2_resource_destroy(dev, toDestroy.token_id, toDestroy.token_generation,
+-                                       toDestroy.token_kind, toDestroy.token_flags);
+-            }
++        if (toDestroy.token_id != 0 && dev) {
++            nm_v2_resource_destroy(dev, toDestroy.token_id, toDestroy.token_generation,
++                                   toDestroy.token_kind, toDestroy.token_flags);
++        }
+         }
+         return prev;
+     }
