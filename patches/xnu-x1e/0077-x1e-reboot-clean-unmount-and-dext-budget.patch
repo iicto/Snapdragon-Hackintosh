@@ -89,10 +89,10 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -533,6 +533,7 @@ extern "C" bool x1e_sleep_enabled(void);
- extern "C" int  x1e_s2idle_last_reason(void);
- extern "C" const char *x1e_s2idle_reason_name(int reason);
- extern "C" void x1e_sleep_system_up(void);
+@@ -539,6 +539,7 @@ extern "C" void x1e_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ extern "C" void x1e_s2idle_lid_opened(void);
+ extern "C" void x1e_s2idle_set_phase(uint32_t phase);
+ extern "C" void x1e_reboot_mark(const char *stage);
 +extern "C" void x1e_reboot_mark2(const char *prefix, const char *detail);
  #endif
  static IORootParent *   gPatriarch;
