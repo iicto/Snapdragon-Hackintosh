@@ -1,0 +1,323 @@
+Wave 4B-1:
+1. TurnipMetal afc8851: Recompile variable-workgroup compute shaders that use barriers
+   and spill registers under max_variable_workgroup_size=256 (with RAII restore and
+   NM_AIR_FLAG_NO_BARRIER_WG256 opt-out for explicit descriptor limits).
+2. TurnipMetal b9e4bfa: Parse air.raster_order_group metadata into NM_AIR_REFL_FS_RASTER_ORDER,
+   propagate fs_flags bit 16 into PM4 pass raster-order tracking, and ensure mid-pass
+   full barriers flush UCHE writes even under t1_precise mode.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -282,6 +282,7 @@ struct AirArgMeta {
+     uint32_t type_align = 0;
+     uint32_t buffer_size = 0;
+     bool unused = false;
++    bool has_raster_order_group = false;
+     bool is_by_val_constant = false;
+     AirInterpMode interp = AirInterpMode::Smooth;
+     bool sample_interp = false;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -50,6 +50,7 @@ struct LoweringOptions {
+     bool single_sample = false;
+     bool tier2_argbuf = false;
+     bool binning_pass = false;
++    bool no_barrier_wg256 = false;
+     bool capture_nir = false;
+     bool capture_disasm = false;
+     uint32_t raster_sample_count = 1u;
+@@ -122,7 +123,8 @@ struct LoweredReflectionMeta {
+     bool uses_bindless = false;
+     bool uses_discard = false;
+     bool uses_subgroups = false;
+     bool uses_shared_mem = false;
++    bool uses_raster_order_group = false;
+     bool has_imageblock_write = false;
+     bool uses_simdgroup_matrix = false;
+ };
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -61,6 +61,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+     NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
++    NM_AIR_FLAG_NO_BARRIER_WG256 = 1u << 11, /* Skip 256-thread barrier-spill recompile (honors explicit descriptor max threads) */
+ };
+ 
+ enum NmAirReflectionFlags {
+@@ -93,6 +94,7 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
+     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
+     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
++    NM_AIR_REFL_FS_RASTER_ORDER    = 1u << 29, /* FS declares [[raster_order_group(N)]] resource access */
+ };
+ 
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -117,6 +117,8 @@ void parse_struct_type_info(const AirModule &mod,
+                         parse_struct_type_info(mod, *sub_sti, f.byte_offset, out_fields, depth + 1);
+                         nested_only = true;
+                     }
++                } else if (tag == "air.raster_order_group" && j + 1 < ops.size()) {
++                    j += 2;
+                 } else {
+                     // Unrecognized metadata pair or flag
+                     ++j;
+@@ -335,6 +337,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.access |= 3u;
+         } else if (key == "air.arg_unused") {
+             arg.unused = true;
++        } else if (key == "air.raster_order_group") {
++            arg.has_raster_order_group = true;
++            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
++                ++i;
++            }
+         } else if (key == "air.flat") {
+             arg.interp = AirInterpMode::Flat;
+         } else if (key == "air.no_perspective") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -4249,6 +4249,9 @@ bool lower_entry_args() {
+                     pass = (arg.kind == AirArgKind::Sampler) ? 1u : 2u;
+                 }
+             }
++            if (entry_.stage == AirStage::Fragment && arg.has_raster_order_group && !arg.unused) {
++                meta_.uses_raster_order_group = true;
++            }
+             resolved_args.push_back(ResolvedEntryArg{std::move(arg), vid, tid, pass});
+         }
+         // Pass 0: buffers/argbufs/VFTs/stage I/O/resource arrays (preserves exact varying/attr indices
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2077,6 +2077,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
++    lopts.no_barrier_wg256 = (req->flags & NM_AIR_FLAG_NO_BARRIER_WG256) != 0;
+     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+     lopts.raster_sample_count = lopts.single_sample
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -12079,6 +12079,19 @@ CompileResult compile_air_to_ir3(struct ir3_compiler *compiler,
+         (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
+             ? nir_shader_clone(nullptr, nir)
+             : nullptr;
++    static const bool s_disable_barrier_wg256 = []() {
++        const char *e = std::getenv("NM_AIR_DISABLE_BARRIER_WG256");
++        return e && e[0] && e[0] != '0';
++    }();
++    const bool has_explicit_local_size =
++        (opts.local_size_override[0] != 0u || opts.local_size_override[1] != 0u || opts.local_size_override[2] != 0u);
++    const bool eligible_barrier_wg256 =
++        !s_disable_barrier_wg256 &&
++        !opts.no_barrier_wg256 &&
++        entry.stage == AirStage::Compute &&
++        nir->info.workgroup_size_variable &&
++        !has_explicit_local_size;
++    nir_shader *barrier_wg256_nir = eligible_barrier_wg256 ? nir_shader_clone(nullptr, nir) : nullptr;
+ 
+     // ir3_shader_from_nir takes ownership of `nir`!
+     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+@@ -12092,6 +12105,7 @@ CompileResult compile_air_to_ir3(struct ir3_compiler *compiler,
+         if (spill_retry_nir) ralloc_free(spill_retry_nir);
+         if (w128_retry_nir) ralloc_free(w128_retry_nir);
+         if (safe_delay_nir) ralloc_free(safe_delay_nir);
++        if (barrier_wg256_nir) ralloc_free(barrier_wg256_nir);
+         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+         res.error_detail = "ir3_shader_from_nir returned null";
+         return res;
+@@ -12111,6 +12125,7 @@ CompileResult compile_air_to_ir3(struct ir3_compiler *compiler,
+         if (spill_retry_nir) ralloc_free(spill_retry_nir);
+         if (w128_retry_nir) ralloc_free(w128_retry_nir);
+         if (safe_delay_nir) ralloc_free(safe_delay_nir);
++        if (barrier_wg256_nir) ralloc_free(barrier_wg256_nir);
+         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+         res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+         return res;
+@@ -13058,14 +13073,108 @@ CompileResult compile_air_to_ir3(struct ir3_compiler *compiler,
+         pre_licm_nir = nullptr;
+     }
+ 
++    // Wave 4B-1 (TurnipMetal afc8851): For variable-workgroup compute shaders with barriers
++    // that spill under the default 1024-thread worst-case budget (12 regs/thread), recompile
++    // under max_variable_workgroup_size=256 (up to 48 regs/thread) and adopt if spill drops.
++    // Frontend advertises the resulting max_waves*hw_width limit and re-specializes on demand
++    // if a caller dispatches a wider workgroup anyway.
++    bool adopted_barrier_wg256 = false;
++    if (barrier_wg256_nir) {
++        const uint32_t base_spills =
++            static_cast<uint32_t>(v->info.ldp_count) + static_cast<uint32_t>(v->info.stp_count);
++        if (v->has_barrier && (base_spills > 0u || v->pvtmem_size > 0u)) {
++            struct VarWgLimitGuard {
++                struct ir3_compiler *c;
++                uint32_t saved;
++                VarWgLimitGuard(struct ir3_compiler *comp, uint32_t val)
++                    : c(comp), saved(comp ? comp->max_variable_workgroup_size : 1024u) {
++                    if (c) c->max_variable_workgroup_size = val;
++                }
++                ~VarWgLimitGuard() {
++                    if (c) c->max_variable_workgroup_size = saved;
++                }
++            } wg_guard(compiler, 256u);
++
++            nir_shader *wg256_single_nir =
++                eligible_single_on_spill ? nir_shader_clone(nullptr, barrier_wg256_nir) : nullptr;
++            struct ir3_shader *s_roomy = ir3_shader_from_nir(compiler, barrier_wg256_nir, &sh_opts);
++            barrier_wg256_nir = nullptr;
++            struct ir3_shader_variant *v_roomy = nullptr;
++            struct ir3_shader_options roomy_opts = sh_opts;
++            if (s_roomy) {
++                v_roomy = ir3_shader_get_variant(s_roomy, &key, false, opts.capture_disasm, nullptr, nullptr);
++                if (!v_roomy || !v_roomy->bin || v_roomy->info.size == 0 || v_roomy->info.sizedwords == 0) {
++                    ir3_shader_destroy(s_roomy);
++                    s_roomy = nullptr;
++                    v_roomy = nullptr;
++                }
++            }
++            if (wg256_single_nir) {
++                if (v_roomy && v_roomy->info.double_threadsize &&
++                    (v_roomy->pvtmem_size > 0u || (v_roomy->info.ldp_count + v_roomy->info.stp_count) > 0u)) {
++                    struct ir3_shader_options single_opts = sh_opts;
++                    single_opts.api_wavesize = IR3_SINGLE_ONLY;
++                    single_opts.real_wavesize = IR3_SINGLE_ONLY;
++                    struct ir3_shader *s_r2 = ir3_shader_from_nir(compiler, wg256_single_nir, &single_opts);
++                    wg256_single_nir = nullptr;
++                    if (s_r2) {
++                        struct ir3_shader_variant *v_r2 =
++                            ir3_shader_get_variant(s_r2, &key, false, opts.capture_disasm, nullptr, nullptr);
++                        const uint32_t r1_spills = static_cast<uint32_t>(v_roomy->info.ldp_count) +
++                                                   static_cast<uint32_t>(v_roomy->info.stp_count);
++                        const uint32_t r2_spills = v_r2 ? (static_cast<uint32_t>(v_r2->info.ldp_count) +
++                                                           static_cast<uint32_t>(v_r2->info.stp_count))
++                                                        : UINT32_MAX;
++                        if (v_r2 && v_r2->bin && v_r2->info.size > 0 && v_r2->info.sizedwords > 0 &&
++                            (r2_spills < r1_spills ||
++                             (r2_spills == r1_spills && v_r2->pvtmem_size < v_roomy->pvtmem_size))) {
++                            ir3_shader_destroy(s_roomy);
++                            s_roomy = s_r2;
++                            v_roomy = v_r2;
++                            roomy_opts = single_opts;
++                        } else {
++                            ir3_shader_destroy(s_r2);
++                        }
++                    }
++                } else {
++                    ralloc_free(wg256_single_nir);
++                    wg256_single_nir = nullptr;
++                }
++            }
++            if (s_roomy && v_roomy) {
++                const uint32_t roomy_spills =
++                    static_cast<uint32_t>(v_roomy->info.ldp_count) + static_cast<uint32_t>(v_roomy->info.stp_count);
++                const bool better =
++                    (roomy_spills < base_spills) ||
++                    (roomy_spills == base_spills && v_roomy->pvtmem_size < v->pvtmem_size) ||
++                    (v->pvtmem_size > 0u && v_roomy->pvtmem_size < v->pvtmem_size && roomy_spills <= base_spills);
++                if (better) {
++                    ir3_shader_destroy(shader);
++                    shader = s_roomy;
++                    v = v_roomy;
++                    final_sh_opts = roomy_opts;
++                    adopted_barrier_wg256 = true;
++                } else {
++                    ir3_shader_destroy(s_roomy);
++                }
++            }
++        } else {
++            ralloc_free(barrier_wg256_nir);
++            barrier_wg256_nir = nullptr;
++        }
++    }
++
+     if (safe_delay_nir) {
+         if ((v->info.max_half_reg >= 0 || nir_uses_fp16) &&
+             ir3_bin_uses_relgpr_a0(v->bin, v->info.sizedwords)) {
++            const uint32_t saved_safe_wg = safe_compiler->max_variable_workgroup_size;
++            if (adopted_barrier_wg256) safe_compiler->max_variable_workgroup_size = 256u;
+             struct ir3_shader *s_safe = ir3_shader_from_nir(safe_compiler, safe_delay_nir, &final_sh_opts);
+             safe_delay_nir = nullptr;
+             if (s_safe) {
+                 struct ir3_shader_variant *v_safe =
+                     ir3_shader_get_variant(s_safe, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
++                safe_compiler->max_variable_workgroup_size = saved_safe_wg;
+                 if (v_safe && v_safe->bin && v_safe->info.size > 0 && v_safe->info.sizedwords > 0) {
+                     ir3_shader_destroy(shader);
+                     shader = s_safe;
+@@ -13073,6 +13155,8 @@ CompileResult compile_air_to_ir3(struct ir3_compiler *compiler,
+                 } else {
+                     ir3_shader_destroy(s_safe);
+                 }
++            } else {
++                safe_compiler->max_variable_workgroup_size = saved_safe_wg;
+             }
+         } else {
+             ralloc_free(safe_delay_nir);
+@@ -13153,6 +13237,9 @@ CompileResult compile_air_to_ir3(struct ir3_compiler *compiler,
+         if (v->empty && v->has_no_ds_effects && !has_kill && !v->no_earlyz) {
+             refl.flags |= NM_AIR_REFL_FS_EMPTY;
+         }
+     }
++    if (entry.stage == AirStage::Fragment && res.meta.uses_raster_order_group) {
++        refl.flags |= NM_AIR_REFL_FS_RASTER_ORDER;
++    }
+ 
+     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -994,6 +994,16 @@ NmEmitStatus emit_batch_a740(const NmCommandBatchHeader &hdr,
+         }
+         return mask;
+     };
++    auto scan_pass_raster_order = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
++        for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
++            const auto &c = commands[j];
++            if (c.opcode != NM_CMD_BIND_RENDER_PIPELINE || c.payload_bytes < sizeof(NmRenderPipelinePayload)) continue;
++            NmRenderPipelinePayload p{};
++            std::memcpy(&p, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(p));
++            if ((p.fs_flags & (1u << 16)) != 0u) return true;
++        }
++        return false;
++    };
+     uint32_t active_sysmem_resolve_mask = 0u;
+     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
+     NmRenderPassAttachmentDesc active_sysmem_dst[8]{};
+@@ -1905,6 +1915,9 @@ NmEmitStatus emit_batch_a740(const NmCommandBatchHeader &hdr,
+                     }
+                     rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                     if (rs != NM_EMIT_OK) return rs;
++                    // Wave 4B-1 (b9e4bfa): mid-pass full barrier may flush fragment UAV texture/buffer
++                    // writes before end-of-pass; mark UCHE dirty so t1_precise never skips CACHE_FLUSH7.
++                    if (flush) dst_writer.mark_uche_write_dirty();
+                     return dst_writer.emit_a740_barrier(flush, inv, flush || inv);
+                 }
+                 // OPT-NM1: Inside a GMEM tile replay, FB-fetch coherency needs only on-chip
+@@ -3896,7 +3910,8 @@ NmEmitStatus emit_batch_a740(const NmCommandBatchHeader &hdr,
+                                 if (st != NM_EMIT_OK) return st;
+                             }
+                             const bool gmem_fb_order =
+-                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
++                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier ||
++                                scan_pass_raster_order(ci, cur_end_ci);
+                             if (rp.has_depth_stencil) {
+                                 invalidate_lrz_va(rp.depth_stencil.va);
+                             }
+@@ -4072,6 +4087,9 @@ NmEmitStatus emit_batch_a740(const NmCommandBatchHeader &hdr,
+                                 }
+                                 sys_fb_raster_order = true;
+                             }
++                            if (!sys_fb_raster_order && scan_pass_raster_order(ci, sys_end)) {
++                                sys_fb_raster_order = true;
++                            }
+                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
+                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) +
+                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());

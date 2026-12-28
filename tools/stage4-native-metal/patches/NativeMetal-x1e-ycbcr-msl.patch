@@ -1,6 +1,6 @@
 --- a/NativeAdrenoMetalV2.mm
 +++ b/NativeAdrenoMetalV2.mm
-@@ -8561,10 +8561,15 @@
+@@ -8561,10 +8561,17 @@
  }
  @property(copy, nullable) NSString *label;
  @end
@@ -8,6 +8,8 @@
 +@class NMV2YCbCrConvBox;
 +@class NMV2CommandBuffer;
 +static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2CommandBuffer *curCb);
++static BOOL nm_v2_ycbcr_box_is_writable_planes(NMV2YCbCrConvBox *conv);
++static void nm_v2_encode_rb4_planes_on_cb(NMV2CommandBuffer *cb, NMV2YCbCrConvBox *conv);
  
  @interface NMV2Texture : NMV2Object <MTLTexture> {
  @public
@@ -16,7 +18,59 @@
      NMV2BackendBox *_backendBox;
      NmV2ResourceInfo _res;
      NmV2ResourceInfo _rootRes; // Non-zero only when _res is a sub-view of an owned root IOSurface BO
-@@ -27093,6 +27098,10 @@
+@@ -10339,6 +10346,7 @@
+     __unsafe_unretained NMV2Buffer *_visibilityResultBuffer; // retained in _cmdBuf->_retainedObjects
+     MTLVisibilityResultMode _visibilityMode;
+     NSUInteger _visibilityOffset;
++    uint8_t _rb4WritebackMask;
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_flushPendingIndexedDraws;
+@@ -13490,6 +13498,22 @@
+         }
+         return view;
+     }
++    if ((uint64_t)pixelFormat == 542ULL || (uint64_t)pixelFormat == 523ULL) {
++        const MTLPixelFormat targetFmt = ((uint64_t)pixelFormat == 523ULL)
++            ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
++        NMV2Texture *view = (NMV2Texture *)[self newTextureViewWithPixelFormat:targetFmt
++                                                                   textureType:textureType
++                                                                        levels:levelRange
++                                                                        slices:sliceRange
++                                                                       swizzle:swizzle];
++        if (view && view->_desc) {
++            MTLTextureDescriptor *vdesc = [view->_desc copy];
++            vdesc.pixelFormat = pixelFormat;
++            view->_desc = vdesc;
++        }
++        if (view && self->_ycbcrConv) view->_ycbcrConv = self->_ycbcrConv;
++        return view;
++    }
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !_desc) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+@@ -23606,4 +23630,8 @@
+         NMV2Texture *tex = (NMV2Texture *)texObj;
++        if (tex->_ycbcrConv && nm_v2_ycbcr_box_is_writable_planes(tex->_ycbcrConv) &&
++            att.loadAction == MTLLoadActionLoad) {
++            nm_v2_refresh_converted_ycbcr_box(tex->_ycbcrConv, self);
++        }
+         const BOOL is3dAtt = (tex->_desc && tex->_desc.textureType == MTLTextureType3D);
+         if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
+             const NSUInteger lw = (tex->_desc.width >> att.level) ? (tex->_desc.width >> att.level) : 1;
+@@ -24737,6 +24765,11 @@
+     for (int i = 0; i < 8; ++i) {
+         enc->_colorAttachments[i] = colorTextures[i];
+         enc->_resolveAttachments[i] = candidateResolveTextures[i];
++        if (colorTextures[i] && colorTextures[i]->_ycbcrConv &&
++            nm_v2_ycbcr_box_is_writable_planes(colorTextures[i]->_ycbcrConv) &&
++            desc.colorAttachments[i].storeAction != MTLStoreActionDontCare) {
++            enc->_rb4WritebackMask |= (uint8_t)(1u << i);
++        }
+     }
+     enc->_depthAttachment = depth0Tex;
+     enc->_stencilAttachment = stencil0Tex;
+@@ -27093,6 +27126,10 @@
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -27,7 +81,7 @@
      if (_boundTextures[index] == t) return;
      _boundTextures[index] = t;
      if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
-@@ -27222,6 +27231,15 @@
+@@ -27222,6 +27259,15 @@
      }
  }
  - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
@@ -43,7 +97,7 @@
      if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
      const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
      const uint32_t isWrite = isWriteBool ? 1u : 0u;
-@@ -28579,6 +28597,441 @@
+@@ -28579,6 +28625,555 @@
      }
  }
  @end
@@ -59,11 +113,12 @@
 +struct NMV2YCbCrGpuParams {
 +    float scale[4]; // (y_off, y_scale, c_mid, c_scale)
 +    float mat[4];   // (r_cr, g_cb, g_cr, b_cb)
-+    float extra[4]; // (norm_mul, codes_flag, 0, 0)
++    float extra[4]; // (norm_mul, codes_flag, exact_1to1_read, 0)
 +};
 +struct NMV2YCbCrGpuPipeline {
 +    id<MTLRenderPipelineState> pso8;
 +    id<MTLRenderPipelineState> pso10;
++    id<MTLRenderPipelineState> rb4EncodePso;
 +    id<MTLSamplerState> sampler;
 +    bool initialized;
 +};
@@ -75,6 +130,7 @@
 +    uint32_t _seed;
 +    uint32_t _sum;
 +    bool _sumValid;
++    bool _writablePlanes;
 +    unsigned _bits;
 +    IOSurfaceRef _source;
 +    NMV2YCbCrGpuParams _params;
@@ -110,14 +166,17 @@
 +static bool nm_v2_ensure_ycbcr_gpu_pipeline(id<MTLDevice> device,
 +                                            id<MTLRenderPipelineState> *outPso8,
 +                                            id<MTLRenderPipelineState> *outPso10,
-+                                            id<MTLSamplerState> *outSampler) {
++                                            id<MTLSamplerState> *outSampler,
++                                            id<MTLRenderPipelineState> *outRb4Encode = nullptr) {
 +    {
 +        std::lock_guard<std::mutex> lock(gNmV2ConvertedYCbCrLock);
 +        if (gNmV2YCbCrPipe.initialized) {
 +            if (!gNmV2YCbCrPipe.pso8 || !gNmV2YCbCrPipe.pso10 || !gNmV2YCbCrPipe.sampler) return false;
-+            *outPso8 = gNmV2YCbCrPipe.pso8;
-+            *outPso10 = gNmV2YCbCrPipe.pso10;
-+            *outSampler = gNmV2YCbCrPipe.sampler;
++            if (outRb4Encode && !gNmV2YCbCrPipe.rb4EncodePso) return false;
++            if (outPso8) *outPso8 = gNmV2YCbCrPipe.pso8;
++            if (outPso10) *outPso10 = gNmV2YCbCrPipe.pso10;
++            if (outSampler) *outSampler = gNmV2YCbCrPipe.sampler;
++            if (outRb4Encode) *outRb4Encode = gNmV2YCbCrPipe.rb4EncodePso;
 +            return true;
 +        }
 +    }
@@ -126,6 +185,7 @@
 +        "using namespace metal;\n"
 +        "struct YCbCrOut { float4 pos [[position]]; float2 uv; };\n"
 +        "struct YCbCrParams { float4 scale; float4 mat; float4 extra; };\n"
++        "struct Rb4Out { float4 p0 [[color(0)]]; float4 p1 [[color(1)]]; };\n"
 +        "vertex YCbCrOut nm_ycbcr_vs(uint vid [[vertex_id]]) {\n"
 +        "  float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? 3.0f : -1.0f);\n"
 +        "  YCbCrOut o;\n"
@@ -138,8 +198,16 @@
 +        "                            texture2d<float> uvTex [[texture(1)]],\n"
 +        "                            sampler s [[sampler(0)]],\n"
 +        "                            constant YCbCrParams &prm [[buffer(0)]]) {\n"
-+        "  float yRaw = yTex.sample(s, in.uv).r * prm.extra.x;\n"
-+        "  float2 uvRaw = uvTex.sample(s, in.uv).rg * prm.extra.x;\n"
++        "  float yRaw;\n"
++        "  float2 uvRaw;\n"
++        "  if (prm.extra.z > 0.5f) {\n"
++        "    uint2 xy = uint2(in.pos.xy);\n"
++        "    yRaw = yTex.read(xy).r * prm.extra.x;\n"
++        "    uvRaw = uvTex.read(xy).rg * prm.extra.x;\n"
++        "  } else {\n"
++        "    yRaw = yTex.sample(s, in.uv).r * prm.extra.x;\n"
++        "    uvRaw = uvTex.sample(s, in.uv).rg * prm.extra.x;\n"
++        "  }\n"
 +        "  if (prm.extra.y > 0.5f) {\n"
 +        "    return clamp(float4(uvRaw.y, yRaw, uvRaw.x, 1.0f), 0.0f, 1.0f);\n"
 +        "  }\n"
@@ -150,13 +218,24 @@
 +        "  float g = yy + prm.mat.y * cb + prm.mat.z * cr;\n"
 +        "  float b = yy + prm.mat.w * cb;\n"
 +        "  return clamp(float4(r, g, b, 1.0f), 0.0f, 1.0f);\n"
++        "}\n"
++        "fragment Rb4Out nm_rb4_encode_fs(YCbCrOut in [[stage_in]],\n"
++        "                                 texture2d<float> srcTex [[texture(0)]]) {\n"
++        "  uint2 xy = uint2(in.pos.xy);\n"
++        "  float4 c = clamp(srcTex.read(xy), 0.0f, 1.0f);\n"
++        "  Rb4Out o;\n"
++        "  o.p0 = float4(c.g, 0.0f, 0.0f, 1.0f);\n"
++        "  o.p1 = float4(c.b, c.r, 0.0f, 1.0f);\n"
++        "  return o;\n"
 +        "}\n";
 +    NSError *err = nil;
 +    id<MTLLibrary> lib = [device newLibraryWithSource:kYCbCrMsl options:nil error:&err];
 +    id<MTLFunction> vs = lib ? [lib newFunctionWithName:@"nm_ycbcr_vs"] : nil;
 +    id<MTLFunction> fs = lib ? [lib newFunctionWithName:@"nm_ycbcr_fs"] : nil;
++    id<MTLFunction> rb4Fs = lib ? [lib newFunctionWithName:@"nm_rb4_encode_fs"] : nil;
 +    id<MTLRenderPipelineState> pso8 = nil;
 +    id<MTLRenderPipelineState> pso10 = nil;
++    id<MTLRenderPipelineState> rb4EncodePso = nil;
 +    if (vs && fs) {
 +        MTLRenderPipelineDescriptor *rpd8 = [[MTLRenderPipelineDescriptor alloc] init];
 +        rpd8.vertexFunction = vs;
@@ -170,8 +249,16 @@
 +        rpd10.colorAttachments[0].pixelFormat = MTLPixelFormatRGB10A2Unorm;
 +        pso10 = [device newRenderPipelineStateWithDescriptor:rpd10 error:&err];
 +    }
-+    if (!pso8 || !pso10) {
-+        os_log_error(OS_LOG_DEFAULT, "NM-V2 clean-room YCbCr pipeline failed: %{public}@", err);
++    if (vs && rb4Fs) {
++        MTLRenderPipelineDescriptor *rpdRb4 = [[MTLRenderPipelineDescriptor alloc] init];
++        rpdRb4.vertexFunction = vs;
++        rpdRb4.fragmentFunction = rb4Fs;
++        rpdRb4.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
++        rpdRb4.colorAttachments[1].pixelFormat = MTLPixelFormatRG8Unorm;
++        rb4EncodePso = [device newRenderPipelineStateWithDescriptor:rpdRb4 error:&err];
++    }
++    if (!pso8 || !pso10 || !rb4EncodePso) {
++        os_log_error(OS_LOG_DEFAULT, "NM-V2 clean-room YCbCr/RB4 pipeline failed: %{public}@", err);
 +    }
 +    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
 +    sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -184,13 +271,16 @@
 +    if (!gNmV2YCbCrPipe.initialized) {
 +        gNmV2YCbCrPipe.pso8 = pso8;
 +        gNmV2YCbCrPipe.pso10 = pso10;
++        gNmV2YCbCrPipe.rb4EncodePso = rb4EncodePso;
 +        gNmV2YCbCrPipe.sampler = samp;
 +        gNmV2YCbCrPipe.initialized = true;
 +    }
 +    if (!gNmV2YCbCrPipe.pso8 || !gNmV2YCbCrPipe.pso10 || !gNmV2YCbCrPipe.sampler) return false;
-+    *outPso8 = gNmV2YCbCrPipe.pso8;
-+    *outPso10 = gNmV2YCbCrPipe.pso10;
-+    *outSampler = gNmV2YCbCrPipe.sampler;
++    if (outRb4Encode && !gNmV2YCbCrPipe.rb4EncodePso) return false;
++    if (outPso8) *outPso8 = gNmV2YCbCrPipe.pso8;
++    if (outPso10) *outPso10 = gNmV2YCbCrPipe.pso10;
++    if (outSampler) *outSampler = gNmV2YCbCrPipe.sampler;
++    if (outRb4Encode) *outRb4Encode = gNmV2YCbCrPipe.rb4EncodePso;
 +    return true;
 +}
 +
@@ -202,9 +292,9 @@
 +    const size_t row = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
 +    const size_t h = IOSurfaceGetHeightOfPlane(surface, 0);
 +    uint32_t sum = 2166136261u;
-+    if (y && row >= 16u && h >= 16u) {
-+        const size_t stepR = h / 8u;
-+        const size_t stepX = row / 8u;
++    if (y && row > 0u && h > 0u) {
++        const size_t stepR = (h >= 8u) ? (h / 8u) : 1u;
++        const size_t stepX = (row >= 8u) ? (row / 8u) : 1u;
 +        for (size_t r = stepR / 2u; r < h; r += stepR) {
 +            const uint8_t *yr = y + r * row;
 +            for (size_t x = stepX / 2u; x < row; x += stepX) {
@@ -314,6 +404,56 @@
 +    }
 +}
 +
++static BOOL nm_v2_ycbcr_box_is_writable_planes(NMV2YCbCrConvBox *conv) {
++    return (conv && conv->_writablePlanes) ? YES : NO;
++}
++
++// Wave 4B-1 (TurnipMetal f08e456): Write RenderBox '_RB4' (542/523) rendered RGBA8/RGBA8_sRGB
++// proxy pixels back to the two linear IOSurface planes (plane 0 = G, plane 1 = B/R) inline on
++// the caller's command buffer so completion ordering is exact for both CPU readback and QuartzCore.
++static void nm_v2_encode_rb4_planes_on_cb(NMV2CommandBuffer *cb, NMV2YCbCrConvBox *conv) {
++    if (!cb || !conv || !conv->_writablePlanes || gNmV2InYCbCrGpuPass) return;
++    id<MTLDevice> dev = nil;
++    id<MTLTexture> rawTex = nil;
++    id<MTLTexture> yTex = nil;
++    id<MTLTexture> uvTex = nil;
++    IOSurfaceRef surf = nullptr;
++    {
++        std::lock_guard<std::mutex> lock(conv->_lock);
++        dev = conv->_device;
++        rawTex = conv->_rawTex;
++        yTex = conv->_yTex;
++        uvTex = conv->_uvTex;
++        surf = conv->_source;
++    }
++    if (!dev || !rawTex || !yTex || !uvTex) return;
++    id<MTLRenderPipelineState> rb4Pso = nil;
++    if (!nm_v2_ensure_ycbcr_gpu_pipeline(dev, nullptr, nullptr, nullptr, &rb4Pso) || !rb4Pso) {
++        return;
++    }
++    gNmV2InYCbCrGpuPass = true;
++    struct Guard { ~Guard() { gNmV2InYCbCrGpuPass = false; } } guard;
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = yTex;
++    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    rp.colorAttachments[1].texture = uvTex;
++    rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
++    rp.colorAttachments[1].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> enc = [(id<MTLCommandBuffer>)cb renderCommandEncoderWithDescriptor:rp];
++    if (!enc) return;
++    [enc setRenderPipelineState:rb4Pso];
++    [enc setFragmentTexture:rawTex atIndex:0];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [enc endEncoding];
++    {
++        std::lock_guard<std::mutex> lock(conv->_lock);
++        if (surf) conv->_seed = IOSurfaceGetSeed(surf);
++        conv->_lastCheckedCb = (uintptr_t)(__bridge void *)cb;
++        conv->_sumValid = false;
++    }
++}
++
 +static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTextureDescriptor *desc,
 +                                                    IOSurfaceRef surface, NSUInteger plane) {
 +    static const bool isWS = []() {
@@ -344,19 +484,37 @@
 +    }
 +    const bool srgb = (f >= 520u && f <= 523u);
 +    const size_t unit = (bits == 8u) ? 1u : 2u;
-+    if (IOSurfaceGetPlaneCount(surface) != 2u || desc.textureType != MTLTextureType2D ||
-+        (desc.usage & ~(NSUInteger)(MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) != 0u) {
++    const size_t planeCount = IOSurfaceGetPlaneCount(surface);
++    if (planeCount != 2u || desc.textureType != MTLTextureType2D) {
 +        return nil;
 +    }
 +    const size_t w = IOSurfaceGetWidthOfPlane(surface, 0);
 +    const size_t h = IOSurfaceGetHeightOfPlane(surface, 0);
 +    const size_t uvW = IOSurfaceGetWidthOfPlane(surface, 1);
 +    const size_t uvH = IOSurfaceGetHeightOfPlane(surface, 1);
++    const size_t bpe0 = IOSurfaceGetBytesPerElementOfPlane(surface, 0);
++    const size_t bpe1 = IOSurfaceGetBytesPerElementOfPlane(surface, 1);
 +    if (w == 0u || h == 0u || uvW == 0u || uvH == 0u || w != desc.width || h != desc.height ||
-+        IOSurfaceGetBytesPerElementOfPlane(surface, 0) != unit ||
-+        IOSurfaceGetBytesPerElementOfPlane(surface, 1) != 2u * unit ||
++        bpe0 != unit || bpe1 != 2u * unit ||
 +        uvW < ((w + (sub ? 1u : 0u)) >> (sub ? 1u : 0u)) ||
 +        uvH < ((h + (sub == 2u ? 1u : 0u)) >> (sub == 2u ? 1u : 0u))) {
++        return nil;
++    }
++    const uint32_t ostype = IOSurfaceGetPixelFormat(surface);
++    if (x1e_w4b::isRb4CodesSurface((uint64_t)f, ostype)) {
++        codes = true;
++    }
++    const x1e_w4b::Rb4SurfaceSpec rb4Spec{
++        (uint64_t)f, ostype, planeCount, w, h, uvW, uvH, bpe0, bpe1
++    };
++    const bool isRb4Drawable = x1e_w4b::isRb4DrawableSurface(rb4Spec);
++    const NSUInteger usage = (NSUInteger)desc.usage;
++    const bool wantsWrite =
++        (usage == (NSUInteger)MTLTextureUsageUnknown) ||
++        ((usage & (NSUInteger)(MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0u);
++    const bool writablePlanes = isRb4Drawable && wantsWrite;
++    if (!writablePlanes &&
++        (usage & ~(NSUInteger)(MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) != 0u) {
 +        return nil;
 +    }
 +    const uint32_t sid = IOSurfaceGetID(surface);
@@ -370,7 +528,8 @@
 +                if (!liveTex) continue;
 +                if (writeIdx != i) gNmV2YCbCrLive[writeIdx] = gNmV2YCbCrLive[i];
 +                if (!found && gNmV2YCbCrLive[writeIdx].surfaceId == sid &&
-+                    gNmV2YCbCrLive[writeIdx].format == (uint32_t)f) {
++                    gNmV2YCbCrLive[writeIdx].format == (uint32_t)f &&
++                    (!writablePlanes || (liveTex->_ycbcrConv && liveTex->_ycbcrConv->_writablePlanes))) {
 +                    found = liveTex;
 +                }
 +                ++writeIdx;
@@ -386,7 +545,6 @@
 +    }
 +
 +    const uint32_t seed = IOSurfaceGetSeed(surface);
-+    const uint32_t ostype = IOSurfaceGetPixelFormat(surface);
 +    const bool full = ((ostype & 0xffu) == 'f') || (ostype == 0x78663230u /* 'xf20' */);
 +    double kr = 0.299, kb = 0.114;
 +    if (CFTypeRef value = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix"))) {
@@ -424,17 +582,21 @@
 +    params.mat[3] = (float)(2.0 * (1.0 - kb));
 +    params.extra[0] = (float)normMul;
 +    params.extra[1] = codes ? 1.0f : 0.0f;
++    params.extra[2] = (sub == 0u && uvW == w && uvH == h) ? 1.0f : 0.0f;
 +
++    const MTLTextureUsage planeUsage = writablePlanes
++        ? (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)
++        : MTLTextureUsageShaderRead;
 +    MTLTextureDescriptor *tdY = [MTLTextureDescriptor
 +        texture2DDescriptorWithPixelFormat:(bits == 8u ? MTLPixelFormatR8Unorm : MTLPixelFormatR16Unorm)
 +                                     width:w height:h mipmapped:NO];
-+    tdY.usage = MTLTextureUsageShaderRead;
++    tdY.usage = planeUsage;
 +    id<MTLTexture> yTex = [device newTextureWithDescriptor:tdY iosurface:surface plane:0];
 +
 +    MTLTextureDescriptor *tdUV = [MTLTextureDescriptor
 +        texture2DDescriptorWithPixelFormat:(bits == 8u ? MTLPixelFormatRG8Unorm : MTLPixelFormatRG16Unorm)
 +                                     width:uvW height:uvH mipmapped:NO];
-+    tdUV.usage = MTLTextureUsageShaderRead;
++    tdUV.usage = planeUsage;
 +    id<MTLTexture> uvTex = [device newTextureWithDescriptor:tdUV iosurface:surface plane:1];
 +    if (!yTex || !uvTex) return nil;
 +
@@ -443,7 +605,7 @@
 +                                                                                     width:w height:h mipmapped:NO];
 +    tdOut.storageMode = MTLStorageModePrivate;
 +    tdOut.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
-+                  (srgb ? MTLTextureUsagePixelFormatView : 0u);
++                  ((srgb || writablePlanes) ? MTLTextureUsagePixelFormatView : 0u);
 +    id<MTLTexture> rawTex = [device newTextureWithDescriptor:tdOut];
 +    if (!rawTex) return nil;
 +    id<MTLTexture> retTex = srgb
@@ -458,12 +620,18 @@
 +    NMV2Texture *rawObj = nm_v2_as_texture(rawTex);
 +    NMV2Texture *retObj = nm_v2_as_texture(retTex);
 +    if (rawObj && retObj) {
++        if (writablePlanes && retObj->_desc) {
++            MTLTextureDescriptor *restored = [retObj->_desc copy];
++            restored.pixelFormat = desc.pixelFormat;
++            retObj->_desc = restored;
++        }
 +        NMV2YCbCrConvBox *conv = [[NMV2YCbCrConvBox alloc] init];
 +        conv->_surfaceId = sid;
 +        conv->_format = (uint32_t)f;
 +        conv->_seed = seed;
-+        conv->_sum = 0u;
-+        conv->_sumValid = false;
++        conv->_sum = nm_v2_ycbcr_luma_sum(surface);
++        conv->_sumValid = true;
++        conv->_writablePlanes = writablePlanes;
 +        conv->_bits = bits;
 +        conv->_source = (IOSurfaceRef)CFRetain(surface);
 +        conv->_params = params;
@@ -485,7 +653,17 @@
  
  @implementation NMV2RenderCommandEncoder
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
-@@ -29343,6 +29777,10 @@
+@@ -29090,5 +29685,9 @@
+     NMV2Texture *ctex = _colorAttachments[colorAttachmentIndex];
+     if (!ctex || storeAction == MTLStoreActionUnknown) return;
++    if (ctex->_ycbcrConv && nm_v2_ycbcr_box_is_writable_planes(ctex->_ycbcrConv)) {
++        if (storeAction != MTLStoreActionDontCare) _rb4WritebackMask |= (uint8_t)(1u << colorAttachmentIndex);
++        else _rb4WritebackMask &= (uint8_t)~(1u << colorAttachmentIndex);
++    }
+     uint32_t mapped = 0u;
+     if (!nm_v2_map_store_action(storeAction, &mapped)) {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred color MTLStoreAction"];
+@@ -29343,6 +29942,10 @@
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -496,7 +674,7 @@
      if (_slots->vertexTextures[index] == t) return;
      _slots->vertexTextures[index] = t;
      if (index < 64u) _vsTexMaskLo |= (1ULL << index);
-@@ -29508,6 +29946,10 @@
+@@ -29508,6 +30111,10 @@
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -507,7 +685,27 @@
      if (_slots->fragmentTextures[index] == t) return;
      _slots->fragmentTextures[index] = t;
      if (index < 64u) _fsTexMaskLo |= (1ULL << index);
-@@ -33501,6 +33943,10 @@
+@@ -31599,8 +32206,19 @@
+             if (blit) {
+                 [blit endEncoding];
+             }
+         }
+     }
++    const uint8_t rb4Mask = _rb4WritebackMask;
++    _rb4WritebackMask = 0u;
++    if (rb4Mask != 0u && _cmdBuf) {
++        for (int i = 0; i < 8; ++i) {
++            if ((rb4Mask & (1u << i)) == 0u) continue;
++            NMV2Texture *ctex = _colorAttachments[i];
++            if (ctex && ctex->_ycbcrConv) {
++                nm_v2_encode_rb4_planes_on_cb(_cmdBuf, ctex->_ycbcrConv);
++            }
++        }
++    }
+ }
+ 
+ - (void)_resetSubEncoderState {
+@@ -33501,6 +34119,10 @@
          return nil;
      }
  
@@ -518,3 +716,14 @@
      const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
      uint16_t ycbcrFmt = NM_FMT_NONE;
      if (planeCount == 2 && plane == 0) {
+@@ -37876,5 +38498,9 @@
+         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+-        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++        const uint64_t rawCaFmt = (uint64_t)ca.pixelFormat;
++        const uint16_t mapped =
++            (rawCaFmt == 542ULL) ? NM_FMT_RGBA8_UNORM
++          : (rawCaFmt == 523ULL) ? NM_FMT_RGBA8_UNORM_SRGB
++          : nm_v2_map_mtl_pixel_format(rawCaFmt);
+         if (mapped == NM_FMT_NONE) {
+             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",

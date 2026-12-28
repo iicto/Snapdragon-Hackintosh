@@ -1398,6 +1398,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = single_flight_air_compile(text)
     text = compact_draw_bundle_and_cached_state(text)
     text = wave4a_parallel_compile_and_device_spi(text)
+    text = wave4b_compute_wg256_and_rog_barrier(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -3100,6 +3101,394 @@ def wave4a_parallel_compile_and_device_spi(text):
 #endif
     return (st && st->_maximizeConcurrentCompile.load(std::memory_order_acquire)) ? 8u : 4u;
 }""",
+    )
+    return text
+
+
+def wave4b_compute_wg256_and_rog_barrier(text):
+    """Port TurnipMetal afc8851 (barrier+spill WG256/over-limit specialization) & b9e4bfa (ROG ordered-fragment barrier)."""
+    # 1. Include Wave 4B-1 helper right after X1EThreadgroup.hpp.
+    text = replace_once(
+        text,
+        '#include "X1EThreadgroup.hpp"',
+        '#include "X1EThreadgroup.hpp"\n#include "X1EW4bComputeAndRog.hpp"',
+    )
+
+    # 2. Add _fsHasRasterOrder on NMV2Function & NMV2RenderPipelineState, _descriptorMaxTotalThreads on
+    #    NMV2ComputePipelineState, and OrderedFragmentWriteTracker on NMV2RenderCommandEncoder.
+    text = replace_once(
+        text,
+        "    uint32_t _fbFetchMask;\n    uint32_t _subgroupSize;",
+        "    uint32_t _fbFetchMask;\n    BOOL _fsHasRasterOrder;\n    uint32_t _subgroupSize;",
+    )
+    text = replace_once(
+        text,
+        "    fn->_fbFetchMask = src->_fbFetchMask;\n    fn->_subgroupSize = src->_subgroupSize;",
+        "    fn->_fbFetchMask = src->_fbFetchMask;\n    fn->_fsHasRasterOrder = src->_fsHasRasterOrder;\n    fn->_subgroupSize = src->_subgroupSize;",
+    )
+    text = replace_once(
+        text,
+        "        fn->_fbFetchMask = r.fb_fetch_mask;",
+        "        fn->_fbFetchMask = r.fb_fetch_mask;\n        fn->_fsHasRasterOrder = ((r.flags & NM_AIR_REFL_FS_RASTER_ORDER) != 0u);",
+    )
+    text = replace_once(
+        text,
+        "    uint32_t _maxWaves;\n    BOOL _hasBarrier;",
+        "    uint32_t _maxWaves;\n    BOOL _hasBarrier;\n    NSUInteger _descriptorMaxTotalThreads;",
+    )
+    text = replace_once(
+        text,
+        "    uint32_t _fsFbFetchMask;\n    uint32_t _maxBindlessSlot;",
+        "    uint32_t _fsFbFetchMask;\n    BOOL _fsHasRasterOrder;\n    uint32_t _maxBindlessSlot;",
+    )
+    text = replace_once(
+        text,
+        "    BOOL _vsBindlessDirty;\n    BOOL _fsBindlessDirty;",
+        "    BOOL _vsBindlessDirty;\n    BOOL _fsBindlessDirty;\n    x1e_w4b::OrderedFragmentWriteTracker _orderedFsTracker;",
+    )
+
+    # 3. Item 1 (afc8851): Pass NM_AIR_FLAG_NO_BARRIER_WG256 into AIR compile request and include
+    #    noWg256 / descriptorMaxThreads in in-memory pipeline cache keys.
+    text = replace_once(
+        text,
+        """        if (hasLocalOverride) {
+            req.local_size_override[0] = localSizeOverride[0];
+            req.local_size_override[1] = localSizeOverride[1];
+            req.local_size_override[2] = localSizeOverride[2];
+        }""",
+        """        if (hasLocalOverride) {
+            req.local_size_override[0] = localSizeOverride[0];
+            req.local_size_override[1] = localSizeOverride[1];
+            req.local_size_override[2] = localSizeOverride[2];
+        }
+        if (x1e_w4b::noWg256Active()) {
+            req.flags |= NM_AIR_FLAG_NO_BARRIER_WG256;
+        }""",
+    )
+    text = replace_once(
+        text,
+        "hasAirSource && (x1e_tg::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||",
+        "hasAirSource && (x1e_tg::current() || x1e_w4b::noWg256Active() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||",
+    )
+    text = replace_once(
+        text,
+        "!x1e_tg::current() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&",
+        "!x1e_tg::current() && !x1e_w4b::noWg256Active() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&",
+    )
+    text = replace_once(
+        text,
+        """        if (auto *request = x1e_tg::current())
+            CC_SHA256_Update(&lctx, &request->layout, (CC_LONG)sizeof(request->layout));""",
+        """        if (auto *request = x1e_tg::current())
+            CC_SHA256_Update(&lctx, &request->layout, (CC_LONG)sizeof(request->layout));
+        const uint32_t w4bKeyWords[2] = {
+            x1e_w4b::noWg256Active() ? 1u : 0u,
+            x1e_w4b::descriptorMaxThreadsActive()
+        };
+        if (w4bKeyWords[0] != 0u || w4bKeyWords[1] != 0u)
+            CC_SHA256_Update(&lctx, w4bKeyWords, (CC_LONG)sizeof(w4bKeyWords));""",
+    )
+    text = replace_once(
+        text,
+        "    pso->_maxWaves = fn->_csMaxWaves;\n    pso->_hasBarrier = fn->_csHasBarrier;",
+        "    pso->_maxWaves = fn->_csMaxWaves;\n    pso->_hasBarrier = fn->_csHasBarrier;\n    pso->_descriptorMaxTotalThreads = (NSUInteger)x1e_w4b::descriptorMaxThreadsActive();",
+    )
+
+    # 4. Item 1: Expose _hardwareMaxTotalThreads vs descriptor-requested maxTotalThreadsPerThreadgroup,
+    #    and specialize on over-limit barrier dispatch instead of deadlocking SP waves.
+    text = replace_once(
+        text,
+        """- (NSUInteger)maxTotalThreadsPerThreadgroup {
+    if (_hasBarrier) {
+        if (_maxWaves > 0u) {
+            const NSUInteger hwWidth = _threadsizeMode ? 128u : 64u;
+            const NSUInteger cap = (NSUInteger)_maxWaves * hwWidth;
+            return (cap < 1024u) ? ((cap >= 64u) ? cap : 64u) : 1024u;
+        }
+        // Unknown compiler occupancy for a barrier-using kernel: stay conservative instead of
+        // advertising 1024 threads, which can deadlock an A740 SP wave slot barrier.
+        return 256u;
+    }
+    return 1024u;
+}""",
+        """- (NSUInteger)_hardwareMaxTotalThreads {
+    return (NSUInteger)x1e_w4b::computeHardwareMaxThreads(_hasBarrier ? true : false,
+                                                          _maxWaves,
+                                                          _threadsizeMode != 0u);
+}
+- (NSUInteger)maxTotalThreadsPerThreadgroup {
+    return _descriptorMaxTotalThreads ? _descriptorMaxTotalThreads : [self _hardwareMaxTotalThreads];
+}""",
+    )
+    text = replace_once(
+        text,
+        """    const BOOL wantWgsSpec = sEnableWgsDivSpec && _needsWgsSpec;
+    const BOOL wantTpg =
+        (!sDisableTpgSpec && !_isTpgSpecialized && (_pvtmemSizePerItem != 0u || wantSmallTpg || wantWgsSpec));""",
+        """    const BOOL wantWgsSpec = sEnableWgsDivSpec && _needsWgsSpec;
+    const BOOL wantOverLimit =
+        (_hasBarrier && tpgTotal > (uint64_t)[self _hardwareMaxTotalThreads] && tpgTotal <= 1024ULL);
+    const BOOL wantTpg =
+        wantOverLimit ||
+        (!sDisableTpgSpec && !_isTpgSpecialized && (_pvtmemSizePerItem != 0u || wantSmallTpg || wantWgsSpec));""",
+    )
+    text = replace_once(
+        text,
+        """    if (result && !_isTpgSpecialized && wantTpg && _pvtmemSizePerItem == 0u &&
+        result->_pvtmemSizePerItem > 0u && !needMaskSpec && !needUboSpec) {
+        result = nil;
+    }""",
+        """    if (result && !_isTpgSpecialized && wantTpg && !wantOverLimit && _pvtmemSizePerItem == 0u &&
+        result->_pvtmemSizePerItem > 0u && !needMaskSpec && !needUboSpec) {
+        result = nil;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    const uint32_t wantGaMask = origPipe->_globalAddrBufMask | largeBufMask;
+    const BOOL needTpgCheck = (!origPipe->_isTpgSpecialized &&
+        (origPipe->_pvtmemSizePerItem != 0u || wantSmallTpgDisp || wantWgsSpecDisp));""",
+        """    const auto dispBarrierAct = x1e_w4b::classifyBarrierDispatch(
+        origPipe->_hasBarrier ? true : false,
+        (uint32_t)[origPipe _hardwareMaxTotalThreads],
+        dispTpgTotal);
+    if (dispBarrierAct == x1e_w4b::BarrierDispatchAction::RejectInvalid) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = nm_make_error(
+                    NM_V2_ERR_INVALID_ARG,
+                    [NSString stringWithFormat:@"invalid compute threadgroup size (%llu threads, max 1024)",
+                                               (unsigned long long)dispTpgTotal]);
+            }
+        }
+        return;
+    }
+    const BOOL wantOverLimitTpgDisp =
+        (dispBarrierAct == x1e_w4b::BarrierDispatchAction::SpecializeRequired);
+    const uint32_t wantGaMask = origPipe->_globalAddrBufMask | largeBufMask;
+    const BOOL needTpgCheck = wantOverLimitTpgDisp ||
+        (!origPipe->_isTpgSpecialized &&
+         (origPipe->_pvtmemSizePerItem != 0u || wantSmallTpgDisp || wantWgsSpecDisp));""",
+    )
+    text = replace_once(
+        text,
+        """    NMV2ComputePipelineState *targetPipe =
+        (activePipe != nil && activePipe != origPipe) ? activePipe : origPipe;
+    if (targetPipe && targetPipe->_hasBindingReflection && targetPipe->_dynTgSlotCount > 1u) {""",
+        """    NMV2ComputePipelineState *targetPipe =
+        (activePipe != nil && activePipe != origPipe) ? activePipe : origPipe;
+    if (wantOverLimitTpgDisp &&
+        (!targetPipe || (uint64_t)[targetPipe _hardwareMaxTotalThreads] < dispTpgTotal)) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = nm_make_error(
+                    NM_V2_ERR_INVALID_ARG,
+                    [NSString stringWithFormat:@"barrier compute threadgroup of %llu threads exceeds pipeline hardware limit %lu",
+                                               (unsigned long long)dispTpgTotal,
+                                               (unsigned long)(targetPipe ? [targetPipe _hardwareMaxTotalThreads] : 0u)]);
+            }
+        }
+        return;
+    }
+    if (targetPipe && targetPipe->_hasBindingReflection && targetPipe->_dynTgSlotCount > 1u) {""",
+    )
+    text = replace_once(
+        text,
+        """    id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
+                                                                 linkedFunctions:descriptor.linkedFunctions
+                                                              preloadedLibraries:descriptor.preloadedLibraries
+                                                                           label:descriptor.label
+                                                                           error:error];
+    if (pso && reflection) *reflection = pso.reflection;
+    return pso;""",
+        """    const NSUInteger reqMaxThreads = descriptor.maxTotalThreadsPerThreadgroup;
+    if (reqMaxThreads > 1024u) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                   @"compute pipeline maxTotalThreadsPerThreadgroup exceeds 1024");
+        }
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = nil;
+    if (reqMaxThreads > 0u) {
+        x1e_w4b::DescriptorMaxThreadsScope descScope((uint32_t)reqMaxThreads);
+        pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
+                                         linkedFunctions:descriptor.linkedFunctions
+                                      preloadedLibraries:descriptor.preloadedLibraries
+                                                   label:descriptor.label
+                                                   error:error];
+        if ([pso isKindOfClass:[NMV2ComputePipelineState class]]) {
+            NMV2ComputePipelineState *nmPso = (NMV2ComputePipelineState *)pso;
+            if (nmPso->_hasBarrier && [nmPso _hardwareMaxTotalThreads] < reqMaxThreads) {
+                x1e_w4b::NoWg256Scope no256Scope(true);
+                id<MTLComputePipelineState> wider = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
+                                                                               linkedFunctions:descriptor.linkedFunctions
+                                                                            preloadedLibraries:descriptor.preloadedLibraries
+                                                                                         label:descriptor.label
+                                                                                         error:error];
+                if (wider) pso = wider;
+            }
+        }
+    } else {
+        pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
+                                         linkedFunctions:descriptor.linkedFunctions
+                                      preloadedLibraries:descriptor.preloadedLibraries
+                                                   label:descriptor.label
+                                                   error:error];
+    }
+    if (pso && reflection) *reflection = pso.reflection;
+    return pso;""",
+    )
+
+    # 5. Item 3 (b9e4bfa): Propagate raster_order_group to PM4 fs_flags bit 16 and insert a
+    #    fragment->fragment full texture/buffer barrier before ordered draws reading what an
+    #    earlier ordered fragment in the same render pass wrote (once per write batch).
+    text = replace_once(
+        text,
+        "    tpl.fs_flags = fsFn->_shaderFlags | ((fsFn->_fbFetchMask & 0xFFu) << 8u);",
+        "    tpl.fs_flags = fsFn->_shaderFlags | ((fsFn->_fbFetchMask & 0xFFu) << 8u) | (fsFn->_fsHasRasterOrder ? (1u << 16) : 0u);",
+    )
+    text = replace_once(
+        text,
+        "    pso->_fsFbFetchMask = fsFn->_fbFetchMask;",
+        "    pso->_fsFbFetchMask = fsFn->_fbFetchMask;\n    pso->_fsHasRasterOrder = fsFn->_fsHasRasterOrder;",
+    )
+    text = replace_once(
+        text,
+        """        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, fbFetchOnly ? 2u : 1u, 1u);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"render memoryBarrier failed"];
+            return;
+        }
+        _cmdBuf->_hasGpuCommands = YES;""",
+        """        if (!fbFetchOnly &&
+            (after & MTLRenderStageFragment) != 0 &&
+            (before & MTLRenderStageFragment) != 0) {
+            _orderedFsTracker.onBarrier();
+        }
+        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, fbFetchOnly ? 2u : 1u, 1u);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"render memoryBarrier failed"];
+            return;
+        }
+        _cmdBuf->_hasGpuCommands = YES;""",
+    )
+    text = replace_once(
+        text,
+        """    if (_pipeline->_fsFbFetchMask != 0u) {
+        bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
+    }""",
+        """    if (_pipeline->_fsFbFetchMask != 0u) {
+        bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
+    }
+    if ((_pipeline->_fsFbFetchMask != 0u || _pipeline->_fsHasRasterOrder) && _slots) {
+        const BOOL fsHasRefl = _pipeline->_fsHasBindingReflection;
+        const uint64_t fsRwTexLo = _pipeline->_fsRwTexSlotMaskLo;
+        const uint64_t fsRwTexHi = _pipeline->_fsRwTexSlotMaskHi;
+        const uint32_t fsRwBuf = _pipeline->_fsRwBufSlotMask;
+        BOOL orderedReadsWritten = NO;
+        if (_orderedFsTracker.hasUnflushedWrites()) {
+            auto checkTexRead = [&](uint32_t t) {
+                if (orderedReadsWritten) return;
+                __unsafe_unretained NMV2Texture *tex = _slots->fragmentTextures[t];
+                if (!tex) return;
+                const BOOL isWrite = fsHasRefl
+                    ? ((t < 64u) ? ((fsRwTexLo & (1ULL << t)) != 0ULL) : ((fsRwTexHi & (1ULL << (t - 64u))) != 0ULL))
+                    : ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0);
+                if (isWrite) return;
+                const uint64_t rootTok = tex->_rootRes.token_id ? tex->_rootRes.token_id
+                    : (tex->_parentTexture ? tex->_parentTexture->_res.token_id : 0ULL);
+                if (_orderedFsTracker.needsBarrierBeforeRead(tex->_res.token_id, rootTok)) {
+                    orderedReadsWritten = YES;
+                }
+            };
+            uint64_t rLo = _fsTexMaskLo;
+            while (rLo && !orderedReadsWritten) {
+                const uint32_t t = (uint32_t)__builtin_ctzll(rLo);
+                rLo &= (rLo - 1ULL);
+                checkTexRead(t);
+            }
+            uint64_t rHi = _fsTexMaskHi;
+            while (rHi && !orderedReadsWritten) {
+                const uint32_t t = 64u + (uint32_t)__builtin_ctzll(rHi);
+                rHi &= (rHi - 1ULL);
+                checkTexRead(t);
+            }
+            uint32_t rBuf = fsHasRefl ? (_fsBufMask & _pipeline->_fsUsedBufSlotMask) : _fsBufMask;
+            while (rBuf && !orderedReadsWritten) {
+                const uint32_t bSlot = (uint32_t)__builtin_ctz(rBuf);
+                rBuf &= (rBuf - 1u);
+                if (fsHasRefl && ((fsRwBuf & (1u << bSlot)) != 0u)) continue;
+                __unsafe_unretained NMV2Buffer *buf = _slots->fragmentBuffers[bSlot];
+                if (buf && _orderedFsTracker.needsBarrierBeforeRead(buf->_res.token_id, 0ULL)) {
+                    orderedReadsWritten = YES;
+                }
+            }
+        }
+        if (orderedReadsWritten) {
+            _orderedFsTracker.onBarrier();
+            _x1ePendingFbf = NO;
+            _x1eDirtyRectCount = 0u;
+            const int32_t brc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
+            if (brc != NM_V2_OK) {
+                [self _recordError:brc message:@"ordered fragment texture write-to-read barrier failed"];
+                return NO;
+            }
+            _cmdBuf->_hasGpuCommands = YES;
+        }
+        auto trackTexWrite = [&](uint32_t t) {
+            __unsafe_unretained NMV2Texture *tex = _slots->fragmentTextures[t];
+            if (!tex) return;
+            const BOOL isWrite = fsHasRefl
+                ? ((t < 64u) ? ((fsRwTexLo & (1ULL << t)) != 0ULL) : ((fsRwTexHi & (1ULL << (t - 64u))) != 0ULL))
+                : ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0);
+            if (!isWrite) return;
+            const uint64_t rootTok = tex->_rootRes.token_id ? tex->_rootRes.token_id
+                : (tex->_parentTexture ? tex->_parentTexture->_res.token_id : 0ULL);
+            _orderedFsTracker.recordWrite(tex->_res.token_id, rootTok);
+        };
+        uint64_t wLo = fsHasRefl ? (_fsTexMaskLo & fsRwTexLo) : _fsTexMaskLo;
+        while (wLo) {
+            const uint32_t t = (uint32_t)__builtin_ctzll(wLo);
+            wLo &= (wLo - 1ULL);
+            trackTexWrite(t);
+        }
+        uint64_t wHi = fsHasRefl ? (_fsTexMaskHi & fsRwTexHi) : _fsTexMaskHi;
+        while (wHi) {
+            const uint32_t t = 64u + (uint32_t)__builtin_ctzll(wHi);
+            wHi &= (wHi - 1ULL);
+            trackTexWrite(t);
+        }
+        uint32_t wBuf = fsHasRefl ? (_fsBufMask & fsRwBuf) : 0u;
+        while (wBuf) {
+            const uint32_t bSlot = (uint32_t)__builtin_ctz(wBuf);
+            wBuf &= (wBuf - 1u);
+            __unsafe_unretained NMV2Buffer *buf = _slots->fragmentBuffers[bSlot];
+            if (buf && buf->_res.token_id != 0u) {
+                _orderedFsTracker.recordWrite(buf->_res.token_id, 0ULL);
+            }
+        }
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    memset(_useMemo, 0, sizeof(_useMemo));
+    if (_cmdBuf) {
+        _cmdBuf->_inRenderPass = NO;
+    }""",
+        """    _orderedFsTracker.reset();
+    memset(_useMemo, 0, sizeof(_useMemo));
+    if (_cmdBuf) {
+        _cmdBuf->_inRenderPass = NO;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    _lastRecordedReadIbEnd = 0ULL;
+    memset(_useMemo, 0, sizeof(_useMemo));""",
+        """    _lastRecordedReadIbEnd = 0ULL;
+    _orderedFsTracker.reset();
+    memset(_useMemo, 0, sizeof(_useMemo));""",
     )
     return text
 
