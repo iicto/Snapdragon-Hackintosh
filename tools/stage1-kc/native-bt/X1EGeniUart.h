@@ -136,6 +136,13 @@ struct x1e_geni_uart {
     uint64_t tx_bytes;
     uint64_t rx_bytes;
     uint64_t rx_overflows;
+    // Wave 5B: TX 超时调用 CANCEL 前捕获的硬件现场快照（防止 CANCEL 抹除证据）
+    uint64_t tx_timeouts;
+    uint32_t timeout_queued;
+    uint32_t timeout_fifo;
+    uint32_t timeout_status;
+    uint32_t timeout_irq;
+    uint32_t timeout_ios;
     uint8_t rx_trace[64];
     uint32_t rx_trace_len;
     bool rx_trace_en;

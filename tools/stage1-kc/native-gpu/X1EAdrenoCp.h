@@ -38,6 +38,8 @@ uint32_t x1eGpuGetR1PaceMs();
 void x1eGpuSetR1PaceMs(uint32_t ms);
 uint32_t x1eGpuGetR1DepthLimit();
 void x1eGpuSetR1DepthLimit(uint32_t limit);
+uint32_t x1eGpuGetAppInflightCap();
+void x1eGpuSetAppInflightCap(uint32_t cap);
 void x1eGpuGetR1Stats(X1ER1Stats *out);
 void x1eGpuPaceR1(const X1ER1Pace &pace);
 

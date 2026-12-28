@@ -1,0 +1,284 @@
+From: X1E Hackintosh <x1e@local>
+Subject: [PATCH 0077] x1e: clean shutdown unmount backoff, 6s DEXT timeout, stage tracking, and cancellable watchdog
+
+Port the hardware-verified macOS 27.3 (26C60) reboot/shutdown hang fixes from
+PR #29 (adapted cleanly for X1E80100 native APFS + PSCI without SM8750/Gunyah
+dependencies):
+1. Lower default DriverKit shutdown timeout dk_shutdown_timeout_ms from 30000 ms
+   to 6000 ms in iokit/Kernel/IOService.cpp (still overridable via boot-args,
+   zero boot-arg budget consumed).
+2. Cap vfs_unmountall() EBUSY exponential backoff from sec <= 32 (63 s per pass)
+   to sec <= 8 (15 s per pass) in bsd/vfs/vfs_subr.c so both unmount passes fit
+   comfortably inside the shutdown watchdog window.
+3. Track exact shutdown progress across vfs_unmountall() (per-mountpoint),
+   if_down_all() (per-interface), and PMHaltWorker::work() (per-driver
+   systemWillShutdown) in an interrupt-safe spinlocked 96-byte stage buffer.
+4. Make the X1E shutdown watchdog cleanly cancellable via
+   x1e_reboot_cancel_watchdog() at x1e_halt_restart() entry, and raise default
+   reboot/halt watchdog budgets to 45 s / 60 s (preserving 0046 RB_HALT intent).
+---
+ bsd/net/if.c                  |  9 ++++++
+ bsd/vfs/vfs_subr.c            | 14 ++++++++-
+ iokit/Kernel/IOPMrootDomain.cpp |  4 +++
+ iokit/Kernel/IOService.cpp    |  2 +-
+ osfmk/arm/arm_init.c          | 87 +++++++++++++++++++++++++++++++++++++++++--
+ pexpert/arm/pe_init.c         |  3 ++
+ 6 files changed, 114 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/net/if.c b/bsd/net/if.c
+--- a/bsd/net/if.c
++++ b/bsd/net/if.c
+@@ -6075,10 +6075,19 @@ if_down_all(void)
+ 	u_int32_t       count;
+ 	ifnet_t *__counted_by(count) ifp = NULL;
+ 	u_int32_t       i;
++#if defined(BCM2837)
++	extern void x1e_reboot_mark2(const char *prefix, const char *detail);
++#endif
+ 
+ 	if (ifnet_list_get_all(IFNET_FAMILY_ANY, &ifp, &count) == 0) {
+ 		for (i = 0; i < count; i++) {
++#if defined(BCM2837)
++			x1e_reboot_mark2("if_down:", ifp[i]->if_xname);
++#endif
+ 			if_down(ifp[i]);
++#if defined(BCM2837)
++			x1e_reboot_mark2("unplumb:", ifp[i]->if_xname);
++#endif
+ 			dlil_proto_unplumb_all(ifp[i]);
+ 		}
+ 		ifnet_list_free_counted_by(ifp, count);
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4310,6 +4310,10 @@ unmount_callback(mount_t mp, void *arg)
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+ 	} else {
+ 		printf("unmount(%d) %s\n", uip->u_only_non_system, mntname);
++#if defined(BCM2837)
++		extern void x1e_reboot_mark2(const char *prefix, const char *detail);
++		x1e_reboot_mark2(uip->u_only_non_system ? "umnt1:" : "umnt0:", mntname);
++#endif
+ 
+ 		mount_ref(mp, 0);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+@@ -4357,14 +4361,22 @@ retry:
+ 		goto out;
+ 	}
+ 	if (ui.u_busy > 0) {            // Busy mounts - wait & retry
++#if defined(BCM2837)
++		extern void x1e_reboot_mark(const char *stage);
++		x1e_reboot_mark(only_non_system ? "umnt1:busy" : "umnt0:busy");
++#endif
+ 		tsleep(&nummounts, PVFS, "busy mount", sec * hz);
+ 		sec *= 2;
+-		if (sec <= 32) {
++		if (sec <= 8) {
+ 			goto retry;
+ 		}
+ 		printf("Unmounting timed out\n");
+ 	} else if (ui.u_count < mounts) {
+ 		// If the vfs_iterate missed mounts in progress - wait a bit
++#if defined(BCM2837)
++		extern void x1e_reboot_mark(const char *stage);
++		x1e_reboot_mark(only_non_system ? "umnt1:missed" : "umnt0:missed");
++#endif
+ 		tsleep(&nummounts, PVFS, "missed mount", 2 * hz);
+ 	}
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -533,6 +533,7 @@ extern "C" bool x1e_sleep_enabled(void);
+ extern "C" int  x1e_s2idle_last_reason(void);
+ extern "C" const char *x1e_s2idle_reason_name(int reason);
+ extern "C" void x1e_sleep_system_up(void);
++extern "C" void x1e_reboot_mark2(const char *prefix, const char *detail);
+ #endif
+ static IORootParent *   gPatriarch;
+ static IONotifier *     gSysPowerDownNotifier = NULL;
+@@ -10848,6 +10849,9 @@ PMHaltWorker::work( PMHaltWorker * me )
+ 			me->timeout   = false;
+ 			IOLockUnlock(me->lock);
+ 
++#if defined(BCM2837)
++			x1e_reboot_mark2("pm:drv:", service->getName());
++#endif
+ 			service->systemWillShutdown( gPMHaltMessageType);
+ 
+ 			// Wait for driver acknowledgement
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -4604,7 +4604,7 @@ IOServicePH::matchingEnd(IOService * service)
+ 	serverAck(NULL);
+ }
+ 
+-TUNABLE(uint32_t, dk_shutdown_timeout_ms, "dk_shutdown_timeout_ms", 30000);
++TUNABLE(uint32_t, dk_shutdown_timeout_ms, "dk_shutdown_timeout_ms", 6000);
+ TUNABLE(bool, dk_panic_on_shutdown_hang, "dk_panic_on_shutdown_hang", false);
+ #if DEVELOPMENT || DEBUG
+ #define DK_SETPOWERSTATE_HANG true
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -1096,29 +1096,109 @@ extern void (* volatile x1e_klog_flush_fn)(void);
+ 
+ static thread_call_t x1e_reset_call;
+ static thread_call_t x1e_shutdown_wd_call;
+-static uint32_t x1e_shutdown_wd_secs = 45;
++static uint32_t x1e_shutdown_wd_secs = 60;
+ static volatile int x1e_reboot_is_halt = 0;
+-static volatile const char *x1e_reboot_last_stage = "none";
++static uint32_t x1e_shutdown_wd_disarmed = 1;
++static char x1e_reboot_stage_buf[96] = "none";
++static uint32_t x1e_reboot_stage_lock = 0;
+ 
+ void x1e_reboot_mark(const char *stage);
++void x1e_reboot_mark2(const char *prefix, const char *detail);
++void x1e_reboot_copy_stage(char *dst, size_t cap);
+ void x1e_reboot_arm_watchdog(int is_halt);
++void x1e_reboot_cancel_watchdog(void);
++
++static inline boolean_t
++x1e_reboot_stage_acquire(void)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	while (__atomic_exchange_n(&x1e_reboot_stage_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		__builtin_arm_yield();
++	}
++	return intr;
++}
++
++static inline void
++x1e_reboot_stage_release(boolean_t intr)
++{
++	__atomic_store_n(&x1e_reboot_stage_lock, 0u, __ATOMIC_RELEASE);
++	ml_set_interrupts_enabled(intr);
++}
+ 
+ void
+ x1e_reboot_mark(const char *stage)
+ {
+-	x1e_reboot_last_stage = stage;
+-	printf("[x1e-reboot] stage=%s\n", stage);
++	if (!stage) {
++		return;
++	}
++	boolean_t intr = x1e_reboot_stage_acquire();
++	size_t i = 0;
++	for (; i + 1 < sizeof(x1e_reboot_stage_buf) && stage[i]; i++) {
++		x1e_reboot_stage_buf[i] = stage[i];
++	}
++	x1e_reboot_stage_buf[i] = '\0';
++	x1e_reboot_stage_release(intr);
++	printf("[x1e-reboot] stage=%s\n", stage);
++}
++
++void
++x1e_reboot_mark2(const char *prefix, const char *detail)
++{
++	boolean_t intr = x1e_reboot_stage_acquire();
++	size_t i = 0;
++	if (prefix) {
++		for (size_t j = 0; i + 1 < sizeof(x1e_reboot_stage_buf) && prefix[j]; j++) {
++			x1e_reboot_stage_buf[i++] = prefix[j];
++		}
++	}
++	if (detail) {
++		for (size_t j = 0; i + 1 < sizeof(x1e_reboot_stage_buf) && detail[j]; j++) {
++			x1e_reboot_stage_buf[i++] = detail[j];
++		}
++	}
++	x1e_reboot_stage_buf[i] = '\0';
++	x1e_reboot_stage_release(intr);
++}
++
++void
++x1e_reboot_copy_stage(char *dst, size_t cap)
++{
++	if (!dst || cap == 0) {
++		return;
++	}
++	boolean_t intr = x1e_reboot_stage_acquire();
++	size_t i = 0;
++	for (; i + 1 < cap && i + 1 < sizeof(x1e_reboot_stage_buf) && x1e_reboot_stage_buf[i]; i++) {
++		dst[i] = x1e_reboot_stage_buf[i];
++	}
++	dst[i] = '\0';
++	x1e_reboot_stage_release(intr);
++}
++
++void
++x1e_reboot_cancel_watchdog(void)
++{
++	if (__atomic_exchange_n(&x1e_shutdown_wd_disarmed, 1u, __ATOMIC_ACQ_REL) == 0u) {
++		if (x1e_shutdown_wd_call != NULL) {
++			(void)thread_call_cancel(x1e_shutdown_wd_call);
++		}
++	}
+ }
+ 
+ static void
+ x1e_shutdown_wd_cb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
++	if (__atomic_exchange_n(&x1e_shutdown_wd_disarmed, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
++	}
++	char stage[96];
++	x1e_reboot_copy_stage(stage, sizeof(stage));
+ 	uint32_t allow_halt_reboot = 0;
+ 	(void)PE_parse_boot_argn("x1e-halt-timeout-reboot", &allow_halt_reboot, sizeof(allow_halt_reboot));
+ 	/* 关机请求超时默认只能转入 PSCI SYSTEM_OFF，禁止擅自复写成重启 */
+ 	if (x1e_reboot_is_halt && allow_halt_reboot == 0) {
+ 		printf("[x1e-reboot] WATCHDOG: halt stuck at stage=%s >%us -> forcing PSCI SYSTEM_OFF\n",
+-		    x1e_reboot_last_stage ? x1e_reboot_last_stage : "unknown", x1e_shutdown_wd_secs);
++		    stage[0] ? stage : "unknown", x1e_shutdown_wd_secs);
+ 		if (x1e_klog_flush_fn != NULL) {
+ 			x1e_klog_flush_fn();
+ 		}
+@@ -1128,7 +1204,7 @@ x1e_shutdown_wd_cb(__unused thread_call_param_t p0, __unused thread_call_param_t
+ 		return;
+ 	}
+ 	printf("[x1e-reboot] WATCHDOG: stuck at stage=%s >%us -> forcing PSCI SYSTEM_RESET\n",
+-	    x1e_reboot_last_stage ? x1e_reboot_last_stage : "unknown", x1e_shutdown_wd_secs);
++	    stage[0] ? stage : "unknown", x1e_shutdown_wd_secs);
+ 	if (x1e_klog_flush_fn != NULL) {
+ 		x1e_klog_flush_fn();
+ 	}
+@@ -1142,8 +1218,8 @@ x1e_reboot_arm_watchdog(int is_halt)
+ {
+ 	x1e_reboot_is_halt = is_halt ? 1 : 0;
+ 
+-	/* 关机默认给予 45 秒以完成 APFS 数据卷卸载，避免 15 秒过短截断清理流程 */
+-	uint32_t secs = is_halt ? 45u : 30u;
++	/* 关机默认 60 秒、重启默认 45 秒，确保两趟 15s unmount + 6s DEXT + PM teardown 从容收尾 */
++	uint32_t secs = is_halt ? 60u : 45u;
+ 	PE_parse_boot_argn("x1e-shutdown-timeout", &secs, sizeof(secs));
+ 	if (secs == 0 || x1e_shutdown_wd_call == NULL) {
+ 		return;
+@@ -1154,6 +1230,7 @@ x1e_reboot_arm_watchdog(int is_halt)
+ 		secs = 180;
+ 	}
+ 	x1e_shutdown_wd_secs = secs;
++	__atomic_store_n(&x1e_shutdown_wd_disarmed, 0u, __ATOMIC_RELEASE);
+ 	uint64_t deadline = 0;
+ 	clock_interval_to_deadline(secs, NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(x1e_shutdown_wd_call, deadline);
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -78,10 +78,13 @@ x1e_busy_wait_seconds(uint32_t seconds)
+ }
+ 
+ extern void (* volatile x1e_klog_flush_fn)(void);
++extern void x1e_reboot_cancel_watchdog(void);
+ 
+ static int
+ x1e_halt_restart(unsigned int type)
+ {
++	/* 进入正常 PSCI 关机/重启路径时立即撤防关机看门狗，避免与 watchdog 回调并发竞态 */
++	x1e_reboot_cancel_watchdog();
+ 	kprintf("[x1e-reboot] x1e_halt_restart(type=%u)\n", type);
+ 	switch (type) {
+ 	case X1E_PE_HALT_CPU:

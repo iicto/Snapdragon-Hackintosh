@@ -379,8 +379,29 @@ void btUartIrq(void *)
 int h4EmitToUart(void *, const uint8_t *data, size_t len)
 {
     int rc = x1e_geni_uart_write(&gBt.uart, data, len, 1000u);
-    if (rc < 0)
+    if (rc < 0) {
+        if (rc == -ETIMEDOUT) {
+            const struct x1e_bt_h4_sco *s = &gBt.h4.sco;
+            const uint8_t pktType = (data && len >= 1u) ? data[0] : 0u;
+            const uint16_t op = (pktType == 0x01u && len >= 4u)
+                ? (uint16_t)((uint16_t)data[1] | ((uint16_t)data[2] << 8)) : 0u;
+            x1ebt_log("H4 timeout type=%02x op=%04x queued=%u/%zu fifo=%u active=%u cts_high=%u irq=%08x "
+                      "sco_req=%llu ok=%llu fail=%llu disc=%llu event=%02x err=%02x rx=%llu tx=%llu drop=%llu\n",
+                      pktType, op, gBt.uart.timeout_queued, len, gBt.uart.timeout_fifo,
+                      (gBt.uart.timeout_status & 0x1u) ? 1u : 0u,
+                      (gBt.uart.timeout_ios & 0x2u) ? 1u : 0u,
+                      gBt.uart.timeout_irq,
+                      static_cast<unsigned long long>(s->requests),
+                      static_cast<unsigned long long>(s->completed),
+                      static_cast<unsigned long long>(s->failed),
+                      static_cast<unsigned long long>(s->disconnected),
+                      s->rejected_at, s->rejection,
+                      static_cast<unsigned long long>(s->rx),
+                      static_cast<unsigned long long>(s->tx),
+                      static_cast<unsigned long long>(s->dropped));
+        }
         __atomic_store_n(&gBt.txFailed, 1u, __ATOMIC_RELEASE);
+    }
     return rc;
 }
 
@@ -707,7 +728,7 @@ void runB2Loop()
     }
 
     struct x1e_bt_h4_ops h4ops = {
-        nullptr, h4EmitToUart, h4EmitToHost, btNowMs, btHciTrace, btH4LockRules, btH4UnlockRules
+        nullptr, h4EmitToUart, h4EmitToHost, btNowMs, btHciTrace, btH4LockRules, btH4UnlockRules, ioNowUs
     };
     x1e_bt_h4_init(&gBt.h4, &h4ops, gBt.wantLeMask != 0, gBt.wantVscShim != 0, true);
     x1e_bt_h4_set_coex_enabled(&gBt.h4, gBt.wantCoex != 0);
@@ -814,10 +835,15 @@ void runB2Loop()
         }
 
         const uint32_t pollMs = x1e_bt_tty_is_open() ? x1e_bt_h4_poll(&gBt.h4) : 0u;
+        const uint32_t scoWaitUs = x1e_bt_tty_is_open() ? x1e_bt_h4_sco_service(&gBt.h4) : 0u;
         flushPendingHostRx();
 
         if (didWork)
             continue;
+
+        uint64_t waitUs = pollMs ? (static_cast<uint64_t>(pollMs) * 1000ULL) : 200000ULL;
+        if (scoWaitUs > 0u && scoWaitUs < waitUs)
+            waitUs = scoWaitUs;
 
         if (gBt.irqAttached && !__atomic_load_n(&gBt.irqStormFallback, __ATOMIC_ACQUIRE)) {
             x1e_geni_uart_set_rx_irq(&gBt.uart, true);
@@ -828,7 +854,7 @@ void runB2Loop()
                 continue;
             }
             assert_wait_timeout(reinterpret_cast<event_t>(&gBt.workerPending), THREAD_UNINT,
-                                pollMs ? pollMs : 200u, NSEC_PER_MSEC);
+                                static_cast<uint32_t>(waitUs), NSEC_PER_USEC);
             // 严禁在 assert_wait_timeout 与 thread_block 之间调用任何可能拿互斥锁的函数；x1e_bt_tty_tx_pending() 必须无锁。
             if (x1e_geni_uart_hw_rx_pending(&gBt.uart) > 0u ||
                 x1e_bt_tty_tx_pending() > 0u ||
@@ -841,7 +867,10 @@ void runB2Loop()
             x1e_geni_uart_set_rx_irq(&gBt.uart, false);
             __atomic_store_n(&gBt.workerPending, 0u, __ATOMIC_RELEASE);
         } else {
-            IOSleep(x1e_bt_tty_is_open() ? 2u : 50u);
+            if (scoWaitUs > 0u && scoWaitUs < 2000u)
+                IODelay(scoWaitUs > 500u ? 500u : scoWaitUs);
+            else
+                IOSleep(x1e_bt_tty_is_open() ? 2u : 50u);
         }
     }
 }
@@ -1042,30 +1071,32 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     struct x1e_bt_tty_stats ts{};
     x1e_bt_tty_get_stats(&ts);
 
-    constexpr size_t kBufSize = 1792u;
+    constexpr size_t kBufSize = 2048u;
     char *buf = static_cast<char *>(IOMallocData(kBufSize));
     if (!buf)
         return ENOMEM;
+    const struct x1e_bt_h4_sco *sco = &gBt.h4.sco;
     int n = snprintf(
         buf, kBufSize,
         "mode=%u status=%d err=%d loopback=%d baud=%u radio=%u\n"
         "gcc: gpll0=%#x vote2=%#x->%#x\n"
         "qup1: hw_ver=%#x se6_fw=%#x proto=%u ios=%#x tx_fifo=%u rx_fifo=%u\n"
         "smmu: stream=%#x slot=%d smr=%#x s2cr=%#x\n"
-        "uart: tx=%llu rx=%llu ovf=%llu\n"
+        "uart: tx=%llu rx=%llu ovf=%llu tx_to=%llu\n"
         "qca: prod=%#x soc=%#x rom=%#x patch=%#x bid=%#x nvm=%s segs=%u/%u\n"
         "hci: ver=%u rev=%#x lmp=%u mfg=%#x sub=%#x bdaddr=%02x:%02x:%02x:%02x:%02x:%02x build=%s\n"
         "le_scan: reports=%u unique=%u hw_err=%u ibs_skip=%u\n"
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
         "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu faults=%llu(crash=%llu) recover=%u/%u(%s) coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n"
-        "madv: en=%u on_air=%u inst=%u host=%u cmds=%llu starts=%llu errors=%llu(last=%#x) slow=%u\n",
+        "madv: en=%u on_air=%u inst=%u host=%u cmds=%llu starts=%llu errors=%llu(last=%#x) slow=%u\n"
+        "sco: req=%llu ok=%llu fail=%llu disc=%llu op=%04x cs=%02x st=%02x rsn=%02x enh=%u exp=%llu hci=%llu air=%02x in=%02x out=%02x mtu=%u cap=%u q=%u rx=%llu tx=%llu drop=%llu rej=%04x/%02x/%02x\n",
         gBt.mode, gBt.status, gBt.lastError, gBt.loopbackErr, gBt.uart.baud, gBt.radioPublished ? 1u : 0u,
         gBt.gpll0Vote, gBt.vote2Before, gBt.vote2After,
         gBt.qupHwVer, gBt.seFwRev, (gBt.seFwRev >> 8) & 0xFFu, gBt.geniIos,
         gBt.uart.tx_fifo_words, gBt.uart.rx_fifo_words,
         X1E_QUP1_SMMU_STREAM, gBt.smmuSlot, gBt.smmuSmrMatch, gBt.smmuS2cr,
-        gBt.uart.tx_bytes, gBt.uart.rx_bytes, gBt.uart.rx_overflows,
+        gBt.uart.tx_bytes, gBt.uart.rx_bytes, gBt.uart.rx_overflows, gBt.uart.tx_timeouts,
         gBt.info.product_id, gBt.info.soc_id, gBt.info.rom_ver, gBt.info.patch_ver,
         gBt.info.board_id, gBt.info.nvm_name[0] ? gBt.info.nvm_name : "-",
         gBt.info.rampatch_segs, gBt.info.nvm_segs,
@@ -1100,7 +1131,12 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw,
         gBt.h4.madv_enabled ? 1u : 0u, gBt.h4.madv_on_air ? 1u : 0u, gBt.h4.madv_cur + 1u,
         gBt.h4.madv_host_adv ? 1u : 0u, gBt.h4.stats.madv_cmds, gBt.h4.stats.madv_starts,
-        gBt.h4.stats.madv_errors, gBt.h4.stats.madv_last_error, gBt.h4.madv_slow_nonconn ? 1u : 0u);
+        gBt.h4.stats.madv_errors, gBt.h4.stats.madv_last_error, gBt.h4.madv_slow_nonconn ? 1u : 0u,
+        sco->requests, sco->completed, sco->failed, sco->disconnected,
+        sco->last_op, sco->cs, sco->status, sco->reason, sco->enhanced,
+        sco->expanded_cvsd, sco->forced_hci_path, sco->air, sco->in_codec, sco->out_codec,
+        sco->sco_mtu, sco->capacity, sco->q_count, sco->rx, sco->tx, sco->dropped,
+        sco->rejected_op, sco->rejected_at, sco->rejection);
     if (n < 0)
         n = 0;
     if (static_cast<size_t>(n) > kBufSize)

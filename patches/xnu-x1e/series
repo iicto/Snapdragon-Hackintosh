@@ -75,3 +75,4 @@
 0074-x1e-darwin26-clofork-fsctlat-guarded-ftruncate.patch
 0075-x1e-cpuidle-latency-hold-for-scm.patch
 0076-x1e-strip-xnupost-and-vm-stats-rev.patch
+0077-x1e-reboot-clean-unmount-and-dext-budget.patch

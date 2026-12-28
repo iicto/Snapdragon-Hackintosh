@@ -22,9 +22,14 @@
 #define H4_IBS_WAKE_IND  0xFDu
 #define H4_IBS_SLEEP_IND 0xFEu
 
+#define HCI_OP_SETUP_SYNC_CONN           0x0428u
+#define HCI_OP_ACCEPT_SYNC_CONN          0x0429u
+#define HCI_OP_ENHANCED_SETUP_SYNC_CONN  0x043Du
+#define HCI_OP_ENHANCED_ACCEPT_SYNC_CONN 0x043Eu
 #define HCI_OP_RESET                     0x0C03u
 #define HCI_OP_WRITE_DEF_ERR_DATA_REPORT 0x0C5Bu
 #define HCI_OP_READ_LOCAL_SUPP_CMDS      0x1002u
+#define HCI_OP_READ_BUFFER_SIZE          0x1005u
 #define HCI_OP_LE_SET_EVENT_MASK         0x2001u
 #define HCI_OP_LE_SET_RANDOM_ADDR        0x2005u
 #define HCI_OP_LE_SET_ADV_PARAMS         0x2006u
@@ -321,17 +326,17 @@ static void load_default_vsc_rules_locked(struct x1e_bt_h4 *h4)
     (void)set_vsc_rule_locked(h4, HCI_OP_WRITE_DEF_ERR_DATA_REPORT, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
 }
 
-static void send_frame_to_uart(struct x1e_bt_h4 *h4, const uint8_t *frame, size_t len)
+static int send_frame_to_uart(struct x1e_bt_h4 *h4, const uint8_t *frame, size_t len)
 {
     if (!h4 || !h4->ops.emit_to_uart || !frame || !len)
-        return;
+        return 0;
     if (h4->peer_asleep) {
         const uint8_t wake_ind = H4_IBS_WAKE_IND;
         (void)h4->ops.emit_to_uart(h4->ops.ctx, &wake_ind, 1u);
         h4->stats.ibs_wake_ind_tx++;
         h4->peer_asleep = false;
     }
-    (void)h4->ops.emit_to_uart(h4->ops.ctx, frame, len);
+    return h4->ops.emit_to_uart(h4->ops.ctx, frame, len);
 }
 
 static bool cmd_requires_random_addr(uint16_t opcode, uint8_t plen, const uint8_t *frame)
@@ -816,6 +821,388 @@ uint32_t x1e_bt_h4_poll(struct x1e_bt_h4 *h4)
     return (enabled > 1u || (enabled == 1u && !h4->madv_on_air)) ? 50u : 0u;
 }
 
+// ---------------------------------------------------------------------------
+// Wave 5B: SCO/eSCO 走 HCI 路由、节拍调度与 4 槽启动防卡死保护（适配 PR #32）
+// ---------------------------------------------------------------------------
+enum {
+    SCO_ACT_SEND   = 0u,
+    SCO_ACT_WAIT   = 1u,
+    SCO_ACT_EXPIRE = 2u
+};
+
+static uint64_t sco_now_us(const struct x1e_bt_h4 *h4)
+{
+    if (h4->ops.now_us)
+        return h4->ops.now_us(h4->ops.ctx);
+    if (h4->ops.now_ms)
+        return h4->ops.now_ms(h4->ops.ctx) * 1000ULL;
+    return 0ULL;
+}
+
+static void sco_clear_queue(struct x1e_bt_h4_sco *s)
+{
+    s->q_head = 0u;
+    s->q_count = 0u;
+}
+
+static void sco_reset_link(struct x1e_bt_h4_sco *s)
+{
+    s->handle = 0xFFFFu;
+    s->next_us = 0ULL;
+    s->first_us = 0ULL;
+    s->link_tx = 0ULL;
+    s->link_rx = 0ULL;
+    s->credits_returned = 0ULL;
+    s->starved_since = 0ULL;
+    s->input_rate = 0u;
+    s->tx_len = 0u;
+    s->capacity = 0u;
+    s->sco_mtu = 0u;
+    s->interval = 0u;
+    s->voice_setting = 0xFFFFu;
+    s->enhanced = 0u;
+    s->translated_setup = false;
+    s->guard_reported = false;
+    s->last_op = 0u;
+    s->cs = 0xFFu;
+    s->status = 0xFFu;
+    s->air = 0xFFu;
+    s->in_codec = 0xFFu;
+    s->out_codec = 0xFFu;
+    if (!s->disconnected)
+        s->reason = 0xFFu;
+    if (!s->failed)
+        s->rejection = 0xFFu;
+    sco_clear_queue(s);
+}
+
+static void sco_init(struct x1e_bt_h4_sco *s)
+{
+    memset(s, 0, sizeof(*s));
+    sco_reset_link(s);
+}
+
+static void sco_reject(struct x1e_bt_h4_sco *s, uint8_t evt_code, uint8_t err)
+{
+    s->failed++;
+    s->rejected_at = evt_code;
+    s->rejected_op = s->last_op;
+    s->rejection = err;
+}
+
+static bool sco_is_sync_op(uint16_t op)
+{
+    return op == HCI_OP_SETUP_SYNC_CONN || op == HCI_OP_ACCEPT_SYNC_CONN ||
+           op == HCI_OP_ENHANCED_SETUP_SYNC_CONN || op == HCI_OP_ENHANCED_ACCEPT_SYNC_CONN;
+}
+
+// 强制 Enhanced Setup (59 B, base=0) / Enhanced Accept (63 B, base=4) 走 HCI 传输路径 (0x00)，
+// 清零 transport unit，且仅在非 Linear PCM (0x04) 时清零 PCM 格式与 MSB 位置。
+static void sco_force_hci_path(struct x1e_bt_h4 *h4, uint8_t *params, size_t base)
+{
+    uint8_t *p = params + base;
+    const uint8_t kLinearPcm = 0x04u;
+    bool changed = false;
+    for (unsigned dir = 0u; dir < 2u; dir++) {
+        const uint8_t path = p[50u + dir];
+        if (path == 0xFFu)
+            continue; // audio test mode
+        if (path != 0u || p[52u + dir] != 0u)
+            changed = true;
+        p[50u + dir] = 0u; // HCI Transport
+        p[52u + dir] = 0u; // no external transport unit
+        if (path != 0u && p[32u + 5u * dir] != kLinearPcm) {
+            p[46u + dir] = 0u;
+            p[48u + dir] = 0u;
+        }
+    }
+    if (changed)
+        h4->sco.forced_hci_path++;
+}
+
+// 仅当控制器声明支持 Enhanced Setup (0x043d) 且主机发送标准双向 8000 B/s、voice=0x0060 的
+// legacy CVSD Setup (0x0428, plen=17) 时，将其扩展为显式走 HCI 路径的 0x043d (plen=59)。
+static bool sco_expand_cvsd(struct x1e_bt_h4 *h4, uint8_t *frame, size_t *len_io)
+{
+    uint8_t *p = frame + 4u;
+    if (h4->sco.enhanced != 2u || *len_io != 21u || frame[3] != 17u ||
+        p[12] != 0x60u || p[13] != 0x00u || h4->sco.translated_setup)
+        return false;
+    // 严格要求收发带宽均为 8000 B/s (0x00001F40)
+    for (unsigned i = 2u; i <= 6u; i += 4u) {
+        if (p[i] != 0x40u || p[i + 1u] != 0x1Fu || p[i + 2u] != 0x00u || p[i + 3u] != 0x00u)
+            return false;
+    }
+    const uint8_t lat_lo = p[10], lat_hi = p[11];
+    const uint8_t effort = p[14];
+    const uint8_t mask_lo = p[15], mask_hi = p[16];
+    memset(p + 10u, 0, 49u);
+    p[10] = p[15] = 0x02u; // CVSD over-air coding
+    p[20] = p[22] = 60u;   // max tx/rx coded frame size
+    p[24] = p[28] = 0x80u;
+    p[25] = p[29] = 0x3Eu; // 16000 B/s Linear PCM host bandwidth
+    p[32] = p[37] = 0x04u; // Linear PCM I/O coding
+    p[42] = p[44] = 16u;   // 16-bit coded data size
+    p[46] = p[47] = 0x02u; // 2's complement signed PCM; HCI path/unit remain 0
+    p[54] = lat_lo;
+    p[55] = lat_hi;
+    p[56] = mask_lo;
+    p[57] = mask_hi;
+    p[58] = effort;
+    frame[1] = 0x3Du;
+    frame[2] = 0x04u;
+    frame[3] = 59u;
+    *len_io = 63u;
+    h4->sco.translated_setup = true;
+    h4->sco.expanded_cvsd++;
+    return true;
+}
+
+static void sco_note_request(struct x1e_bt_h4_sco *s, uint16_t op, const uint8_t *p, uint8_t plen)
+{
+    if (!sco_is_sync_op(op))
+        return;
+    s->requests++;
+    s->last_op = op;
+    s->input_rate = 0u;
+    s->voice_setting = 0xFFFFu;
+    if ((op == HCI_OP_SETUP_SYNC_CONN && plen == 17u) ||
+        (op == HCI_OP_ACCEPT_SYNC_CONN && plen == 21u)) {
+        const unsigned at = (unsigned)plen - 5u;
+        s->voice_setting = get_le16(p + at);
+        if (s->voice_setting == 0x0060u)
+            s->input_rate = 16000u;
+    }
+    s->cs = 0xFFu;
+    s->status = 0xFFu;
+    s->air = 0xFFu;
+    s->in_codec = 0xFFu;
+    s->out_codec = 0xFFu;
+    if ((op == HCI_OP_ENHANCED_SETUP_SYNC_CONN && plen == 59u) ||
+        (op == HCI_OP_ENHANCED_ACCEPT_SYNC_CONN && plen == 63u)) {
+        const unsigned base = (op == HCI_OP_ENHANCED_SETUP_SYNC_CONN) ? 0u : 4u;
+        s->input_rate = (uint32_t)p[base + 24u] |
+                        ((uint32_t)p[base + 25u] << 8) |
+                        ((uint32_t)p[base + 26u] << 16) |
+                        ((uint32_t)p[base + 27u] << 24);
+        s->in_codec = p[base + 32u];
+        s->out_codec = p[base + 37u];
+    }
+}
+
+static uint32_t sco_spacing_us(const struct x1e_bt_h4_sco *s, unsigned payload_bytes)
+{
+    if (s->handle == 0xFFFFu || !payload_bytes)
+        return 0u;
+    const uint64_t us = s->input_rate
+        ? ((uint64_t)payload_bytes * 1000000ULL / (uint64_t)s->input_rate)
+        : (s->tx_len ? ((uint64_t)payload_bytes * (uint64_t)s->interval * 625ULL / (uint64_t)s->tx_len) : 0ULL);
+    return (us >= 1000ULL && us <= 30000ULL) ? (uint32_t)us : 0u;
+}
+
+static uint8_t sco_startup_action(struct x1e_bt_h4_sco *s, uint16_t handle, uint64_t now)
+{
+    if (handle != s->handle || s->handle == 0xFFFFu || s->air != 0x02u || s->capacity != 4u ||
+        s->link_tx < 3ULL || s->link_rx != 0ULL || s->credits_returned != 0ULL)
+        return SCO_ACT_SEND;
+    if (!s->starved_since)
+        s->starved_since = now ? now : 1ULL;
+    const uint64_t elapsed = (now >= s->starved_since) ? (now - s->starved_since) : 0ULL;
+    return (elapsed < 40000ULL) ? SCO_ACT_WAIT : SCO_ACT_EXPIRE;
+}
+
+static void sco_note_sent(struct x1e_bt_h4_sco *s, uint64_t now, unsigned payload_bytes)
+{
+    if (s->link_tx++ == 0ULL)
+        s->first_us = now;
+    s->tx++;
+    const uint32_t step = sco_spacing_us(s, payload_bytes);
+    if (step) {
+        const uint64_t base = (s->next_us && now >= s->next_us && (now - s->next_us) < (uint64_t)(step / 2u))
+            ? s->next_us : now;
+        s->next_us = base + (uint64_t)step;
+    } else {
+        s->next_us = 0ULL;
+    }
+}
+
+static void sco_note_rx(struct x1e_bt_h4_sco *s, const uint8_t *frame, size_t len)
+{
+    s->rx++;
+    if (len >= 4u && len == 4u + (size_t)frame[3] &&
+        (get_le16(frame + 1u) & 0x0FFFu) == s->handle)
+        s->link_rx++;
+}
+
+static __attribute__((noinline)) void sco_note_event(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
+{
+    if (len < 3u || frame[0] != H4_PKT_EVT)
+        return;
+    struct x1e_bt_h4_sco *s = &h4->sco;
+    const uint8_t evt = frame[1];
+    const uint8_t plen = frame[2];
+    if (len != 3u + (size_t)plen)
+        return;
+
+    // Read Local Supported Commands (0x1002): octet 29 bit 3 = Enhanced Setup Synchronous Connection
+    if (evt == 0x0Eu && plen == 0x44u && get_le16(frame + 4u) == HCI_OP_READ_LOCAL_SUPP_CMDS && frame[6] == 0x00u) {
+        s->enhanced = (frame[7u + 29u] & 0x08u) ? 2u : 1u;
+        return;
+    }
+    // Read Buffer Size (0x1005): SCO MTU & 总 SCO 槽位容量
+    if (evt == 0x0Eu && plen == 0x0Bu && get_le16(frame + 4u) == HCI_OP_READ_BUFFER_SIZE && frame[6] == 0x00u) {
+        s->sco_mtu = frame[9];
+        s->capacity = get_le16(frame + 12u);
+        return;
+    }
+    // Number Of Completed Packets (0x13)
+    if (evt == 0x13u && plen >= 1u && plen == 1u + 4u * (size_t)frame[3] && s->handle != 0xFFFFu) {
+        for (size_t i = 4u; i + 4u <= len; i += 4u) {
+            if ((get_le16(frame + i) & 0x0FFFu) == s->handle)
+                s->credits_returned += get_le16(frame + i + 2u);
+        }
+        return;
+    }
+    // Command Status (0x0F)
+    if (evt == 0x0Fu && plen == 4u) {
+        const uint16_t op = get_le16(frame + 5u);
+        if (s->last_op && op == s->last_op) {
+            s->cs = frame[3];
+            if (s->cs)
+                sco_reject(s, evt, s->cs);
+        }
+        if (s->translated_setup && op == HCI_OP_ENHANCED_SETUP_SYNC_CONN) {
+            h4_trace(h4, "SCO setup enhanced CS st=0x%02x -> restore op 0x0428\n", frame[3]);
+            frame[5] = 0x28u;
+            s->translated_setup = false;
+        }
+        return;
+    }
+    // Command Complete (0x0E)
+    if (evt == 0x0Eu && plen >= 4u) {
+        const uint16_t op = get_le16(frame + 4u);
+        if (s->last_op && op == s->last_op && frame[6] != 0x00u)
+            sco_reject(s, evt, frame[6]);
+        if (s->translated_setup && op == HCI_OP_ENHANCED_SETUP_SYNC_CONN) {
+            h4_trace(h4, "SCO setup enhanced CC st=0x%02x -> restore op 0x0428\n", frame[6]);
+            frame[4] = 0x28u;
+            s->translated_setup = false;
+        }
+        return;
+    }
+    // Synchronous Connection Complete (0x2C)
+    if (evt == 0x2Cu && plen == 17u) {
+        s->status = frame[3];
+        if (s->status != 0x00u) {
+            sco_reject(s, evt, s->status);
+            return;
+        }
+        s->completed++;
+        s->link_rx = 0ULL;
+        s->starved_since = 0ULL;
+        s->guard_reported = false;
+        s->handle = get_le16(frame + 4u) & 0x0FFFu;
+        s->interval = frame[13];
+        s->tx_len = get_le16(frame + 17u);
+        s->air = frame[19];
+        s->next_us = 0ULL;
+        s->first_us = 0ULL;
+        s->link_tx = 0ULL;
+        s->credits_returned = 0ULL;
+        sco_clear_queue(s);
+        h4_trace(h4, "SCO negotiated h=0x%04x st=0x%02x air=0x%02x int=%u len=%u cap=%u mtu=%u\n",
+                 s->handle, s->status, s->air, s->interval, s->tx_len, s->capacity, s->sco_mtu);
+        return;
+    }
+    // Disconnection Complete (0x05)
+    if (evt == HCI_EVT_DISCONNECTION_COMPLETE && plen == 4u && frame[3] == 0x00u &&
+        (get_le16(frame + 4u) & 0x0FFFu) == s->handle) {
+        s->disconnected++;
+        s->reason = frame[6];
+        s->next_us = 0ULL;
+        s->handle = 0xFFFFu;
+        sco_clear_queue(s);
+        h4_trace(h4, "SCO disconnected rsn=0x%02x rx=%llu tx=%llu drop=%llu\n",
+                 s->reason, (unsigned long long)s->rx, (unsigned long long)s->tx,
+                 (unsigned long long)s->dropped);
+    }
+}
+
+static void sco_enqueue_tx(struct x1e_bt_h4 *h4, const uint8_t *frame, size_t len)
+{
+    struct x1e_bt_h4_sco *s = &h4->sco;
+    if (s->q_count >= X1E_BT_H4_SCO_Q_MAX) {
+        // 队满时丢弃最老过期语音帧以保实时性与控制信道畅通
+        s->q_head = (uint8_t)((s->q_head + 1u) % X1E_BT_H4_SCO_Q_MAX);
+        s->q_count--;
+        s->dropped++;
+    }
+    const uint8_t tail = (uint8_t)((s->q_head + s->q_count) % X1E_BT_H4_SCO_Q_MAX);
+    memcpy(s->q_frames[tail], frame, len);
+    s->q_lens[tail] = (uint16_t)len;
+    s->q_count++;
+}
+
+bool x1e_bt_h4_sco_pending(const struct x1e_bt_h4 *h4)
+{
+    return h4 && h4->sco.q_count > 0u;
+}
+
+uint32_t x1e_bt_h4_sco_service(struct x1e_bt_h4 *h4)
+{
+    if (!h4)
+        return 0u;
+    struct x1e_bt_h4_sco *s = &h4->sco;
+    while (s->q_count > 0u) {
+        const uint8_t *frame = s->q_frames[s->q_head];
+        const size_t len = s->q_lens[s->q_head];
+        const uint64_t now = sco_now_us(h4);
+
+        if (s->next_us && now < s->next_us) {
+            const uint64_t rem = s->next_us - now;
+            return (rem > 30000ULL) ? 30000u : (uint32_t)rem;
+        }
+        const uint16_t h = (len >= 4u) ? (get_le16(frame + 1u) & 0x0FFFu) : 0xFFFFu;
+        const uint8_t act = sco_startup_action(s, h, now);
+        if (act == SCO_ACT_WAIT) {
+            const uint64_t elapsed = (now >= s->starved_since) ? (now - s->starved_since) : 0ULL;
+            const uint64_t rem = (elapsed < 40000ULL) ? (40000ULL - elapsed) : 1000ULL;
+            return (rem > 2000ULL) ? 2000u : (uint32_t)(rem ? rem : 1000ULL);
+        }
+        if (act == SCO_ACT_EXPIRE) {
+            if (!s->guard_reported) {
+                h4_trace(h4, "SCO stalled sent=%llu cap=%u no RX/completions, expiring stale voice\n",
+                         (unsigned long long)s->link_tx, s->capacity);
+                s->guard_reported = true;
+            }
+            s->dropped++;
+            s->q_head = (uint8_t)((s->q_head + 1u) % X1E_BT_H4_SCO_Q_MAX);
+            s->q_count--;
+            continue;
+        }
+
+        memcpy(s->tx_scratch, frame, len);
+        s->q_head = (uint8_t)((s->q_head + 1u) % X1E_BT_H4_SCO_Q_MAX);
+        s->q_count--;
+
+        h4->stats.tx_scos++;
+        if (should_trace_data_frame(h4, h4->stats.tx_scos))
+            h4_trace(h4, "TX SCO handle=0x%04x len=%u\n", h, s->tx_scratch[3]);
+        const int rc = send_frame_to_uart(h4, s->tx_scratch, len);
+        if (rc == 0) {
+            sco_note_sent(s, now, len - 4u);
+            if (s->link_tx == 1ULL) {
+                h4_trace(h4, "SCO clock op=0x%04x air=0x%02x in=0x%02x out=0x%02x rate=%u int=%u len=%u cap=%u step=%u\n",
+                         s->last_op, s->air, s->in_codec, s->out_codec, s->input_rate,
+                         s->interval, s->tx_len, s->capacity, sco_spacing_us(s, (unsigned)(len - 4u)));
+            }
+        } else {
+            return 0u;
+        }
+    }
+    return 0u;
+}
+
 static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
 {
     const uint8_t pkt_type = frame[0];
@@ -827,8 +1214,9 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             return;
         }
         h4->stats.tx_cmds++;
-        const uint16_t opcode = get_le16(frame + 1);
-        const uint8_t plen = frame[3];
+        uint16_t opcode = get_le16(frame + 1);
+        uint8_t plen = frame[3];
+        const uint16_t host_opcode = opcode;
 
         // Hard safety guard: never allow userland to send QCA EDL flash/patch commands.
         if (opcode == QCA_OP_EDL_PATCH) {
@@ -836,6 +1224,22 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4_trace(h4, "TX CMD op=0x%04x len=%u BLOCKED_EDL -> status=0x01\n", opcode, plen);
             emit_synthetic_cc(h4, opcode, 0x01u);
             return;
+        }
+
+        // Wave 5B: CVSD legacy Setup (0x0428) -> Enhanced Setup (0x043d) 走 HCI 路由，
+        // 以及 Enhanced Setup/Accept 强制 HCI 数据路径（保留 Linear PCM 格式）。
+        if (opcode == HCI_OP_SETUP_SYNC_CONN && sco_expand_cvsd(h4, frame, &len)) {
+            opcode = HCI_OP_ENHANCED_SETUP_SYNC_CONN;
+            plen = frame[3];
+            sco_note_request(&h4->sco, opcode, frame + 4u, plen);
+            h4->sco.voice_setting = 0x0060u;
+            h4_trace(h4, "SCO route op=0x0428->0x043d voice=0x0060 enhanced=%u bridge=1\n", h4->sco.enhanced);
+        } else {
+            if ((opcode == HCI_OP_ENHANCED_SETUP_SYNC_CONN && plen == 59u) ||
+                (opcode == HCI_OP_ENHANCED_ACCEPT_SYNC_CONN && plen == 63u)) {
+                sco_force_hci_path(h4, frame + 4u, opcode == HCI_OP_ENHANCED_SETUP_SYNC_CONN ? 0u : 4u);
+            }
+            sco_note_request(&h4->sco, opcode, frame + 4u, plen);
         }
 
         if (opcode == HCI_OP_RESET) {
@@ -850,6 +1254,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4->coex_wait_opcode = 0u;
             h4->coex_hold_tx_len = 0u;
             madv_reset(h4);
+            sco_reset_link(&h4->sco);
         } else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
             h4->random_addr_set = true;
         } else if (opcode == HCI_OP_LE_SET_ADV_ENABLE && plen == 1u) {
@@ -988,15 +1393,21 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
         format_hex(frame + 4, plen, 16u, hex, sizeof(hex));
         h4_trace(h4, "TX CMD op=0x%04x len=%u [%s]\n", opcode, plen, hex);
         h4->host_cmd_inflight = true;
-        h4->host_inflight_opcode = opcode;
+        h4->host_inflight_opcode = host_opcode;
     } else if (pkt_type == H4_PKT_ACL) {
         h4->stats.tx_acls++;
         if (should_trace_data_frame(h4, h4->stats.tx_acls))
             h4_trace(h4, "TX ACL handle=0x%04x len=%u\n", get_le16(frame + 1) & 0x0FFFu, get_le16(frame + 3));
     } else if (pkt_type == H4_PKT_SCO) {
-        h4->stats.tx_scos++;
-        if (should_trace_data_frame(h4, h4->stats.tx_scos))
-            h4_trace(h4, "TX SCO handle=0x%04x len=%u\n", get_le16(frame + 1) & 0x0FFFu, frame[3]);
+        const uint8_t sco_len = frame[3];
+        if (sco_len == 0u || (h4->sco.sco_mtu != 0u && sco_len > h4->sco.sco_mtu) ||
+            len > X1E_BT_H4_SCO_FRAME_MAX) {
+            h4->sco.dropped++;
+            return;
+        }
+        sco_enqueue_tx(h4, frame, len);
+        (void)x1e_bt_h4_sco_service(h4);
+        return;
     } else if (pkt_type == H4_PKT_ISO) {
         h4->stats.tx_isos++;
         if (should_trace_data_frame(h4, h4->stats.tx_isos))
@@ -1124,6 +1535,8 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 coex_try_start_reconfig(h4);
             return;
         }
+        // Wave 5B: 在匹配 host_inflight_opcode 前处理 SCO 事件并还原 0x043d -> 0x0428
+        sco_note_event(h4, frame, len);
         if ((evt == 0x0Eu && plen >= 4u && h4->host_cmd_inflight && get_le16(frame + 4) == h4->host_inflight_opcode) ||
             (evt == 0x0Fu && plen >= 4u && h4->host_cmd_inflight && get_le16(frame + 5) == h4->host_inflight_opcode)) {
             h4->host_cmd_inflight = false;
@@ -1153,6 +1566,7 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4_trace(h4, "RX ACL handle=0x%04x len=%u\n", get_le16(frame + 1) & 0x0FFFu, get_le16(frame + 3));
     } else if (pkt_type == H4_PKT_SCO) {
         h4->stats.rx_scos++;
+        sco_note_rx(&h4->sco, frame, len);
         if (should_trace_data_frame(h4, h4->stats.rx_scos))
             h4_trace(h4, "RX SCO handle=0x%04x len=%u\n", get_le16(frame + 1) & 0x0FFFu, frame[3]);
     } else if (pkt_type == H4_PKT_ISO) {
@@ -1178,6 +1592,7 @@ void x1e_bt_h4_init(struct x1e_bt_h4 *h4, const struct x1e_bt_h4_ops *ops,
     if (!h4)
         return;
     memset(h4, 0, sizeof(*h4));
+    sco_init(&h4->sco);
     if (ops)
         h4->ops = *ops;
     h4->patch_le_mask = patch_le_mask;
@@ -1246,6 +1661,7 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->coex_wait_opcode = 0u;
     h4->coex_hold_tx_len = 0u;
     madv_reset(h4);
+    sco_reset_link(&h4->sco);
     memset(h4->le_dlc_seen, 0, sizeof(h4->le_dlc_seen));
 }
 

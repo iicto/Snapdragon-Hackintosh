@@ -430,6 +430,16 @@ size_t x1e_geni_uart_poll_rx(struct x1e_geni_uart *u)
     return total;
 }
 
+static void snapshot_tx_timeout(struct x1e_geni_uart *u, size_t queued)
+{
+    u->tx_timeouts++;
+    u->timeout_queued = (uint32_t)queued;
+    u->timeout_fifo = rd_se(u, X1E_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFu;
+    u->timeout_status = rd_se(u, X1E_GENI_STATUS);
+    u->timeout_irq = rd_se(u, X1E_GENI_M_IRQ_STATUS);
+    u->timeout_ios = rd_se(u, X1E_GENI_IOS);
+}
+
 int x1e_geni_uart_write(struct x1e_geni_uart *u, const uint8_t *data, size_t len, uint32_t timeout_ms)
 {
     if (!u || (!data && len))
@@ -444,8 +454,10 @@ int x1e_geni_uart_write(struct x1e_geni_uart *u, const uint8_t *data, size_t len
         // Wait for any previous M_ACTIVE to finish
         while (rd_se(u, X1E_GENI_STATUS) & GENI_M_ACTIVE) {
             x1e_geni_uart_poll_rx(u);
-            if (u->io.now_us(u->io.ctx) >= deadline)
+            if (u->io.now_us(u->io.ctx) >= deadline) {
+                snapshot_tx_timeout(u, off);
                 return -ETIMEDOUT;
+            }
             u->io.delay_us(u->io.ctx, 10);
         }
 
@@ -463,6 +475,7 @@ int x1e_geni_uart_write(struct x1e_geni_uart *u, const uint8_t *data, size_t len
             const uint32_t tx_wc = rd_se(u, X1E_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFu;
             if (tx_wc >= u->tx_fifo_words) {
                 if (u->io.now_us(u->io.ctx) >= deadline) {
+                    snapshot_tx_timeout(u, off + pos);
                     (void)stop_tx(u);
                     return -ETIMEDOUT;
                 }
@@ -497,6 +510,7 @@ int x1e_geni_uart_write(struct x1e_geni_uart *u, const uint8_t *data, size_t len
                 break;
             }
             if (u->io.now_us(u->io.ctx) >= deadline) {
+                snapshot_tx_timeout(u, off + pos);
                 (void)stop_tx(u);
                 return -ETIMEDOUT;
             }

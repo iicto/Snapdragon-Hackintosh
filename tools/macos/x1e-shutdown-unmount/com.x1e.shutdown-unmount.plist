@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Wave 5B: macOS 27.3 关机 SIGTERM 阶段快速卸载 FSKit/lifs 卷，避免 launchd shutdown_stall -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.x1e.shutdown-unmount</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>/usr/local/libexec/x1e-shutdown-unmount</string>
+  </array>
+  <key>UserName</key><string>root</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>10</integer>
+</dict>
+</plist>

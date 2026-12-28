@@ -19,6 +19,8 @@ extern "C" {
 #define X1E_BT_H4_VSC_PAYLOAD_MAX 32u
 #define X1E_BT_H4_MADV_MAX        8u
 #define X1E_BT_H4_LE_LINKS_MAX    16u
+#define X1E_BT_H4_SCO_Q_MAX       16u
+#define X1E_BT_H4_SCO_FRAME_MAX   260u
 
 enum x1e_bt_h4_vsc_action {
     X1E_BT_VSC_ACT_SYNTH = 0,
@@ -57,6 +59,54 @@ struct x1e_bt_h4_ops {
     void (*trace)(void *ctx, const char *line, size_t len);
     void (*lock_rules)(void *ctx);
     void (*unlock_rules)(void *ctx);
+    uint64_t (*now_us)(void *ctx); // 可选高精度微秒时钟；为 NULL 时回退 now_ms * 1000
+};
+
+// Wave 5B: SCO/eSCO 走 HCI 路由、节拍调度与 4 槽启动防卡死状态（与 PR #32 对齐）
+struct x1e_bt_h4_sco {
+    uint64_t requests;
+    uint64_t completed;
+    uint64_t failed;
+    uint64_t disconnected;
+    uint64_t rx;
+    uint64_t tx;
+    uint64_t dropped;
+    uint64_t expanded_cvsd;
+    uint64_t forced_hci_path;
+    uint16_t last_op;
+    uint16_t handle;
+    uint8_t cs;
+    uint8_t status;
+    uint8_t reason;
+    uint8_t air;
+    uint8_t in_codec;
+    uint8_t out_codec;
+    uint16_t rejected_op;
+    uint8_t rejected_at;
+    uint8_t rejection;
+
+    uint64_t next_us;
+    uint64_t first_us;
+    uint64_t link_tx;
+    uint64_t link_rx;
+    uint64_t credits_returned;
+    uint64_t starved_since;
+    uint32_t input_rate;
+    uint16_t tx_len;
+    uint16_t capacity;
+    uint8_t sco_mtu;
+    uint8_t interval;
+    uint16_t voice_setting;
+    uint8_t enhanced;        // 0=未知, 1=不支持, 2=支持 0x043d Enhanced Setup
+    bool translated_setup;   // 已将 0x0428 扩展为 0x043d，等待还原对应 CS/CC 的 opcode
+    bool guard_reported;
+
+    // 有界 SCO 待发队列（静态位于全局 gBt.h4 中，零栈帧开销，绝不阻塞 HCI CMD/ACL）
+    uint8_t q_frames[X1E_BT_H4_SCO_Q_MAX][X1E_BT_H4_SCO_FRAME_MAX];
+    uint16_t q_lens[X1E_BT_H4_SCO_Q_MAX];
+    uint8_t tx_scratch[X1E_BT_H4_SCO_FRAME_MAX];
+    uint8_t q_head;
+    uint8_t q_count;
 };
 
 struct x1e_bt_h4_stats {
@@ -158,6 +208,7 @@ struct x1e_bt_h4 {
     uint8_t vsc_default_status;
     struct x1e_bt_h4_vsc_rule vsc_rules[X1E_BT_H4_VSC_RULES_MAX];
 
+    struct x1e_bt_h4_sco sco;
     struct x1e_bt_h4_stats stats;
 };
 
@@ -169,6 +220,9 @@ void x1e_bt_h4_set_coex_2g(struct x1e_bt_h4 *h4, bool active);
 void x1e_bt_h4_set_madv_enabled(struct x1e_bt_h4 *h4, bool enabled);
 // Advances the advertising rotation; returns the ms until it wants to be called again (0 = nothing to do).
 uint32_t x1e_bt_h4_poll(struct x1e_bt_h4 *h4);
+// Wave 5B: 驱动待发 SCO 语音帧按协商节拍下发，返回距下一帧需要发送的微秒数（0 表示队列空）。
+uint32_t x1e_bt_h4_sco_service(struct x1e_bt_h4 *h4);
+bool x1e_bt_h4_sco_pending(const struct x1e_bt_h4 *h4);
 void x1e_bt_h4_reset(struct x1e_bt_h4 *h4);
 bool x1e_bt_h4_event_is_controller_crash(const uint8_t *frame, size_t len);
 bool x1e_bt_h4_rx_faulted(const struct x1e_bt_h4 *h4);

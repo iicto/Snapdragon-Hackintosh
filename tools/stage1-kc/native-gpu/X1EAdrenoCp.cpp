@@ -12,6 +12,7 @@
 #include "X1EAdrenoGmu.h"
 #include "X1EAdrenoPreempt.h"
 #include "X1EAdrenoService.h"
+#include "X1EGpuAppPacing.h"
 #include "X1EGpuPageTable.h"
 #include "X1EGpuPtRecycle.h"
 #include "X1EGpuSlumberPolicy.h"
@@ -275,6 +276,9 @@ struct GpuBuf {
 static bool gRawEnabled = true;
 static uint64_t gRawBatches = 0, gRawWaits[2]{}, gRawUs = 0, gRawErrors = 0, gRawIncomplete = 0;
 static uint64_t gR1Lease = 0;
+// Wave 5B: 合成器优先全局非合成器 App 在途上限（0=关闭，默认 2）与温和背压窗口（默认 4 ms）
+static volatile uint32_t gAppInflightCap = x1e_gpu::kDefaultAppInflightCap;
+static volatile uint32_t gAppPaceMs = x1e_gpu::kDefaultAppPaceMs;
 static X1ER1Stats gR1Stats{};
 static X1ERawDiag gRawDiag{};
 static inline void rawCount(uint64_t &v) { __atomic_add_fetch(&v,1ULL,__ATOMIC_RELAXED); }
@@ -2155,8 +2159,19 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
     PE_parse_boot_argn("x1e-gpu-preempt-ib1list", &preemptIb1ListArg, sizeof(preemptIb1ListArg));
     __atomic_store_n(&gX1EGpuPreemptIb1List, preemptIb1ListArg ? 1 : 0, __ATOMIC_RELEASE);
 
-    IOLog("[x1e-gpu] === Stage 4.3b GPU CP/SQE/PM4 Bring-up (sqe=%u zap=%u preempt=%u ib1list=%d pages2m=%d llcc=%d ptWb=%d tlbVa=%d tlbBatch=%d) ===\n",
-          x1e_sqe_fw_size, x1e_zap_fw_size, preemptArg, gX1EGpuPreemptIb1List, gX1EGpu2mPages, gX1EGpuLlcc, gX1EGpuPtWb, gX1EGpuTlbVa, gX1EGpuTlbBatch);
+    uint32_t appInflightArg = x1e_gpu::kDefaultAppInflightCap;
+    if (PE_parse_boot_argn("x1e-gpu-app-inflight", &appInflightArg, sizeof(appInflightArg)))
+        __atomic_store_n(&gAppInflightCap, x1e_gpu::clampAppInflightCap(appInflightArg), __ATOMIC_RELEASE);
+    uint32_t appPaceMsArg = x1e_gpu::kDefaultAppPaceMs;
+    if (PE_parse_boot_argn("x1e-gpu-app-pace-ms", &appPaceMsArg, sizeof(appPaceMsArg)) &&
+        x1e_gpu::isValidAppPaceMs(appPaceMsArg))
+        __atomic_store_n(&gAppPaceMs, appPaceMsArg, __ATOMIC_RELEASE);
+
+    IOLog("[x1e-gpu] === Stage 4.3b GPU CP/SQE/PM4 Bring-up (sqe=%u zap=%u preempt=%u ib1list=%d appCap=%u paceMs=%u pages2m=%d llcc=%d ptWb=%d tlbVa=%d tlbBatch=%d) ===\n",
+          x1e_sqe_fw_size, x1e_zap_fw_size, preemptArg, gX1EGpuPreemptIb1List,
+          __atomic_load_n(&gAppInflightCap, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&gAppPaceMs, __ATOMIC_ACQUIRE),
+          gX1EGpu2mPages, gX1EGpuLlcc, gX1EGpuPtWb, gX1EGpuTlbVa, gX1EGpuTlbBatch);
     if (x1e_sqe_fw_size < 64u || x1e_sqe_fw_size > kSizeSqe) {
         IOLog("[x1e-gpu] Invalid SQE firmware size %u\n", x1e_sqe_fw_size);
         return false;
@@ -2439,46 +2454,68 @@ void x1eGpuFlushPendingTlb()
 // Temporary pacing must stop even if the diagnostic shell never returns.
 // One atomic snapshot: expiry in uptime milliseconds, pace byte, depth byte.
 // A zero word is the normal fast path. Reads and submits never renew it.
-static constexpr uint32_t kR1Default = 4u << 8;
-static inline uint32_t r1Settings()
+static inline uint32_t r1LeaseSnapshot(bool *activeOut)
 {
-    uint64_t value = __atomic_load_n(&gR1Lease,__ATOMIC_ACQUIRE);
-    if (!value) return kR1Default;
-    if (nowUs()/1000ULL < (value >> 16)) return uint32_t(value & 0xffffu);
-    // Expiry must not clear a concurrent operator update.
-    __atomic_compare_exchange_n(&gR1Lease,&value,0ULL,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
-    return kR1Default;
+    uint64_t value = __atomic_load_n(&gR1Lease, __ATOMIC_ACQUIRE);
+    if (!value) {
+        if (activeOut) *activeOut = false;
+        return 0u;
+    }
+    if (nowUs() / 1000ULL < (value >> 16)) {
+        if (activeOut) *activeOut = true;
+        return uint32_t(value & 0xffffu);
+    }
+    // 过期清理不得覆盖并发写入的新租约
+    __atomic_compare_exchange_n(&gR1Lease, &value, 0ULL, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    if (activeOut) *activeOut = false;
+    return 0u;
 }
 
 static void setR1Field(uint32_t mask, uint32_t field)
 {
-    uint64_t old = __atomic_load_n(&gR1Lease,__ATOMIC_RELAXED);
+    uint64_t old = __atomic_load_n(&gR1Lease, __ATOMIC_RELAXED);
     for (;;) {
-        const uint64_t now = nowUs()/1000ULL;
-        const uint32_t current = now < (old >> 16) ? uint32_t(old & 0xffffu) : kR1Default;
+        const uint64_t now = nowUs() / 1000ULL;
+        const uint32_t basePace = __atomic_load_n(&gAppPaceMs, __ATOMIC_ACQUIRE);
+        const uint32_t baseCap = __atomic_load_n(&gAppInflightCap, __ATOMIC_ACQUIRE);
+        const uint32_t baseWord = (basePace << 8) | baseCap;
+        const uint32_t current = (old && now < (old >> 16)) ? uint32_t(old & 0xffffu) : baseWord;
         const uint32_t next = (current & ~mask) | field;
-        const uint64_t value = next == kR1Default ? 0ULL : ((now + 90000ULL) << 16) | next;
-        if (__atomic_compare_exchange_n(&gR1Lease,&old,value,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
+        const uint64_t value = (next == baseWord) ? 0ULL : ((now + 90000ULL) << 16) | next;
+        if (__atomic_compare_exchange_n(&gR1Lease, &old, value, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             return;
     }
 }
 
 uint32_t x1eGpuGetR1PaceMs()
 {
-    return r1Settings() >> 8;
+    bool active = false;
+    const uint32_t lease = r1LeaseSnapshot(&active);
+    return x1e_gpu::effectiveR1PaceMs(__atomic_load_n(&gAppPaceMs, __ATOMIC_ACQUIRE), active, lease >> 8);
 }
 void x1eGpuSetR1PaceMs(uint32_t ms)
 {
-    if (ms == 4u || ms == 16u || ms == 40u)
-        setR1Field(0xff00u,ms << 8);
+    if (x1e_gpu::isValidAppPaceMs(ms))
+        setR1Field(0xff00u, ms << 8);
 }
 uint32_t x1eGpuGetR1DepthLimit()
 {
-    return r1Settings() & 0xffu;
+    bool active = false;
+    const uint32_t lease = r1LeaseSnapshot(&active);
+    return x1e_gpu::effectiveR1DepthLimit(__atomic_load_n(&gAppInflightCap, __ATOMIC_ACQUIRE), active, lease & 0xffu);
 }
 void x1eGpuSetR1DepthLimit(uint32_t limit)
 {
-    if (limit <= 64u) setR1Field(0xffu,limit);
+    if (limit <= x1e_gpu::kMaxAppInflightCap)
+        setR1Field(0xffu, limit);
+}
+uint32_t x1eGpuGetAppInflightCap()
+{
+    return __atomic_load_n(&gAppInflightCap, __ATOMIC_ACQUIRE);
+}
+void x1eGpuSetAppInflightCap(uint32_t cap)
+{
+    __atomic_store_n(&gAppInflightCap, x1e_gpu::clampAppInflightCap(cap), __ATOMIC_RELEASE);
 }
 
 void x1eGpuGetR1Stats(X1ER1Stats *out)
@@ -2915,9 +2952,9 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                 rawCount(gR1Stats.samples);
                 __atomic_add_fetch(&gR1Stats.depthSum,depth,__ATOMIC_RELAXED);
                 const uint32_t limit = x1eGpuGetR1DepthLimit();
-                if (limit && depth > limit && pace && !previousRawTarget &&
-                    x1e_gpu::priorityToRing(3u,effPriority) == 1u)
-                    *pace = X1ER1Pace{oldest,epoch,limit,x1eGpuGetR1PaceMs()};
+                const bool isCompositor = (pace == nullptr) || (x1e_gpu::priorityToRing(3u, effPriority) == 0u);
+                if (x1e_gpu::shouldPaceAppSubmit(isCompositor, 3u, r, depth, limit, previousRawTarget != 0ULL))
+                    *pace = X1ER1Pace{oldest, epoch, limit, x1eGpuGetR1PaceMs()};
             }
             IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
         }

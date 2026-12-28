@@ -47,6 +47,9 @@ int x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size)
                 error = EFTYPE;
         } else {
             *size = va.va_data_size;
+            /* Wave 5B: 打开完成后立即释放 vnode_open() 的 iocount（仅保留 usecount），
+             * 防止 CDSP apps_std 长期打开固件/库文件句柄在关机卸载 Data 卷时阻塞 vnode_drain()。 */
+            vnode_put(fw->vnode);
         }
     }
     if (error) {
@@ -63,22 +66,34 @@ int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t length)
     if (!fw || !fw->vnode || (!to && length))
         return EINVAL;
     vfs_context_t ctx = vfs_context_kernel();
+    if (vnode_getwithref(fw->vnode) != 0)
+        return EIO;
     uint8_t *out = (uint8_t *)to;
+    int ret = 0;
     while (length) {
         const int want = length > (1u << 28) ? (1 << 28) : (int)length;
+        if (offset > (uint64_t)INT64_MAX || (uint64_t)want > (uint64_t)INT64_MAX - offset) {
+            ret = EINVAL;
+            break;
+        }
         int resid = want;
         const int error = vn_rdwr(UIO_READ, fw->vnode, (caddr_t)out, want, (off_t)offset,
                                   UIO_SYSSPACE, IO_NOAUTH,
                                   vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-        if (error)
-            return error;
-        if (resid == want)
-            return EIO;
+        if (error) {
+            ret = error;
+            break;
+        }
+        if (resid == want) {
+            ret = EIO;
+            break;
+        }
         out += (size_t)(want - resid);
         offset += (uint64_t)(want - resid);
         length -= (size_t)(want - resid);
     }
-    return 0;
+    vnode_put(fw->vnode);
+    return ret;
 }
 
 void x1e_adsp_fw_close(void *handle)
@@ -86,7 +101,12 @@ void x1e_adsp_fw_close(void *handle)
     struct x1e_adsp_fw *fw = (struct x1e_adsp_fw *)handle;
     if (!fw)
         return;
-    if (fw->vnode)
-        vnode_close(fw->vnode, FREAD, vfs_context_kernel());
+    if (fw->vnode) {
+        if (vnode_getwithref(fw->vnode) == 0) {
+            vnode_close(fw->vnode, FREAD, vfs_context_kernel());
+        } else {
+            vnode_rele(fw->vnode);
+        }
+    }
     IOFree(fw, sizeof(*fw));
 }

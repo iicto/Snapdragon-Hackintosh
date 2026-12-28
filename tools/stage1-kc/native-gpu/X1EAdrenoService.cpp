@@ -1921,14 +1921,14 @@ static int x1eGpuR1PaceSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     int value = static_cast<int>(x1eGpuGetR1PaceMs());
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
-    if (value != 4 && value != 16 && value != 40) return EINVAL;
+    if (value != 4 && value != 8 && value != 16 && value != 40) return EINVAL;
     x1eGpuSetR1PaceMs(static_cast<uint32_t>(value));
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_r1_pace_ms,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eGpuR1PaceSysctl, "I",
-                  "X1E mode 3 Ring 1 producer pacing maximum ms (4, 16, 40)");
+                  "X1E mode 3 Ring 1 producer pacing maximum ms (4, 8, 16, 40)");
 
 static int x1eGpuR1DepthSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -1944,7 +1944,25 @@ static int x1eGpuR1DepthSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_r1_depth,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eGpuR1DepthSysctl, "I",
-                  "X1E mode 3 Ring 1 producer pacing threshold (0=off, 1..64)");
+                  "X1E mode 3 Ring 1 producer pacing threshold (0=off, 1..64; 90s lease)");
+
+static int x1eGpuAppInflightSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int value = static_cast<int>(x1eGpuGetAppInflightCap());
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || value > 64) return EINVAL;
+    x1eGpuSetAppInflightCap(static_cast<uint32_t>(value));
+    IOLog("[x1e-gpu] Wave 5B app inflight cap: debug.x1e_gpu_app_inflight=%d (%s)\n",
+          value, value ? "compositor priority active" : "disabled");
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_app_inflight,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eGpuAppInflightSysctl, "I",
+                  "X1E Wave 5B persistent non-compositor GPU app inflight cap (0=off, default 2)");
 
 static int x1eGpuPreemptAgingSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2371,6 +2389,7 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt_ib1list);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_r1_depth);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_r1_pace_ms);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_app_inflight);
         sysctl_register_oid(&sysctl__debug_x1e_ddr_bw_floor);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_2m_pages);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_va);
@@ -2428,6 +2447,7 @@ void x1eAdrenoServiceRefreshTelemetry()
     x1eGpuGetR1Stats(&r1stats);
     svc->setProperty("X1EGpuR1PaceMs", x1eGpuGetR1PaceMs(), 32);
     svc->setProperty("X1EGpuR1Limit", x1eGpuGetR1DepthLimit(), 32);
+    svc->setProperty("X1EGpuAppInflightCap", x1eGpuGetAppInflightCap(), 32);
     svc->setProperty("X1EGpuR1Depth", r1stats.depth, 64);
     svc->setProperty("X1EGpuR1Peak", r1stats.peak, 64);
     svc->setProperty("X1EGpuR1Samples", r1stats.samples, 64);
