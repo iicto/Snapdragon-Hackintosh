@@ -32,6 +32,7 @@
 0031-x1e-ccidx-cache-geometry.patch
 0032-x1e-user-ssbs-default.patch
 0033-x1e-commpage-crypto-from-isar0.patch
+0034-x1e-inner-shareable-normal-memory.patch
 0035-x1e-outside-dram-adoption-and-48p-tables.patch
 0036-x1e-kern-exec-release-compat-and-dedup.patch
 0037-x1e-export-per-cpu-load-ticks.patch
