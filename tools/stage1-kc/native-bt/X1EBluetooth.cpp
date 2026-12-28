@@ -1042,9 +1042,12 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     struct x1e_bt_tty_stats ts{};
     x1e_bt_tty_get_stats(&ts);
 
-    char buf[1792];
+    constexpr size_t kBufSize = 1792u;
+    char *buf = static_cast<char *>(IOMallocData(kBufSize));
+    if (!buf)
+        return ENOMEM;
     int n = snprintf(
-        buf, sizeof(buf),
+        buf, kBufSize,
         "mode=%u status=%d err=%d loopback=%d baud=%u radio=%u\n"
         "gcc: gpll0=%#x vote2=%#x->%#x\n"
         "qup1: hw_ver=%#x se6_fw=%#x proto=%u ios=%#x tx_fifo=%u rx_fifo=%u\n"
@@ -1100,9 +1103,11 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.h4.stats.madv_errors, gBt.h4.stats.madv_last_error, gBt.h4.madv_slow_nonconn ? 1u : 0u);
     if (n < 0)
         n = 0;
-    if (static_cast<size_t>(n) > sizeof(buf))
-        n = static_cast<int>(sizeof(buf));
-    return SYSCTL_OUT(req, buf, static_cast<size_t>(n));
+    if (static_cast<size_t>(n) > kBufSize)
+        n = static_cast<int>(kBufSize);
+    const int err = SYSCTL_OUT(req, buf, static_cast<size_t>(n));
+    IOFreeData(buf, kBufSize);
+    return err;
 }
 
 int btSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)

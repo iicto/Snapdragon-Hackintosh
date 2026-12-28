@@ -285,6 +285,7 @@ def compile_obj(src_path: Path, obj_path: Path, extra_flags=None, is_c: bool = F
         "-I", str(disp_inc),
         "-isystem", str(sdk_kern_inc),
         "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-Wframe-larger-than=" + os.environ.get("X1E_FRAME_WARN", "2048"),
         "-Wno-c99-designator", "-Wno-reorder-init-list",
         "-Wno-deprecated-enum-enum-conversion", "-Wno-unnecessary-virtual-specifier",
         "-Wno-missing-designated-field-initializers", "-Wno-unused-but-set-global",

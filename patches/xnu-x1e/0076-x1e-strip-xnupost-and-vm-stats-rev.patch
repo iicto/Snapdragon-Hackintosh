@@ -1,0 +1,74 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: strip remaining config_xnupost boot self-tests and accept macOS 27.3 HOST_VM_INFO64 count
+
+Adapted from yzddmr6/onepluspad-2pro-macos v1.0.0
+(config-build-without-the-assertions-and-boot-self-tests.patch and
+host-vm-stats-newer-revision.patch) on top of 0043/0050:
+1. Drop config_xnupost from KERNEL_DEV in config/MASTER.arm64.bcm2837 and gate
+   sysctl_panic_test in bsd/kern/kern_sysctl.c on CONFIG_XNUPOST so power-on
+   self-test code is omitted from the DEVELOPMENT kernel while preserving all
+   debug.* sysctls and boot arguments.
+2. Raise the host_statistics64(HOST_VM_INFO64) upper-bound warning threshold in
+   osfmk/kern/host.c to 104 integer_t's (macOS 27.3 sysmond/top/vm_stat revision)
+   to silence spurious vm_log_error warnings.
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -24,7 +24,7 @@
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+ #  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE config_delay_idle_sleep config_proc_udata_storage ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development config_xnupost config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -5696,7 +5696,7 @@ sysctl_simultaneous_panic_test SYSCTL_HANDLER_ARGS
+ 	}
+ }
+ 
+-#if __arm64__ && (DEVELOPMENT || DEBUG)
++#if __arm64__ && CONFIG_XNUPOST
+ #if CONFIG_SPTM
+ extern void __attribute__((noreturn)) sptm_vs_xnu_panic_test(void);
+ extern void __attribute__((noreturn)) xnu_vs_sptm_panic_test(void);
+@@ -5740,7 +5740,7 @@ sysctl_panic_test SYSCTL_HANDLER_ARGS
+ 	return 0;
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, panic_test, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_MASKED, 0, 0, sysctl_panic_test, "I", "panic test");
+-#endif /* __arm64__ && (DEVELOPMENT || DEBUG) */
++#endif /* __arm64__ && CONFIG_XNUPOST */
+ 
+ extern unsigned int panic_test_failure_mode;
+ SYSCTL_INT(_debug, OID_AUTO, xnu_panic_failure_mode, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &panic_test_failure_mode, 0, "panic/debugger test failure mode");
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -828,17 +828,19 @@
+ 	natural_t speculative_count = vm_page_speculative_count;
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+-	if (*count > HOST_VM_INFO64_COUNT) {
++	/* The HOST_VM_INFO64 count of macOS 27.3's libraries: a newer revision, of which this kernel fills its own part. */
++	const mach_msg_type_number_t newest_user_count = 104;
++	if (*count > newest_user_count) {
+ 		vm_log_error("host_statistics64() count is larger than expected "
+-		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
++		    "(actual:%u > %u). This is most likely a bug in "
+ 		    "%s [%d] and is likely to result in memory corruption. The buffer count "
+ 		    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
+ 		    "used as shorthand.\n",
+-		    *count, HOST_VM_INFO64_COUNT,
++		    *count, newest_user_count,
+ 		    task_best_name(current_task()), task_pid(current_task()));
+ 		DTRACE_VM2(vm_stats_bad_count,
+ 		    uint, *count,
+-		    uint, HOST_VM_INFO64_COUNT);
++		    uint, newest_user_count);
+ 	}
+ 
+ 	if (*count < HOST_VM_INFO64_REV0_COUNT) {

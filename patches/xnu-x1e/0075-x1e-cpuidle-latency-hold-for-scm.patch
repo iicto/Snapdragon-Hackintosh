@@ -1,0 +1,269 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: hold idle CPUs in WFI during SCM/PAS secure calls via latency hold
+
+Port the core mechanism of yzddmr6/onepluspad-2pro-macos commit 3d36353
+("power: idle CPUs stay in WFI during a secure call") across both X1E80100
+runtime PSCI cpuidle paths (0048 x1e_cpu_idle_wait and 0045 x1e_cpuidle_wait):
+1. Expand x1e_cpuidle_holds_tbl in osfmk/arm64/x1e_s2idle_policy.h from 8 to 16
+   slots, clamp max_exit_us==0 to 1 us, and mirror the tightest active limit +
+   active hold count into lockless atomics updated under x1e_cpuidle_lock.
+2. Export x1e_cpuidle_latency_limit_us() and x1e_cpuidle_latency_active_holds()
+   so 0048/0064 x1e_cpu_idle_wait() reads the active latency budget with a single
+   lockless acquire load (zero spinlock contention on the idle hot path).
+3. Enforce max_exit_us in x1e_psci_decide() (Core/Cluster 500 us, Domain 4000 us)
+   and short-circuit directly to WFI before touching OSI idle masks whenever an
+   SCM/PAS caller holds a 1 us exit-latency constraint, tracking latency_hold_wfi
+   in debug.x1e_cpu_idle_stats.
+
+diff --git a/osfmk/arm64/x1e_s2idle_policy.h b/osfmk/arm64/x1e_s2idle_policy.h
+--- a/osfmk/arm64/x1e_s2idle_policy.h
++++ b/osfmk/arm64/x1e_s2idle_policy.h
+@@ -91,7 +91,7 @@ extern "C" {
+ #define X1E_IDLE_MAX_CPUS      12u
+ #define X1E_IDLE_CLUSTERS      3u
+ #define X1E_IDLE_CLUSTER_CPUS  4u
+-#define X1E_IDLE_HOLD_SLOTS    8u
++#define X1E_IDLE_HOLD_SLOTS    16u
+ 
+ #define X1E_IDLE_STATE_WFI       0u
+ #define X1E_IDLE_STATE_CORE_RET  0x00000004u
+diff --git a/osfmk/arm64/x1e_s2idle.h b/osfmk/arm64/x1e_s2idle.h
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -75,6 +75,8 @@ int  x1e_cpuidle_set_level(int level);
+ size_t x1e_cpuidle_format(char *buf, size_t len);
+ int  x1e_cpuidle_latency_hold(uint32_t max_exit_us);
+ void x1e_cpuidle_latency_release(int handle);
++uint32_t x1e_cpuidle_latency_limit_us(void);
++uint32_t x1e_cpuidle_latency_active_holds(void);
+ /* M4/M5: APPS RSC DRV2 RPMh Sleep/Wake TCS、SMEM 阻断雷达与 PDC 零轮询唤醒接口 */
+ uint32_t x1e_sleep_get_rpmh_mask(void);
+ int  x1e_sleep_set_rpmh_mask(uint32_t mask);
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -228,6 +228,8 @@ static uint8_t          x1e_cpuidle_tier_dis[X1E_IDLE_MAX_CPUS];
+ static int32_t          x1e_cpuidle_last_rc = 0;
+ static struct x1e_cpuidle_holds x1e_cpuidle_holds_tbl;
+ static SIMPLE_LOCK_DECLARE(x1e_cpuidle_lock, 0);
++static _Atomic uint32_t x1e_cpuidle_tightest_us = UINT32_MAX;
++static _Atomic uint32_t x1e_cpuidle_active_holds_cnt = 0u;
+ static struct x1e_sleep_cancel_state x1e_cancel;
+ static SIMPLE_LOCK_DECLARE(x1e_cancel_lock, 0);
+ 
+@@ -3380,10 +3382,15 @@ x1e_rpmh_tcs_format(char *buf, size_t len)
+ int
+ x1e_cpuidle_latency_hold(uint32_t max_exit_us)
+ {
++	const uint32_t eff_us = (max_exit_us != 0u) ? max_exit_us : 1u;
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&x1e_cpuidle_lock, LCK_GRP_NULL);
+-	int h = x1e_idle_hold_acquire(&x1e_cpuidle_holds_tbl, max_exit_us);
++	int h = x1e_idle_hold_acquire(&x1e_cpuidle_holds_tbl, eff_us);
++	uint32_t active = 0u;
++	uint32_t limit = x1e_idle_hold_limit_us(&x1e_cpuidle_holds_tbl, &active);
++	os_atomic_store(&x1e_cpuidle_tightest_us, limit, release);
++	os_atomic_store(&x1e_cpuidle_active_holds_cnt, active, release);
+ 	simple_unlock(&x1e_cpuidle_lock);
+ 	ml_set_interrupts_enabled(istate);
+ 	return h;
+@@ -3395,10 +3402,26 @@ x1e_cpuidle_latency_release(int handle)
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&x1e_cpuidle_lock, LCK_GRP_NULL);
+ 	x1e_idle_hold_release(&x1e_cpuidle_holds_tbl, handle);
++	uint32_t active = 0u;
++	uint32_t limit = x1e_idle_hold_limit_us(&x1e_cpuidle_holds_tbl, &active);
++	os_atomic_store(&x1e_cpuidle_tightest_us, limit, release);
++	os_atomic_store(&x1e_cpuidle_active_holds_cnt, active, release);
+ 	simple_unlock(&x1e_cpuidle_lock);
+ 	ml_set_interrupts_enabled(istate);
+ }
+ 
++uint32_t
++x1e_cpuidle_latency_limit_us(void)
++{
++	return os_atomic_load(&x1e_cpuidle_tightest_us, acquire);
++}
++
++uint32_t
++x1e_cpuidle_latency_active_holds(void)
++{
++	return os_atomic_load(&x1e_cpuidle_active_holds_cnt, acquire);
++}
++
+ int
+ x1e_cpuidle_get_level(void)
+ {
+@@ -3645,6 +3668,8 @@ size_t x1e_cpuidle_format(char *buf, size_t len) { return buf && len ? (size_t)s
+ int  x1e_cpuidle_latency_hold(uint32_t max_exit_us __unused) { return -1; }
+ void x1e_cpuidle_latency_release(int handle __unused) {}
++uint32_t x1e_cpuidle_latency_limit_us(void) { return UINT32_MAX; }
++uint32_t x1e_cpuidle_latency_active_holds(void) { return 0u; }
+ uint32_t x1e_sleep_get_rpmh_mask(void) { return 0u; }
+ int  x1e_sleep_set_rpmh_mask(uint32_t mask __unused) { return ENOTSUP; }
+ uint32_t x1e_sleep_get_psci_state(void) { return 0u; }
+diff --git a/osfmk/arm64/x1e_psci_idle_policy.h b/osfmk/arm64/x1e_psci_idle_policy.h
+--- a/osfmk/arm64/x1e_psci_idle_policy.h
++++ b/osfmk/arm64/x1e_psci_idle_policy.h
+@@ -54,6 +54,9 @@ extern "C" {
+ #define X1E_PSCI_DEFAULT_MIN_US        600U        /* DT cpu-sleep-0 min-residency-us */
+ #define X1E_PSCI_DEFAULT_CLUSTER_US    2500U       /* DT cluster-sleep-0 min-residency-us */
+ #define X1E_PSCI_DEFAULT_DOMAIN_US     9000U       /* DT domain-sleep-0 min-residency-us */
++#define X1E_PSCI_CORE_EXIT_US          500U        /* DT cpu-sleep-0 exit-latency-us */
++#define X1E_PSCI_CLUSTER_EXIT_US       500U        /* DT cluster-sleep-0 exit-latency-us */
++#define X1E_PSCI_DOMAIN_EXIT_US        4000U       /* DT domain-sleep-0 exit-latency-us */
+ #define X1E_PSCI_MAX_MIN_US            100000U
+ #define X1E_PSCI_MAX_CONSEC_ERRS       3U
+ #define X1E_PSCI_DEFAULT_CNTFRQ_HZ     19200000ULL /* X1E80100 architected timer frequency */
+@@ -108,6 +111,7 @@ typedef struct {
+ 	uint32_t cluster_param;
+ 	uint32_t domain_param;
+ 	uint8_t  tier_disabled_mask; /* Per-CPU bitmask of X1E_PSCI_TIER_MASK(tier) disabled by quick-return guard */
++	uint32_t max_exit_us;        /* Tightest active latency hold (0 or UINT32_MAX = unconstrained) */
+ } x1e_psci_decision_in_t;
+ 
+ typedef struct {
+@@ -115,6 +119,16 @@ typedef struct {
+ 	uint32_t               power_state;
+ } x1e_psci_decision_t;
+ 
++/*
++ * Check whether an exit-latency hold allows entering a PSCI tier with exit latency `tier_exit_us`.
++ * 0 and UINT32_MAX both mean unconstrained so zero-initialized structs remain backward-compatible.
++ */
++static inline bool
++x1e_psci_latency_allows(uint32_t max_exit_us, uint32_t tier_exit_us)
++{
++	return (max_exit_us == 0U || max_exit_us == UINT32_MAX || max_exit_us >= tier_exit_us);
++}
++
+ /*
+  * Reject zero and reject both Original (bit 16) and Extended (bit 30)
+  * Powerdown StateType bits so a power-down state can never be invoked
+@@ -194,7 +208,8 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 	}
+ 
+ 	if (in->mode == X1E_IDLE_MODE_PROBE_ONCE) {
+-		if (in->rem_ticks >= in->min_core_ticks) {
++		if (x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_CORE_EXIT_US) &&
++		    in->rem_ticks >= in->min_core_ticks) {
+ 			out.action = X1E_IDLE_ACT_PROBE_ONCE;
+ 			out.power_state = in->core_param;
+ 		}
+@@ -204,6 +219,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 	if (in->mode == X1E_IDLE_MODE_OSI_DOMAIN) {
+ 		if (in->osi_active &&
+ 		    (in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_DOMAIN)) == 0U &&
++		    x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_DOMAIN_EXIT_US) &&
+ 		    in->domain_all_idle &&
+ 		    in->domain_rem_ticks >= in->min_domain_ticks &&
+ 		    x1e_psci_param_is_safe_retention(in->domain_param)) {
+@@ -217,6 +233,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 	if (in->mode == X1E_IDLE_MODE_OSI_CLUSTER || in->mode == X1E_IDLE_MODE_OSI_DOMAIN) {
+ 		if (in->osi_active &&
+ 		    (in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CLUSTER)) == 0U &&
++		    x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_CLUSTER_EXIT_US) &&
+ 		    in->cluster_all_idle &&
+ 		    in->cluster_rem_ticks >= in->min_cluster_ticks &&
+ 		    x1e_psci_param_is_safe_retention(in->cluster_param)) {
+@@ -225,6 +242,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 			return out;
+ 		}
+ 		if ((in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE)) == 0U &&
++		    x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_CORE_EXIT_US) &&
+ 		    in->rem_ticks >= in->min_core_ticks) {
+ 			out.action = X1E_IDLE_ACT_CORE;
+ 			out.power_state = in->core_param;
+@@ -234,6 +252,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
+ 
+ 	if (in->mode == X1E_IDLE_MODE_CORE) {
+ 		if ((in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE)) == 0U &&
++		    x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_CORE_EXIT_US) &&
+ 		    in->rem_ticks >= in->min_core_ticks) {
+ 			out.action = X1E_IDLE_ACT_CORE;
+ 			out.power_state = in->core_param;
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -297,6 +297,7 @@ typedef struct __attribute__((aligned(64))) {
+ 	uint64_t quick_returns;
+ 	uint64_t quick_wfi_fallbacks;
+ 	uint64_t osi_denied_wfi;
++	uint64_t latency_hold_wfi;
+ 	uint32_t quick_streak[X1E_PSCI_TIER_COUNT];
+ 	uint8_t  tier_disabled_mask;
+ } x1e_idle_cpu_stats_t;
+@@ -480,6 +481,9 @@ x1e_domain_full_mask(void)
+ 	return mask;
+ }
+ 
++extern uint32_t x1e_cpuidle_latency_limit_us(void);
++extern uint32_t x1e_cpuidle_latency_active_holds(void);
++
+ static void
+ x1e_cpu_idle_wait(cpu_data_t *cdp, uint64_t before)
+ {
+@@ -496,6 +500,20 @@ x1e_cpu_idle_wait(cpu_data_t *cdp, uint64_t before)
+ 		return;
+ 	}
+ 
++	/* Secure-call / DMA exit-latency hold: stay in pure WFI while a driver holds a tight limit (e.g. SCM 1 us). */
++	const uint32_t max_exit_us = x1e_cpuidle_latency_limit_us();
++	if (!x1e_psci_latency_allows(max_exit_us, X1E_PSCI_CORE_EXIT_US)) {
++		__builtin_arm_wfi();
++		if (st != NULL) {
++			st->latency_hold_wfi++;
++			st->wfi_entries++;
++			st->wfi_ticks += (mach_absolute_time() - before);
++		}
++		return;
++	}
++
+ 	uint64_t isr = __builtin_arm_rsr64("ISR_EL1");
+ 	if ((isr & 0x1C0ULL) != 0ULL) {
+ 		if (st != NULL) {
+@@ -576,6 +594,7 @@ x1e_cpu_idle_wait(cpu_data_t *cdp, uint64_t before)
+ 		.cluster_param     = os_atomic_load(&x1e_idle_cluster_param, relaxed),
+ 		.domain_param      = os_atomic_load(&x1e_idle_domain_param, relaxed),
+ 		.tier_disabled_mask = (st != NULL) ? st->tier_disabled_mask : 0U,
++		.max_exit_us       = max_exit_us,
+ 	};
+ 
+ 	x1e_psci_decision_t dec = x1e_psci_decide(&in);
+@@ -913,7 +932,7 @@ x1e_cpu_idle_format_stats(char *buf, size_t len)
+ 	uint64_t tot_pe = 0, tot_pt = 0, tot_ce = 0, tot_ct = 0, tot_cd = 0;
+ 	uint64_t tot_de = 0, tot_dt = 0, tot_dd = 0;
+ 	uint64_t tot_we = 0, tot_wt = 0, tot_sk = 0, tot_er = 0;
+-	uint64_t tot_qr = 0, tot_qw = 0, tot_odw = 0;
++	uint64_t tot_qr = 0, tot_qw = 0, tot_odw = 0, tot_lhw = 0;
+ 	uint32_t dis_union = 0U;
+ 	uint64_t cl_pe[X1E_IDLE_CLUSTERS] = {0}, cl_pt[X1E_IDLE_CLUSTERS] = {0};
+ 	uint64_t cl_ce[X1E_IDLE_CLUSTERS] = {0}, cl_we[X1E_IDLE_CLUSTERS] = {0};
+@@ -937,6 +956,7 @@ x1e_cpu_idle_format_stats(char *buf, size_t len)
+ 		tot_qr += s->quick_returns;
+ 		tot_qw += s->quick_wfi_fallbacks;
+ 		tot_odw += s->osi_denied_wfi;
++		tot_lhw += s->latency_hold_wfi;
+ 		dis_union |= s->tier_disabled_mask;
+ 		if (i < X1E_IDLE_MAX_CLUSTER_CPUS) {
+ 			unsigned int cl = i >> 2;
+@@ -966,7 +986,7 @@ x1e_cpu_idle_format_stats(char *buf, size_t len)
+ 	return (size_t)scnprintf(buf, len,
+ 	    "mode=%d ready=%d osi=%d tripped=%d core=0x%x clst=0x%x dom=0x%x min_us=%u clst_us=%u dom_us=%u last_rc=%d "
+ 	    "probe(n=%u cpu=%d rc=%d us=%llu param=0x%x) "
+-	    "tot(psci=%llu/%llums clst=%llu/%llums/den=%llu dom=%llu/%llums/den=%llu wfi=%llu/%llums skip=%llu err=%llu qret=%llu qwfi=%llu odwfi=%llu tdis=0x%x psci_pct=%llu.%llu%%) "
++	    "tot(psci=%llu/%llums clst=%llu/%llums/den=%llu dom=%llu/%llums/den=%llu wfi=%llu/%llums skip=%llu err=%llu qret=%llu qwfi=%llu odwfi=%llu lhwfi=%llu lhold=%u/%u tdis=0x%x psci_pct=%llu.%llu%%) "
+ 	    "c0(p=%llu/%llums c=%llu w=%llu/%llums e=%llu) "
+ 	    "c1(p=%llu/%llums c=%llu w=%llu/%llums e=%llu) "
+ 	    "c2(p=%llu/%llums c=%llu w=%llu/%llums e=%llu)",
+@@ -987,7 +1007,9 @@ x1e_cpu_idle_format_stats(char *buf, size_t len)
+ 	    tot_ce, ct_ns / 1000000ULL, tot_cd,
+ 	    tot_de, dt_ns / 1000000ULL, tot_dd,
+ 	    tot_we, wt_ns / 1000000ULL,
+-	    tot_sk, tot_er, tot_qr, tot_qw, tot_odw, dis_union, pct_x10 / 10ULL, pct_x10 % 10ULL,
++	    tot_sk, tot_er, tot_qr, tot_qw, tot_odw, tot_lhw,
++	    x1e_cpuidle_latency_active_holds(), x1e_cpuidle_latency_limit_us(),
++	    dis_union, pct_x10 / 10ULL, pct_x10 % 10ULL,
+ 	    cl_pe[0], c_pt_ms[0], cl_ce[0], cl_we[0], c_wt_ms[0], cl_er[0],
+ 	    cl_pe[1], c_pt_ms[1], cl_ce[1], cl_we[1], c_wt_ms[1], cl_er[1],
+ 	    cl_pe[2], c_pt_ms[2], cl_ce[2], cl_we[2], c_wt_ms[2], cl_er[2]);

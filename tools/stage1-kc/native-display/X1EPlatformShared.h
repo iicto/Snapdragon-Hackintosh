@@ -198,9 +198,15 @@ static inline void x1eNoteStorageIo()
     }
 }
 
+#if defined(KERNEL)
+extern "C" int x1e_cpuidle_latency_hold(uint32_t max_exit_us);
+extern "C" void x1e_cpuidle_latency_release(int handle);
+#endif
+
 struct X1EScmLockGuard {
     X1EPlatformShared *shared = nullptr;
     IOLock *locked = nullptr;
+    int idleHoldHandle = -1;
 
     explicit X1EScmLockGuard(uint32_t ownerTag, uint32_t waitMs = 300u)
     {
@@ -214,10 +220,21 @@ struct X1EScmLockGuard {
             __atomic_store_n(&shared->scmOwnerTag, ownerTag, __ATOMIC_RELEASE);
             __atomic_add_fetch(&shared->scmCallCount, 1ULL, __ATOMIC_RELAXED);
         }
+#if defined(KERNEL)
+        // Wave 4A (3d36353): hold idle CPUs in pure WFI while any TrustZone SCM/PAS call is active
+        // so no core enters PSCI suspend concurrently with secure-world authentication.
+        idleHoldHandle = x1e_cpuidle_latency_hold(1u);
+#endif
     }
 
     ~X1EScmLockGuard()
     {
+#if defined(KERNEL)
+        if (idleHoldHandle >= 0) {
+            x1e_cpuidle_latency_release(idleHoldHandle);
+            idleHoldHandle = -1;
+        }
+#endif
         if (locked) {
             if (shared)
                 __atomic_store_n(&shared->scmOwnerTag, 0u, __ATOMIC_RELEASE);

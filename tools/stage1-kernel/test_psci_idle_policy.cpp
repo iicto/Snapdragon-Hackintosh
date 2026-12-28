@@ -329,6 +329,56 @@ test_quick_return_and_residency_gate(void)
 	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_WFI);
 }
 
+static void
+test_scm_exit_latency_hold(void)
+{
+	/* Unconstrained values (0 for zero-init backward compat, UINT32_MAX when no holds active). */
+	assert(x1e_psci_latency_allows(0U, X1E_PSCI_CORE_EXIT_US));
+	assert(x1e_psci_latency_allows(UINT32_MAX, X1E_PSCI_DOMAIN_EXIT_US));
+
+	/* SCM/PAS secure-call hold passes 1 us: blocks every PSCI retention tier and forces WFI. */
+	assert(!x1e_psci_latency_allows(1U, X1E_PSCI_CORE_EXIT_US));
+	assert(!x1e_psci_latency_allows(1U, X1E_PSCI_CLUSTER_EXIT_US));
+	assert(!x1e_psci_latency_allows(1U, X1E_PSCI_DOMAIN_EXIT_US));
+	assert(!x1e_psci_latency_allows(499U, X1E_PSCI_CORE_EXIT_US));
+	assert(x1e_psci_latency_allows(500U, X1E_PSCI_CORE_EXIT_US));
+	assert(x1e_psci_latency_allows(500U, X1E_PSCI_CLUSTER_EXIT_US));
+	assert(!x1e_psci_latency_allows(3999U, X1E_PSCI_DOMAIN_EXIT_US));
+	assert(x1e_psci_latency_allows(4000U, X1E_PSCI_DOMAIN_EXIT_US));
+
+	auto in = make_base_in();
+	in.mode = X1E_IDLE_MODE_OSI_DOMAIN;
+	in.osi_active = true;
+	in.cluster_all_idle = true;
+	in.domain_all_idle = true;
+
+	/* Unconstrained -> domain */
+	in.max_exit_us = UINT32_MAX;
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_DOMAIN);
+
+	/* DMA-style 2000 us hold -> demotes domain (4000 us) to cluster (500 us) */
+	in.max_exit_us = 2000U;
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_CLUSTER);
+
+	/* 2000 us hold with cluster not all idle -> core (500 us) */
+	in.cluster_all_idle = false;
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_CORE);
+
+	/* SCM 1 us hold -> forces WFI across domain/cluster/core/probe modes */
+	in.cluster_all_idle = true;
+	in.max_exit_us = 1U;
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_WFI);
+
+	in.mode = X1E_IDLE_MODE_OSI_CLUSTER;
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_WFI);
+
+	in.mode = X1E_IDLE_MODE_CORE;
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_WFI);
+
+	in.mode = X1E_IDLE_MODE_PROBE_ONCE;
+	assert(x1e_psci_decide(&in).action == X1E_IDLE_ACT_WFI);
+}
+
 int
 main(void)
 {
@@ -340,6 +390,7 @@ main(void)
 	test_version_validation();
 	test_launchd_boot_gate();
 	test_quick_return_and_residency_gate();
+	test_scm_exit_latency_hold();
 	printf("test_psci_idle_policy: all assertions passed\n");
 	return 0;
 }

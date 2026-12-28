@@ -103,6 +103,19 @@ if [ -e "$OBJDIR/osfmk/${KCONF}/Makefile" ] && { ! grep -q -- "-DENCRYPTED_SWAP"
   done
 fi
 
+if [ "$KCONF" = "DEVELOPMENT" ] && [ -e "$OBJDIR/osfmk/${KCONF}/Makefile" ] && grep -q -- "-DCONFIG_XNUPOST" "$OBJDIR/osfmk/${KCONF}/Makefile" 2>/dev/null; then
+  echo "==> Detected stale CONFIG_XNUPOST DEVELOPMENT obj tree; purging $OBJDIR for clean Wave 4A rebuild..."
+  rm -rf "$OBJDIR"
+  mkdir -p "$OBJDIR"
+  ( cd "$DVM/k27/iig" && find DEVELOPMENT_ARM64_BCM2837 -type f ) | while read -r f; do
+    dst_f="${f/DEVELOPMENT_ARM64_BCM2837/${KCONF}_ARM64_BCM2837}"
+    dst_f="${dst_f/\/DEVELOPMENT\//\/${KCONF}\/}"
+    mkdir -p "$OBJ/$(dirname "$dst_f")"
+    cp "$DVM/k27/iig/$f" "$OBJ/$dst_f"
+    touch -c "$OBJ/$dst_f"
+  done
+fi
+
 ARM64E_FLAGS="-D__PTRAUTH_INTRINSICS__=1 -fptrauth-function-pointer-type-discrimination"
 X_CFLAGS="$ARM64E_FLAGS -DXNU_SOURCE_CORECRYPTO14=0 -DXNU_SOURCE_PTHREAD=0 -DXNU_NATIVE_PAN=1 -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -DXNU_NATIVE_CS_HASH_CACHE=1 -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
@@ -178,6 +191,7 @@ def compile_cpp(name: str, src: Path, obj: Path):
         idx += 1
     cmd += [
         "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-Wframe-larger-than=" + os.environ.get("X1E_FRAME_WARN", "2048"),
         "-Wno-c99-designator", "-Wno-reorder-init-list",
         "-Wno-deprecated-enum-enum-conversion", "-Wno-unnecessary-virtual-specifier",
         "-Wno-missing-designated-field-initializers", "-Wno-unused-but-set-global",

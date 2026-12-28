@@ -629,11 +629,16 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr)
         return EPERM;
-    char buf[3584];
+    constexpr size_t kBufSize = 3584u;
+    char *buf = static_cast<char *>(IOMallocData(kBufSize));
+    if (!buf)
+        return ENOMEM;
     int pos = 0;
     if (!gAwdlStarted || !gAwdlLock || !gAwdlState) {
-        pos = snprintf(buf, sizeof(buf), "started=0 attached=%u\n", gAwdlEthAttached ? 1u : 0u);
-        return SYSCTL_OUT(req, buf, static_cast<size_t>(pos > 0 ? pos : 0));
+        pos = snprintf(buf, kBufSize, "started=0 attached=%u\n", gAwdlEthAttached ? 1u : 0u);
+        const int err = SYSCTL_OUT(req, buf, static_cast<size_t>(pos > 0 ? pos : 0));
+        IOFreeData(buf, kBufSize);
+        return err;
     }
 
     nw_wifi_awdl_status drv = {};
@@ -694,7 +699,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const uint32_t avgRocMs = (hasUa == 0 && ua.roc_lat_n > 0u) ? (ua.roc_lat_sum_ms / ua.roc_lat_n) : 0u;
 
     pos = snprintf(
-        buf, sizeof(buf),
+        buf, kBufSize,
         "started=1 attached=%u power=%u sleep=%u sync=%u drv_en=%u oper_mode=%u is_master=%u ch6_active=%u coex2g=%u idle_ps=%u freq=%u cc=%s%s master_ch=%u sec_ch=%u\n"
         "mac: self=%02x:%02x:%02x:%02x:%02x:%02x master=%02x:%02x:%02x:%02x:%02x:%02x\n"
         "ctrl: traffic=%u(explicit=%u infra=%u) services=%u advertisers=%u\n"
@@ -729,9 +734,9 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     if (pos < 0)
         pos = 0;
     const unsigned pcnt = drv.peer_count < NW_WIFI_AWDL_MAX_PEERS ? drv.peer_count : NW_WIFI_AWDL_MAX_PEERS;
-    for (unsigned i = 0; i < pcnt && static_cast<size_t>(pos) + 176u < sizeof(buf); i++) {
+    for (unsigned i = 0; i < pcnt && static_cast<size_t>(pos) + 176u < kBufSize; i++) {
         const auto &p = drv.peers[i];
-        int w = snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+        int w = snprintf(buf + pos, kBufSize - static_cast<size_t>(pos),
                          "  peer[%u]: %02x:%02x:%02x:%02x:%02x:%02x rssi=%d freq=%u age_ms=%u metric=%u seq=",
                          i, p.mac[0], p.mac[1], p.mac[2], p.mac[3], p.mac[4], p.mac[5],
                          static_cast<int>(p.rssi_dbm), p.last_freq_mhz, p.age_ms, p.metric);
@@ -740,13 +745,15 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         uint8_t seq[16] = {};
         const unsigned seqN = nw_awdl_get_peer_chanseq(p.mac, seq) == 0 ? 16u : 0u;
         for (unsigned k = 0; k < seqN; k++)
-            pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "%s%u", k ? "," : "", seq[k]);
-        pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "\n");
+            pos += snprintf(buf + pos, kBufSize - static_cast<size_t>(pos), "%s%u", k ? "," : "", seq[k]);
+        pos += snprintf(buf + pos, kBufSize - static_cast<size_t>(pos), "\n");
     }
-    if (static_cast<size_t>(pos) >= sizeof(buf))
-        pos = static_cast<int>(sizeof(buf) - 1u);
+    if (static_cast<size_t>(pos) >= kBufSize)
+        pos = static_cast<int>(kBufSize - 1u);
     buf[pos] = '\0';
-    return SYSCTL_OUT(req, buf, static_cast<size_t>(pos + 1));
+    const int err = SYSCTL_OUT(req, buf, static_cast<size_t>(pos + 1));
+    IOFreeData(buf, kBufSize);
+    return err;
 }
 
 // The firmware's transmit statistics of the hardware data path, as received (nw_awdl_fw_stats_read).

@@ -3709,8 +3709,10 @@ static int x1ePowerStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_r
     const auto *tp = x1eCpuTelemetry();
     if (!tp) return ENOMEM;
     const auto &t = *tp;
-    char buf[1536] = {};
-    int off = snprintf(buf, sizeof(buf),
+    constexpr size_t kBufSize = 1536u;
+    char *buf = static_cast<char *>(IOMallocZero(kBufSize));
+    if (!buf) return ENOMEM;
+    int off = snprintf(buf, kBufSize,
         "profile=%s(%u) mode=%s onBatt=%d ticks=%llu chg=%llu modeMs=%llu,%llu,%llu "
         "reasons=load:%llu,input:%llu,anim:%llu,io:%llu,ui:%llu,therm:%llu,ecap:%llu "
         "batt=pub:%u,sup:%u,glitch:%u avgKhz=%u,%u,%u",
@@ -3730,21 +3732,23 @@ static int x1ePowerStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_r
         bPub, bSup, bGli,
         t.avgKhz(0u), t.avgKhz(1u), t.avgKhz(2u));
     if (off < 0) off = 0;
-    if (static_cast<size_t>(off) >= sizeof(buf)) off = static_cast<int>(sizeof(buf) - 1u);
-    for (uint32_t d = 0; d < x1e_cpugov::kNumClusters && static_cast<size_t>(off) < sizeof(buf); ++d) {
-        size_t rem = sizeof(buf) - static_cast<size_t>(off);
+    if (static_cast<size_t>(off) >= kBufSize) off = static_cast<int>(kBufSize - 1u);
+    for (uint32_t d = 0; d < x1e_cpugov::kNumClusters && static_cast<size_t>(off) < kBufSize; ++d) {
+        size_t rem = kBufSize - static_cast<size_t>(off);
         int n = snprintf(buf + off, rem, " c%u_ms=", d);
         if (n <= 0 || static_cast<size_t>(n) >= rem) break;
         off += n;
-        for (uint32_t l = 0; l < x1e_cpugov::kNumLevels && static_cast<size_t>(off) < sizeof(buf); ++l) {
-            rem = sizeof(buf) - static_cast<size_t>(off);
+        for (uint32_t l = 0; l < x1e_cpugov::kNumLevels && static_cast<size_t>(off) < kBufSize; ++l) {
+            rem = kBufSize - static_cast<size_t>(off);
             n = snprintf(buf + off, rem, "%s%llu",
                          l ? "," : "", static_cast<unsigned long long>(t.oppTimeNs[d][l] / 1000000ULL));
-            if (n <= 0 || static_cast<size_t>(n) >= rem) { off = static_cast<int>(sizeof(buf)); break; }
+            if (n <= 0 || static_cast<size_t>(n) >= rem) { off = static_cast<int>(kBufSize); break; }
             off += n;
         }
     }
-    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    const int rc = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    IOFree(buf, kBufSize);
+    return rc;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1ePowerStatsSysctl, "A",
@@ -3755,22 +3759,26 @@ static int x1ePowerTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_r
     const auto *tp = x1eCpuTelemetry();
     if (!tp) return ENOMEM;
     const auto &t = *tp;
-    char buf[1536] = {};
+    constexpr size_t kBufSize = 1536u;
+    char *buf = static_cast<char *>(IOMallocZero(kBufSize));
+    if (!buf) return ENOMEM;
     size_t off = 0u;
     const uint32_t count = t.traceCount < 16u ? t.traceCount : 16u;
     const uint32_t first = t.traceHead - count;
-    for (uint32_t i = 0; i < count && off < sizeof(buf); ++i) {
+    for (uint32_t i = 0; i < count && off < kBufSize; ++i) {
         const auto &ev = t.trace[(first + i) % x1e_cpugov::kTraceRingSize];
-        int n = snprintf(buf + off, sizeof(buf) - off, "%s#%u t=%ums c%u:%u->%u(%s,u=%u%%,m=%s)",
+        int n = snprintf(buf + off, kBufSize - off, "%s#%u t=%ums c%u:%u->%u(%s,u=%u%%,m=%s)",
                          off ? "; " : "", first + i + 1u, ev.uptimeMs, ev.cluster,
                          ev.fromLvl, ev.toLvl, x1e_cpugov::reasonName(ev.reason), ev.maxU,
                          x1e_power::modeName(static_cast<x1e_power::EffectiveMode>(ev.mode)));
         if (n <= 0) break;
-        off += (static_cast<size_t>(n) < sizeof(buf) - off) ? static_cast<size_t>(n) : (sizeof(buf) - off - 1u);
+        off += (static_cast<size_t>(n) < kBufSize - off) ? static_cast<size_t>(n) : (kBufSize - off - 1u);
     }
     if (!off)
-        snprintf(buf, sizeof(buf), "(no transitions)");
-    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+        snprintf(buf, kBufSize, "(no transitions)");
+    const int rc = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    IOFree(buf, kBufSize);
+    return rc;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1ePowerTraceSysctl, "A",

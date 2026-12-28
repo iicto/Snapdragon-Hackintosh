@@ -56,6 +56,9 @@ extern "C" {
 #define X1E_PSCI_DEFAULT_MIN_US        600U        /* DT cpu-sleep-0 min-residency-us */
 #define X1E_PSCI_DEFAULT_CLUSTER_US    2500U       /* DT cluster-sleep-0 min-residency-us */
 #define X1E_PSCI_DEFAULT_DOMAIN_US     9000U       /* DT domain-sleep-0 min-residency-us */
+#define X1E_PSCI_CORE_EXIT_US          500U        /* DT cpu-sleep-0 exit-latency-us */
+#define X1E_PSCI_CLUSTER_EXIT_US       500U        /* DT cluster-sleep-0 exit-latency-us */
+#define X1E_PSCI_DOMAIN_EXIT_US        4000U       /* DT domain-sleep-0 exit-latency-us */
 #define X1E_PSCI_MAX_MIN_US            100000U
 #define X1E_PSCI_MAX_CONSEC_ERRS       3U
 #define X1E_PSCI_DEFAULT_CNTFRQ_HZ     19200000ULL /* X1E80100 architected timer frequency */
@@ -109,12 +112,23 @@ typedef struct {
 	uint32_t cluster_param;
 	uint32_t domain_param;
 	uint8_t  tier_disabled_mask; /* Per-CPU bitmask of X1E_PSCI_TIER_MASK(tier) disabled by quick-return guard */
+	uint32_t max_exit_us;        /* Tightest active latency hold (0 or UINT32_MAX = unconstrained) */
 } x1e_psci_decision_in_t;
 
 typedef struct {
 	x1e_psci_idle_action_t action;
 	uint32_t               power_state;
 } x1e_psci_decision_t;
+
+/*
+ * Check whether an exit-latency hold allows entering a PSCI tier with exit latency `tier_exit_us`.
+ * 0 and UINT32_MAX both mean unconstrained so zero-initialized structs remain backward-compatible.
+ */
+static inline bool
+x1e_psci_latency_allows(uint32_t max_exit_us, uint32_t tier_exit_us)
+{
+	return (max_exit_us == 0U || max_exit_us == UINT32_MAX || max_exit_us >= tier_exit_us);
+}
 
 /*
  * Reject zero and reject both Original (bit 16) and Extended (bit 30)
@@ -193,7 +207,8 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 	}
 
 	if (in->mode == X1E_IDLE_MODE_PROBE_ONCE) {
-		if (in->rem_ticks >= in->min_core_ticks) {
+		if (x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_CORE_EXIT_US) &&
+		    in->rem_ticks >= in->min_core_ticks) {
 			out.action = X1E_IDLE_ACT_PROBE_ONCE;
 			out.power_state = in->core_param;
 		}
@@ -203,6 +218,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 	if (in->mode == X1E_IDLE_MODE_OSI_DOMAIN) {
 		if (in->osi_active &&
 		    (in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_DOMAIN)) == 0U &&
+		    x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_DOMAIN_EXIT_US) &&
 		    in->domain_all_idle &&
 		    in->domain_rem_ticks >= in->min_domain_ticks &&
 		    x1e_psci_param_is_safe_retention(in->domain_param)) {
@@ -216,6 +232,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 	if (in->mode == X1E_IDLE_MODE_OSI_CLUSTER || in->mode == X1E_IDLE_MODE_OSI_DOMAIN) {
 		if (in->osi_active &&
 		    (in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CLUSTER)) == 0U &&
+		    x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_CLUSTER_EXIT_US) &&
 		    in->cluster_all_idle &&
 		    in->cluster_rem_ticks >= in->min_cluster_ticks &&
 		    x1e_psci_param_is_safe_retention(in->cluster_param)) {
@@ -224,6 +241,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 			return out;
 		}
 		if ((in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE)) == 0U &&
+		    x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_CORE_EXIT_US) &&
 		    in->rem_ticks >= in->min_core_ticks) {
 			out.action = X1E_IDLE_ACT_CORE;
 			out.power_state = in->core_param;
@@ -233,6 +251,7 @@ x1e_psci_decide(const x1e_psci_decision_in_t *in)
 
 	if (in->mode == X1E_IDLE_MODE_CORE) {
 		if ((in->tier_disabled_mask & X1E_PSCI_TIER_MASK(X1E_PSCI_TIER_CORE)) == 0U &&
+		    x1e_psci_latency_allows(in->max_exit_us, X1E_PSCI_CORE_EXIT_US) &&
 		    in->rem_ticks >= in->min_core_ticks) {
 			out.action = X1E_IDLE_ACT_CORE;
 			out.power_state = in->core_param;
