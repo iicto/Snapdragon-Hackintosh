@@ -25,6 +25,8 @@ enabled = true
 # requires a parametric TRC ICC profile + omitting x1e-fb-bgra=1 for deep framebuffers; see docs/<lang>/install.md).
 # x1e-gpu-raw (default 1): a submission waits for the other GPU ring to finish the shared pages it reads.
 # The wait is bounded and never rejects a submission. x1e-gpu-raw=0 turns it off for comparison.
+# Dual-ring RAW only, default off. x1e-gpu-idle-unpin-ms=2000 ages idle imports for 2 s.
+# Pre-slumber may reclaim earlier after both rings drain. Remove the option or set it to 0 to disable.
 # Deep sleep (X1E-78-100, see docs/<lang>/sleep.md): append x1e-sleep=1 x1e-gpu-slumber=1 to enable
 # native PSCI_CPU_OFF + PSCI_CPU_SUSPEND(0x4200c354)/SYSTEM_SUSPEND (default pd_mode=4, rpmh_mask=0x546,
 # pdc_mode=3, OLED EL_ON3+GPIO70 cold power-off, GPU RSCC+CX_GDSC, DISPCC gate, ADSP SMP2P/Power-Limits).
