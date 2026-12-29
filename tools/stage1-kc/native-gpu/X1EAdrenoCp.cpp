@@ -113,6 +113,11 @@ static constexpr uint32_t kGpuSpiIntid            = 332u;       // GIC SPI 300 (
 static constexpr uint32_t kIrqBitCpSw             = 1u << 8;    // CP_SW (preemption switch complete)
 static constexpr uint32_t kIrqBitCpFence          = 1u << 20;   // CP_CACHE_FLUSH_TS
 static constexpr uint32_t kIrqBitHang             = 1u << 23;   // RBBM_HANG_DETECT
+static constexpr uint32_t kRbbmInt0MaskNative     = 0x33D283C2u;
+static constexpr uint32_t kRbbmInt0MaskTurnip     = kRbbmInt0MaskNative & ~kIrqBitHang;
+static constexpr uint32_t kRegSmmuGfxPrrCfgLaddr  = 0x6008u;    // ARM_SMMU_GFX_PRR_CFG_LADDR
+static constexpr uint32_t kRegSmmuGfxPrrCfgUaddr  = 0x600Cu;    // ARM_SMMU_GFX_PRR_CFG_UADDR
+static constexpr uint32_t kSmmuCbActlrPrrBit      = 1u << 5;    // GFX_ACTLR_PRR
 static constexpr uint32_t kRegRbbmStatus          = 0x00210u;
 static constexpr uint32_t kRegRbbmStatus3         = 0x00213u;
 static constexpr uint32_t kRegRbbmPerfctrCntl     = 0x00500u;
@@ -419,6 +424,7 @@ struct CpState {
     bool              turnipMode = false;
     uint32_t          turnipOutputBits = 36u;
     uint64_t          turnipTtbr0Root = 0ULL;
+    uint64_t          turnipPrrPhys = 0ULL;
     volatile uint32_t turnipPowerRefs = 0u;
     volatile bool     turnipRecoveringHw = false;
 
@@ -1262,7 +1268,8 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
     gpuWr(gpuVa, kRegUcheCacheWays, 1u << 23);
     gpuWr(gpuVa, kRegCpAhbCntl, 1u);
     gpuWr(gpuVa, kRegRbbmPerfctrCntl, 1u);
-    gpuWr(gpuVa, kRegRbbmHangIntCntl, (1u << 30) | 0xCFFFFFu);
+    // TurnipMetal 模式下由 GpuScheduler::tick() 抢占探针判定真挂起，禁用 RBBM 1.3s 硬件误杀中断
+    gpuWr(gpuVa, kRegRbbmHangIntCntl, gCp.turnipMode ? 0u : ((1u << 30) | 0xCFFFFFu));
     gpuWr(gpuVa, kRegUcheClientPf, (1u << 7) | 1u);
 
     gpuWr(gpuVa, kRegCpProtectCntl, (1u << 0) | (1u << 1) | (1u << 3));
@@ -1286,7 +1293,7 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
     gpuWr(gpuVa, kRegCpApertureHost, 0u);
     gpuWr(gpuVa, kRegUcheModeCntl, 3u << 21);
     gpuWr(gpuVa, kRegRbbmNcModeCntl, 1u);
-    gpuWr(gpuVa, kRegRbbmInt0Mask, 0x33D283C2u);
+    gpuWr(gpuVa, kRegRbbmInt0Mask, gCp.turnipMode ? kRbbmInt0MaskTurnip : kRbbmInt0MaskNative);
     gpuWr64(gpuVa, kRegCpSqeInstrBase, kIovaSqe);
 
     // Program Ring 0 (32 KiB, block=32 -> CP_RB_CNTL = (2<<8)|12 = 0x20c)
@@ -1445,7 +1452,7 @@ static bool recoverHungGpuLocked(const char *reason)
     // 7. Clear stale RBBM interrupts and restore mask
     uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
     if (stale) gpuWr(gpu, kRegRbbmIntClearCmd, stale);
-    gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
+    gpuWr(gpu, kRegRbbmInt0Mask, gCp.turnipMode ? kRbbmInt0MaskTurnip : kRbbmInt0MaskNative);
 
     if (ok) {
         // Re-initialize preemption records/SMMU info and reset scheduler (keep dead flag)
@@ -1538,7 +1545,7 @@ static bool wakeFromSlumberLocked()
     uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
     if (stale)
         gpuWr(gpu, kRegRbbmIntClearCmd, stale);
-    gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
+    gpuWr(gpu, kRegRbbmInt0Mask, gCp.turnipMode ? kRbbmInt0MaskTurnip : kRbbmInt0MaskNative);
 
     // Sync ring completion counters & dual-ring state back to curSeq without touching faults/epoch
     if (gCp.turnipMode) {
@@ -3632,6 +3639,35 @@ void x1eGpuTurnipSmmuFaultDisable()
     IOLockUnlock(gCp.ptLock);
 }
 
+IOReturn x1eGpuTurnipSetPrr(uint64_t phys)
+{
+    if (!gCp.smmu || !gCp.ptLock || !phys)
+        return kIOReturnUnsupported;
+    IOLockLock(gCp.ptLock);
+    const uint32_t lo = static_cast<uint32_t>(phys & 0xFFFFFFFFULL);
+    const uint32_t hi = static_cast<uint32_t>(phys >> 32);
+    wr32(gCp.smmu, kRegSmmuGfxPrrCfgLaddr, lo);
+    wr32(gCp.smmu, kRegSmmuGfxPrrCfgUaddr, hi);
+    const uint32_t rbLo = rd32(gCp.smmu, kRegSmmuGfxPrrCfgLaddr);
+    const uint32_t rbHi = rd32(gCp.smmu, kRegSmmuGfxPrrCfgUaddr);
+    if (rbLo != lo || rbHi != hi) {
+        IOLockUnlock(gCp.ptLock);
+        IOLog("[x1e-gpu] SMMU PRR register write mismatch: want=%#llx got=%#x:%#x -> fallback\n",
+              static_cast<unsigned long long>(phys), rbHi, rbLo);
+        return kIOReturnUnsupported;
+    }
+    const uint32_t oldActlr = rd32(gCp.smmu, gCp.cb0Off + 0x04u);
+    const uint32_t newActlr = oldActlr | kSmmuCbActlrPrrBit;
+    wr32(gCp.smmu, gCp.cb0Off + 0x04u, newActlr);
+    const uint32_t rbActlr = rd32(gCp.smmu, gCp.cb0Off + 0x04u);
+    syncCb0TlbAllLocked();
+    gCp.turnipPrrPhys = phys;
+    IOLockUnlock(gCp.ptLock);
+    IOLog("[x1e-gpu] SMMU PRR active: phys=%#llx ACTLR=%#x->%#x\n",
+          static_cast<unsigned long long>(phys), oldActlr, rbActlr);
+    return kIOReturnSuccess;
+}
+
 IOReturn x1eGpuTurnipPowerAcquire(bool *outWokeFromSlumber, uint64_t *outGpuTicks, uint64_t *outCpuAbs)
 {
     if (outWokeFromSlumber) *outWokeFromSlumber = false;
@@ -3727,6 +3763,11 @@ bool x1eGpuTurnipRecoverHw(const char *reason, uint64_t *outGpuTicks, uint64_t *
         wr32(smmu, gCp.cb0Off + 0x08u, 1u);
         wr32(smmu, gCp.cb0Off + 0x58u, curFsr);
     }
+    if (gCp.turnipPrrPhys) {
+        wr32(smmu, kRegSmmuGfxPrrCfgLaddr, static_cast<uint32_t>(gCp.turnipPrrPhys & 0xFFFFFFFFULL));
+        wr32(smmu, kRegSmmuGfxPrrCfgUaddr, static_cast<uint32_t>(gCp.turnipPrrPhys >> 32));
+        wr32(smmu, gCp.cb0Off + 0x04u, rd32(smmu, gCp.cb0Off + 0x04u) | kSmmuCbActlrPrrBit);
+    }
     syncCb0TlbAllLocked();
     if (gCp.ptLock)
         IOLockUnlock(gCp.ptLock);
@@ -3750,7 +3791,7 @@ bool x1eGpuTurnipRecoverHw(const char *reason, uint64_t *outGpuTicks, uint64_t *
         const uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
         if (stale)
             gpuWr(gpu, kRegRbbmIntClearCmd, stale);
-        gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
+        gpuWr(gpu, kRegRbbmInt0Mask, kRbbmInt0MaskTurnip);
         if (outGpuTicks) *outGpuTicks = readAlwaysOnRawLocked();
         if (outCpuAbs) *outCpuAbs = mach_absolute_time();
         if (outRing0Wptr) *outRing0Wptr = gCp.wptr[0];
@@ -3763,7 +3804,7 @@ bool x1eGpuTurnipRecoverHw(const char *reason, uint64_t *outGpuTicks, uint64_t *
         const uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
         if (stale)
             gpuWr(gpu, kRegRbbmIntClearCmd, stale);
-        gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
+        gpuWr(gpu, kRegRbbmInt0Mask, kRbbmInt0MaskTurnip);
         __atomic_add_fetch(&gCp.recoveryFailures, 1ULL, __ATOMIC_RELAXED);
         IOLog("[x1e-gpu] TurnipMetal HW recovery FAILED (reason=%s)\n",
               reason ? reason : "unknown");

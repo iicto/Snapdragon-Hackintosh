@@ -187,6 +187,7 @@ IOReturn x1eGpuTurnipTlbFlush(uint64_t iova, uint64_t bytes);
 bool     x1eGpuTurnipTlbStill();
 IOReturn x1eGpuTurnipTlbSettle();
 void     x1eGpuTurnipSmmuFaultDisable();
+IOReturn x1eGpuTurnipSetPrr(uint64_t phys);
 IOReturn x1eGpuTurnipPowerAcquire(bool *outWokeFromSlumber, uint64_t *outGpuTicks, uint64_t *outCpuAbs);
 void     x1eGpuTurnipPowerRelease();
 bool     x1eGpuTurnipPowerAwake();

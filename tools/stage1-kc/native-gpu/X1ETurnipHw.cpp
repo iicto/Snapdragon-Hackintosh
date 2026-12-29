@@ -82,10 +82,10 @@ static void walkerFault(void *)
     x1eGpuTurnipSmmuFaultDisable();
 }
 
-static IOReturn walkerDiscard(void *, uint64_t)
+static IOReturn walkerDiscard(void *, uint64_t physical)
 {
-    /* Phase 2 v1: unbound sparse writes fault cleanly per GpuSpace.cpp contract. */
-    return kIOReturnUnsupported;
+    /* 配置 GPU_SMMU PRR（0x6008/0x600C + CB0 ACTLR bit 5），硬件丢弃未映射写并返回 residency=0 */
+    return x1eGpuTurnipSetPrr(physical);
 }
 
 /* ---- GpuPower (X1EGmuPower) ---- */
