@@ -75,6 +75,9 @@ struct X1EPlatformShared {
     // Wave 3B-1: 跨 kext 多媒体共享电源引用计数聚合器（mxc.lvl / mmcx.lvl / MM1，仅尾部追加）
     volatile uint32_t mmVotesOwner;
     volatile uint32_t mmVotesWords[32];
+
+    // EC halt/restart/panic lock-free auto-fan reset (invoked strictly AFTER NVMe klog flush)
+    void (*volatile ecHaltResetFn)(void);
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
