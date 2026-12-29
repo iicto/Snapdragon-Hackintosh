@@ -1400,6 +1400,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = wave4a_parallel_compile_and_device_spi(text)
     text = wave4b_compute_wg256_and_rog_barrier(text)
     text = wave5a_volatile_coherent_skip(text)
+    text = fix_gl_mipmap_and_target_arch(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -3517,6 +3518,46 @@ def wave5a_volatile_coherent_skip(text):
                                 nm_v2_resource_mark_cpu_written(dev, info.token_id, info.token_generation,
                                                                 info.token_kind, info.token_flags);
                             }""",
+    )
+    return text
+
+
+def fix_gl_mipmap_and_target_arch(text):
+    """Fix OpenGL glGenerateMipmap CPU abort (#37) and MTLAssetUpgraderD SIGABRT (#38)."""
+    text = replace_once(
+        text,
+        """- (BOOL)canGenerateMipmapLevels {
+    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
+    return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
+            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
+            (!_desc || (!nm_v2_is_compressed_mtl_pixel_format(_desc.pixelFormat) && _desc.sampleCount <= 1)));
+}""",
+        """- (BOOL)canGenerateMipmapLevels {
+    // macOS 27.3 AppleMetalOpenGLRenderer's GLDTextureRec::generateMipmapsWithCPU()
+    // unconditionally aborts when a texture advertises CPU mipmap generation.
+    // Match Apple AGXFamilyTexture and return NO so OpenGL-on-Metal uses
+    // MTLBlitCommandEncoder -generateMipmapsForTexture: (Adreno 740 A2D blit).
+    return NO;
+}""",
+    )
+    text = replace_once(
+        text,
+        "- (uint64_t)featureProfile { return 10002; }",
+        """- (uint64_t)featureProfile { return 10002; }
+// Non-nil zero-initialized MTLTargetDeviceArchitecture prevents SIGABRT in
+// +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] (line 700)
+// during MTLAssetUpgraderD archive/dylib inspection without spoofing an Apple GPU.
+- (id)targetDeviceArchitecture {
+    static id sArch = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = objc_getClass("MTLTargetDeviceArchitecture");
+        if (cls) {
+            sArch = [[cls alloc] init];
+        }
+    });
+    return sArch;
+}""",
     )
     return text
 
