@@ -37,8 +37,15 @@ static bool track=true;
 bool x1eGpuTracksRingDeps() { return track; }
 
 Lock cpLock,statusLock;
+static inline uint32_t gpuRd(volatile uint32_t *, uint32_t) { return 0u; }
+static constexpr uint32_t kRegCpRbRptr = 0u, kRegCpRbWptr = 1u;
+static inline bool x1eTurnipIsRecovering() { return false; }
+static inline bool x1eTurnipHasActiveWork() { return false; }
 struct CP {
     bool systemSleepBlocked=false, ready=true,preemptReady=true,slumbering=false,poisoned=false;
+    bool turnipMode=false, turnipRecoveringHw=false;
+    uint32_t turnipPowerRefs=0;
+    volatile uint32_t *gpu=nullptr;
     struct { bool dead,armed; } preempt{};
     struct { uint32_t *cpu; } memptrs[2]{};
     uint32_t wptr[2]{};

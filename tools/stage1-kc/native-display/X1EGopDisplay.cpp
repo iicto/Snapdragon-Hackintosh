@@ -1185,7 +1185,7 @@ static int x1eDpuFp16HwSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     __atomic_store_n(&gX1EDpuFp16Hw, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_fp16_hw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_fp16_hw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpuFp16HwSysctl, "I",
             "X1E DPU 9.2 zero-copy FP16 (RGhA) scanout (0=CPU LUT->AR30 [default], 1=HW ABGR16F, 2=HW XBGR16F opaque)");
 static volatile int gX1EEdrGamma = x1e_fp16_csc::kDefaultGammaMode;
@@ -1202,7 +1202,7 @@ static int x1eEdrGammaSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     __atomic_store_n(&gX1EEdrGamma, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_gamma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_gamma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eEdrGammaSysctl, "I",
             "X1E EDR SwapSetDisplayEdr transfer gamma x100 (0=bypass, 100=linear, 220=gamma 2.2 [default])");
 static volatile int gX1EEdrSample = 0;
@@ -1220,7 +1220,7 @@ static int x1eEdrSampleSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     __atomic_store_n(&gX1EEdrSample, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eEdrSampleSysctl, "I",
             "X1E one-shot RGhA FP16 pixel-range sampler (write 1 to sample next HW FP16 flip)");
 static volatile int gX1EDpu10BitTest = 0;
@@ -3687,7 +3687,7 @@ static int x1ePowerProfileSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     x1eWakeCpuGovAsync();
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1ePowerProfileSysctl, "I",
                   "X1E power profile (0=auto AC/Batt, 1=perf, 2=efficiency, 3=low-power)");
 
@@ -4136,7 +4136,7 @@ static int x1eEcModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     }
     return wr.rc == 0 ? 0 : EIO;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eEcModeSysctl, "I",
             "X1E Yoga Slim 7x EC smart fan mode 0x82: 17(0x11=quiet)/19(0x13=balanced)/21(0x15=perf)");
 
@@ -6237,7 +6237,7 @@ static int x1eAudioSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eAudioSleepModeSysctl, "I",
                   "X1E M3+: Audio sleep mode (0=off, 1=park+LDO, 2=park+LDO+release 13 PRM votes)");
 
@@ -6264,7 +6264,7 @@ static int x1eDpuSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eDpuSleepModeSysctl, "I",
                   "X1E M3: DPU INTF timing engine pause in display sleep (0=safe off, 1=pause scanout)");
 
@@ -6459,7 +6459,7 @@ static int x1eDispccSleepModeSysctl(struct sysctl_oid *oidp, void *, int, struct
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dispcc_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eDispccSleepModeSysctl, "I",
                   "X1E R4.0: DISPCC sleep gate (0=off, 1=MDSS_GDSC HW_CTRL, 2=+gate MDP/AHB CBCR)");
 
@@ -6512,7 +6512,7 @@ static int x1eBoardGdscModeSysctl(struct sysctl_oid *oidp, void *, int, struct s
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_board_gdsc_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eBoardGdscModeSysctl, "I",
                   "X1E Campaign B1: GCC GDSC sleep gate (0=probe, 1=UFS+USB4, 2=+Tunnel, 3=+USB_RET)");
 
@@ -6567,7 +6567,7 @@ static int x1eEdpD3ModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysct
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_d3_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eEdpD3ModeSysctl, "I",
                   "X1E Campaign B3: eDP D3+Retrain (0=off, 1=probe, 2=sleep D3+retrain, 3=awake self-test)");
 
@@ -6773,7 +6773,7 @@ static int x1eVpuSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eVpuSleepModeSysctl, "I",
                   "X1E: VPU33 sleep power-off mode (0=off, 1=power-off GDSCs+PAS_SHUTDOWN on sleep)");
 
@@ -6799,7 +6799,7 @@ static int x1eAdspPwrLmtsModeSysctl(struct sysctl_oid *oidp, void *, int, struct
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pwr_lmts_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eAdspPwrLmtsModeSysctl, "I",
                   "X1E: ADSP power-limits Modern Standby GLINK notify (0=off, 1=on)");
 
@@ -6831,7 +6831,7 @@ static int x1eEcSleepModeSysctl(struct sysctl_oid *oidp, void *, int, struct sys
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eEcSleepModeSysctl, "I",
                   "X1E: Lenovo Yoga Slim 7x IT8987 EC reg 0x23 Modern Standby notify (0=off, 1=on)");
 
@@ -6958,7 +6958,7 @@ static int x1eAossCxsdOnlySysctl(struct sysctl_oid *oidp, void *, int, struct sy
     return x1eAossSetCxsdOnly(val != 0);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_aoss_cxsd_only,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eAossCxsdOnlySysctl, "I",
                   "X1E R2: Disable AOSS AOSD via QMP so system sleep stops at CXSD (0=AOSD allowed, 1=CXSD-only)");
 
@@ -6994,7 +6994,7 @@ static int x1eEdpPwrSleepSysctl(struct sysctl_oid *oidp, void *, int, struct sys
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_pwr_sleep,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eEdpPwrSleepSysctl, "I",
                   "X1E R3.1: Samsung OLED sleep power gate (0=off, 1=EL_ON3+GPIO70, 2=EL_ON3_only)");
 
@@ -7168,7 +7168,7 @@ static int x1eEdpPwrFlagsSysctl(struct sysctl_oid *oidp, void *, int, struct sys
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_pwr_flags,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eEdpPwrFlagsSysctl, "I",
                   "X1E R3.4: Samsung OLED cold-power fix flags (0x1=seq160ms 0x2=hpdAck 0x4=dpcd300 0x8=dpcd720En 0x10=updateSdp)");
 
@@ -7326,7 +7326,7 @@ static int x1eEdpPwrKickSysctl(struct sysctl_oid *oidp, void *, int, struct sysc
     return rc;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_pwr_kick,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eEdpPwrKickSysctl, "I",
                   "X1E R3.4: Online OLED cold-power rescue/test trigger (1..10)");
 
@@ -7375,7 +7375,7 @@ static int x1eAdspSmp2pSleepSysctl(struct sysctl_oid *oidp, void *, int, struct 
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_smp2p_sleep,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eAdspSmp2pSleepSysctl, "I",
                   "X1E R3-2: ADSP SMP2P sleepstate bit12 notify (0=off, 1=0x1000 awake / 0x0000 sleep)");
 

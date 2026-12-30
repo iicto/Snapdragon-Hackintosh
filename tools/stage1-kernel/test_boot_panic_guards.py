@@ -66,12 +66,12 @@ def test_pnnnn_repro_and_0045_fix() -> None:
 
     # Verify patch 0045 exists, is ordered after 0019 in series, and uses lck_ticket_lock_try.
     series = (ROOT / "patches/xnu-x1e/series").read_text().splitlines()
-    assert "0045-x1e-vcputc-panic-trylock.patch" in series, "0045 missing from series"
+    assert "0081-x1e-vcputc-panic-trylock.patch" in series, "0081 missing from series"
     assert series.index("0019-x1e-klog-ring-and-flush-hook.patch") < series.index(
-        "0045-x1e-vcputc-panic-trylock.patch"
-    ), "0045 must apply after 0019"
+        "0081-x1e-vcputc-panic-trylock.patch"
+    ), "0081 must apply after 0019"
 
-    p45 = (ROOT / "patches/xnu-x1e/0045-x1e-vcputc-panic-trylock.patch").read_text()
+    p45 = (ROOT / "patches/xnu-x1e/0081-x1e-vcputc-panic-trylock.patch").read_text()
     assert "poll || kernel_debugger_entry_count > 0" in p45
     assert "lck_ticket_lock_try(&vcputc_lock, &vconsole_lck_grp)" in p45
 
@@ -79,7 +79,7 @@ def test_pnnnn_repro_and_0045_fix() -> None:
 def test_0045_patch_applies_cleanly_to_vcputc_context() -> None:
     # Verify 0019 + 0045 apply with 0 fuzz together against stock xnu-12377.121.6 vcputc_options.
     p19 = (ROOT / "patches/xnu-x1e/0019-x1e-klog-ring-and-flush-hook.patch").read_text()
-    p45 = (ROOT / "patches/xnu-x1e/0045-x1e-vcputc-panic-trylock.patch").read_text()
+    p45 = (ROOT / "patches/xnu-x1e/0081-x1e-vcputc-panic-trylock.patch").read_text()
     vc19 = p19[
         p19.index("diff --git i/osfmk/console/video_console.c"):
         p19.index("diff --git i/pexpert/arm/pe_init.c")
@@ -127,7 +127,7 @@ def test_0045_patch_applies_cleanly_to_vcputc_context() -> None:
 
 def test_git_apply_ceiling_inside_enclosing_repo() -> None:
     """Verify GIT_CEILING_DIRECTORIES=$WORK prevents git apply from walking up to an enclosing .git."""
-    p45 = ROOT / "patches/xnu-x1e/0045-x1e-vcputc-panic-trylock.patch"
+    p45 = ROOT / "patches/xnu-x1e/0081-x1e-vcputc-panic-trylock.patch"
     sample = (
         "\n" * 1228
         + "void\n"

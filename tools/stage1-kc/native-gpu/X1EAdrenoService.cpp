@@ -2272,7 +2272,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_compute_boost,
                   x1eGpuOppSysctl, "I",
                   "X1E B4: compute DCVS floor OPP on compute submits (0=off, 1..effMaxOpp)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_lpm_max_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuLpmMaxOpp), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E Wave1: hard GPU OPP ceiling under Low Power Mode (default 3=550MHz, 1..effMaxOpp)");
@@ -2380,7 +2380,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_aging_us,
                   x1eGpuPreemptAgingSysctl, "I",
                   "X1E 4.52: Ring 1 anti-starvation aging threshold in us (1000..500000)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_ib1list,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPreemptIb1ListSysctl, "I",
                   "X1E A6: mid-submission IB1LIST_START/END preemption on non-desktop ring (0=off, 1=on)");
@@ -2520,7 +2520,7 @@ static int x1eGpuSlumberMsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_ms,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuSlumberMsSysctl, "I",
                   "X1E GMU Slumber idle threshold ms (0=auto profile, 100..10000)");
@@ -2540,7 +2540,7 @@ static int x1eGpuPerfLogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_perf_log,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPerfLogSysctl, "I",
                   "X1E periodic 5s GPU perf IOLog emission (0=quiet, 1=on)");
@@ -2634,7 +2634,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_stats,
                   x1eGpuSlumberStatsSysctl, "A",
                   "X1E G-2a: GMU Slumber statistics and live GX power state");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_sleep_clk,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuSleepClkGate), (0 << 16) | 1,
                   x1eGpuDcvsSysctl, "I",
                   "X1E M3: gate GPU non-retained & DDR/MEMNOC clocks in system sleep (0=off, 1=on)");
@@ -2648,7 +2648,7 @@ static int x1eGpuRsccStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_rscc_sleep,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuRsccSleep), (0 << 16) | 2,
                   x1eGpuDcvsSysctl, "I",
                   "X1E R2/R4.0: GPU RSCC/PDC sleep (0=off, 1=RSCC PDC_SLEEP, 2=+CX_GDSC HW_CTRL)");

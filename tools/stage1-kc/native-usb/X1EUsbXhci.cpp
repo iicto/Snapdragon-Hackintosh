@@ -783,7 +783,7 @@ static int x1eUsbSleepModeSysctl(struct sysctl_oid *oidp, void *, int, struct sy
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eUsbSleepModeSysctl, "I",
                   "X1E Campaign B1: DWC3 sleep gate (0=off, 1=SUSPHY+ClkGate, 2=+halt idle xHCI)");
 
@@ -823,7 +823,7 @@ static int x1eUsbIdleBackoffSysctl(struct sysctl_oid *oidp, void *, int, struct 
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_idle_backoff,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eUsbIdleBackoffSysctl, "I",
                   "X1E M2: USB xHCI adaptive poll backoff (0=1ms fixed, 1=1/4/16/50ms)");
 

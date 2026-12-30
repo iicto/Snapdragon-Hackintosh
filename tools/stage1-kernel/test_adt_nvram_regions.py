@@ -152,10 +152,10 @@ def _assert_unified_diff_hunks_exact(patch_path: Path) -> int:
 
 def test_native_0054_reload_and_nvram_guards() -> None:
     series = (REPO_ROOT / "patches/xnu-x1e/series").read_text().splitlines()
-    assert "0054-x1e-iodtnvram-controller-reload.patch" in series
+    assert "0085-x1e-iodtnvram-controller-reload.patch" in series
 
-    p0054 = REPO_ROOT / "patches/xnu-x1e/0054-x1e-iodtnvram-controller-reload.patch"
-    assert p0054.exists(), "missing 0054-x1e-iodtnvram-controller-reload.patch"
+    p0054 = REPO_ROOT / "patches/xnu-x1e/0085-x1e-iodtnvram-controller-reload.patch"
+    assert p0054.exists(), "missing 0085-x1e-iodtnvram-controller-reload.patch"
     assert _assert_unified_diff_hunks_exact(p0054) >= 2
     p0054_txt = p0054.read_text()
     assert "hydrateFromControllerLocked(" in p0054_txt

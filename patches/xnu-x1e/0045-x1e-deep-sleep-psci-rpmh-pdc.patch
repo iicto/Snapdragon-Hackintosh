@@ -63,7 +63,7 @@
 +	return x1e_cpuidle_set_level(val);
 +}
 +SYSCTL_PROC(_machdep, OID_AUTO, x1e_cpuidle_level,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_machdep_x1e_cpuidle_level, "I",
 +    "X1E80100 runtime CPUIdle level (0=WFI, 1=core ret, 2=core+cluster ret, pd=0)");
 +
@@ -82,7 +82,7 @@
 +	return x1e_sleep_set_rpmh_mask((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_rpmh_mask,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_rpmh_mask, "I",
 +    "X1E M4/R4.1: RPMh sleep TCS mask (default 0x546; 0x02=BCM,0x04=DDR0+ACV,0x08=ADSP,0x10=MMCX[danger],0x40=MM_BCM,0x80=XO[danger],0x100=CORE,0x200=ACV,0x400=MXC)");
 +
@@ -101,7 +101,7 @@
 +	return x1e_sleep_set_pdc_mode((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_pdc_mode,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_pdc_mode, "I",
 +    "X1E M5: PDC wakeup mode (0=off, 1=probe, 2=Lid PDC138/756 + 4.5s poll, 3=Lid+SPMI PDC1/513)");
 +
@@ -120,7 +120,7 @@
 +	return x1e_sleep_set_poll_ms((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_poll_ms,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_poll_ms, "I",
 +    "X1E M5: S2Idle base poll interval in ms (20..30000)");
 +
@@ -139,7 +139,7 @@
 +	return x1e_sleep_set_pd_mode((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_pd_mode,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_pd_mode, "I",
 +    "X1E Campaign-A: PSCI PowerDown mode (0=off/ret, 1=boot-core, 2=cluster, 3=system, 4=deep CPU_OFF+SYSTEM_SUSPEND)");
 +
@@ -161,7 +161,7 @@
 +	return x1e_sleep_set_pd_fb_bar((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_pd_fb_bar,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_pd_fb_bar, "I",
 +    "X1E Campaign-A: draw 6-color GOP progress bars in _x1e_psci_pd_resume (0=off, 1=on)");
 +
@@ -183,7 +183,7 @@
 +	return x1e_sleep_set_pd_pac((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_pd_pac,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_pd_pac, "I",
 +    "X1E Campaign-A: save/restore 5 PAC key pairs in _x1e_psci_pd_resume (default 0=skip matching start.s)");
 +
@@ -205,7 +205,7 @@
 +	return x1e_sleep_run_pd_test((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_pd_test,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_pd_test, "I",
 +    "X1E Campaign-A: live screen-on PowerDown self-test (1=dry, 2=1core, 3=SGI, 4=QTMR, 5=sys-susp, 6=all11, 7=boot-sw-dry)");
 +
@@ -221,7 +221,7 @@
 +	return x1e_sleep_set_pd_sys_state((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_pd_sys_state,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_pd_sys_state, "IU",
 +    "X1E Campaign-A: PSCI PowerDown system state for pd_mode=3 (default 0x4200c354, 0xffffffff=SYSTEM_SUSPEND)");
 +
@@ -237,7 +237,7 @@
 +	return x1e_sleep_set_timer_park((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_timer_park,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_timer_park, "IU",
 +    "X1E R4.0: EL1 timer park mode (0=off, 1=R2, 2=el1tmr: CNTV=0 & CNTP=far|3)");
 +
@@ -253,7 +253,7 @@
 +	return x1e_sleep_set_psci_ss3((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_psci_ss3,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_psci_ss3, "IU",
 +    "X1E R4.0: native deep SMC (0=SYSTEM_SUSPEND 0xC400000E, 1=CPU_SUSPEND 0x4200c354, 2=0x0200c354)");
 +
@@ -269,7 +269,7 @@
 +	return x1e_sleep_set_psci_state((uint32_t)val);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_psci_state,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_psci_state, "IU",
 +    "X1E M4: S2Idle PSCI CPU_SUSPEND state (pd=0 guard enforced)");
 +

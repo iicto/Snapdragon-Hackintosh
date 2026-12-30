@@ -356,8 +356,7 @@ static constexpr uint8_t  kRegSmartFanMode     = 0x82u;
 static constexpr uint8_t  kSmartFanQuiet       = 0x11u;
 static constexpr uint8_t  kSmartFanBalanced    = 0x13u;
 static constexpr uint8_t  kSmartFanPerformance = 0x15u;
-/* Linux 主线 qcom-hamoa-ec.c / Yoga Slim 7x IT8987 Modern Standby 状态命令 */
-static constexpr uint8_t  kRegModernStandby    = 0x23u;
+/* Linux 主线 qcom-hamoa-ec.c / Yoga Slim 7x IT8987 Modern Standby 状态命令 (kRegModernStandby=0x23 定义于文件头部) */
 static constexpr uint8_t  kModernStandbyExit   = 0x00u;
 static constexpr uint8_t  kModernStandbyEnter  = 0x01u;
 

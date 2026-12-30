@@ -1218,7 +1218,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_vsc_rule, CTLTYPE_STRING | CTLFLAG_RW
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_trace_data, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, traceDataSysctl, "I", "X1E Bluetooth H4 trace ACL/SCO/ISO frames");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, btSleepModeSysctl, "I", "X1E M3/R2: Bluetooth sleep quiesce mode (0=off, 1=park+mask-irq, 2=+gate-se6-clk)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_sleep_stats,
                   CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,

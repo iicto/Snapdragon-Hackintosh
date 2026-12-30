@@ -413,7 +413,7 @@ int x1eNvmeSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eNvmeSleepModeSysctl, "I",
                   "X1E M3: NVMe sleep mode (0=off, 1=flush, 2=flush+SetFeatures PS3/PS4)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_sleep_stats,
@@ -432,7 +432,7 @@ static int x1eNvmeAspmSleepSysctl(struct sysctl_oid *oidp, void *, int, struct s
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm_sleep,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eNvmeAspmSleepSysctl, "I",
                   "X1E Campaign B2: NVMe PCIe ASPM in sleep (0=probe, 1=L1, 2=L1+L1SS)");
 

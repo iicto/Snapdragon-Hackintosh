@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Host ASan+UBSan+TSan unit test for XNU kernel SSBS (0057) and BSD_DEV trim (0058):
-//   - patches/xnu-x1e/0057-x1e-kern-ssbs-and-isa-exposure.patch
+//   - patches/xnu-x1e/0083-x1e-kern-ssbs-and-isa-exposure.patch
 //     (opt-in boot-arg x1e-kern-ssbs=0|1, SCTLR_EL1.DSSBS + architectural S3_3_C4_C2_6 SSBS)
-//   - patches/xnu-x1e/0058-x1e-dev-trim-perf.patch
+//   - patches/xnu-x1e/0084-x1e-dev-trim-perf.patch
 //     (safe BSD_DEV trim preserving config_coredump for DEVELOPMENT KDP link)
 //   - tools/stage1-kernel/build-xnu-x1e.sh
 //     (BSD_DEV CONFIG_VNGUARD / PGO ABI-drift guard)
@@ -281,8 +281,8 @@ test_patch_invariants(void)
 {
     /* 1. Zero writable CTLFLAG_ANYBODY or CTLFLAG_RW across 0057 and 0058. */
     const char *patches[2] = {
-        "patches/xnu-x1e/0057-x1e-kern-ssbs-and-isa-exposure.patch",
-        "patches/xnu-x1e/0058-x1e-dev-trim-perf.patch",
+        "patches/xnu-x1e/0083-x1e-kern-ssbs-and-isa-exposure.patch",
+        "patches/xnu-x1e/0084-x1e-dev-trim-perf.patch",
     };
     for (int i = 0; i < 2; i++) {
         char *txt = read_entire_file(patches[i]);
@@ -292,7 +292,7 @@ test_patch_invariants(void)
     }
 
     /* 2. 0057 must gate on x1e-kern-ssbs, SSBS>=2, use architectural S3_3_C4_C2_6, monotonic hunks, no EOF blank. */
-    char *p57 = read_entire_file("patches/xnu-x1e/0057-x1e-kern-ssbs-and-isa-exposure.patch");
+    char *p57 = read_entire_file("patches/xnu-x1e/0083-x1e-kern-ssbs-and-isa-exposure.patch");
     const char *p57_diff = strstr(p57, "diff --git");
     assert(p57_diff != NULL);
     assert(strstr(p57_diff, "x1e-kern-ssbs") != NULL);
@@ -330,7 +330,7 @@ test_patch_invariants(void)
     free(p57);
 
     /* 3. 0058 must trim BSD_DEV safely, keep config_coredump, and leave KERNEL_DEV/BSD_RELEASE untouched. */
-    char *p58 = read_entire_file("patches/xnu-x1e/0058-x1e-dev-trim-perf.patch");
+    char *p58 = read_entire_file("patches/xnu-x1e/0084-x1e-dev-trim-perf.patch");
     assert(strstr(p58, "+#  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access rosetta config_coredump ]") != NULL);
     assert(strstr(p58, "+#  KERNEL_DEV") == NULL);
     assert(strstr(p58, "no_printf_str") != NULL); /* Only in untouched BSD_RELEASE context line */
@@ -351,8 +351,8 @@ test_patch_invariants(void)
 
     /* 4. Both patches must be listed in patches/xnu-x1e/series. */
     char *series = read_entire_file("patches/xnu-x1e/series");
-    assert(strstr(series, "0057-x1e-kern-ssbs-and-isa-exposure.patch\n") != NULL);
-    assert(strstr(series, "0058-x1e-dev-trim-perf.patch\n") != NULL);
+    assert(strstr(series, "0083-x1e-kern-ssbs-and-isa-exposure.patch\n") != NULL);
+    assert(strstr(series, "0084-x1e-dev-trim-perf.patch\n") != NULL);
     free(series);
 
     printf("[PASS] T4 0057/0058/series patch contracts (5+1 hunks, monotonic, 0 CTLFLAG_ANYBODY, config_coredump kept)\n");

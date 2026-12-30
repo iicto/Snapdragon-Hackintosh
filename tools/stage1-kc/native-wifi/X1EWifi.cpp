@@ -1567,7 +1567,7 @@ int wifiSleepModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req 
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_sleep_mode,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, wifiSleepModeSysctl, "I",
                   "X1E M1: Wi-Fi sleep mode (0=legacy, 1=radio_off+park, 2=MHI_M3+park)");
 
@@ -1582,7 +1582,7 @@ int wifiAspmSleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req 
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_aspm_sleep,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, wifiAspmSleepSysctl, "I",
                   "X1E Campaign B2: Wi-Fi PCIe4 ASPM in sleep (0=probe, 1=L1, 2=L1+L1SS)");
 
