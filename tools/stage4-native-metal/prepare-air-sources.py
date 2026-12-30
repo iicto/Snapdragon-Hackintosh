@@ -423,7 +423,7 @@ def cabi_source(text):
     if (ctx->ir3->gen >= 7) {""",
     )
     return replace_once(text, "    return sRev.c_str();", """
-    static const std::string sYogaRev = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1";
+    static const std::string sYogaRev = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math";
     return sYogaRev.c_str();""")
 
 
