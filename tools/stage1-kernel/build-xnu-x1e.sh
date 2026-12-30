@@ -58,9 +58,74 @@ export CCC_OVERRIDE_OPTIONS="+-Wno-error=missing-designated-field-initializers +
 done
 
 OBJDIR="$OBJ/${KCONF}_ARM64_BCM2837"
+
+# Guard against mixed-ABI incremental builds whenever 0043 (MACH_ASSERT / PROC_REF_DEBUG / IOASSERT)
+# or 0084 (BSD_DEV config_vnguard / pgo) toggles: purge $OBJDIR and re-seed pregenerated iig headers.
+# BEGIN_ABI_DRIFT_GUARD
+if [ "$KCONF" = "DEVELOPMENT" ] && [ -d "$OBJDIR" ]; then
+  want_mach_assert=0
+  want_proc_ref_debug=0
+  want_ioassert=0
+  want_vnguard=0
+  want_pgo=0
+  if grep -Eq '^#[[:space:]]*KERNEL_DEV[[:space:]]*=.*[[:space:]]mach_assert([[:space:]]|$)' "$T/config/MASTER.arm64.bcm2837"; then
+    want_mach_assert=1
+  fi
+  if grep -Eq '^#[[:space:]]*KERNEL_DEV[[:space:]]*=.*[[:space:]]proc_ref_debug([[:space:]]|$)' "$T/config/MASTER.arm64.bcm2837"; then
+    want_proc_ref_debug=1
+  fi
+  if grep -Eq '^CFLAGS_DEVELOPMENT[[:space:]]*\+=[[:space:]]*-DIOASSERT=1([[:space:]]|$)' "$T/iokit/conf/Makefile.template"; then
+    want_ioassert=1
+  fi
+  if grep -Eq '^#[[:space:]]*BSD_DEV[[:space:]]*=.*[[:space:]]config_vnguard([[:space:]]|$)' "$T/config/MASTER.arm64.bcm2837"; then
+    want_vnguard=1
+  fi
+  if grep -Eq '^#[[:space:]]*BSD_DEV[[:space:]]*=.*[[:space:]]pgo([[:space:]]|$)' "$T/config/MASTER.arm64.bcm2837"; then
+    want_pgo=1
+  fi
+
+  abi_drift=""
+  if [ -e "$OBJDIR/osfmk/${KCONF}/mach_assert.h" ] && ! grep -q "#define MACH_ASSERT ${want_mach_assert}$" "$OBJDIR/osfmk/${KCONF}/mach_assert.h" 2>/dev/null; then
+    abi_drift+=" mach_assert(want=${want_mach_assert})"
+  fi
+  if [ -e "$OBJDIR/bsd/${KCONF}/proc_ref_debug.h" ] && ! grep -q "#define PROC_REF_DEBUG ${want_proc_ref_debug}$" "$OBJDIR/bsd/${KCONF}/proc_ref_debug.h" 2>/dev/null; then
+    abi_drift+=" proc_ref_debug(want=${want_proc_ref_debug})"
+  fi
+  if [ -e "$OBJDIR/iokit/${KCONF}/Makefile" ] && ! grep -Eq "^CFLAGS_DEVELOPMENT[[:space:]]*\+=[[:space:]]*-DIOASSERT=${want_ioassert}([[:space:]]|$)" "$OBJDIR/iokit/${KCONF}/Makefile" 2>/dev/null; then
+    abi_drift+=" ioassert(want=${want_ioassert})"
+  fi
+  if [ -e "$OBJDIR/bsd/${KCONF}/Makefile" ]; then
+    has_vnguard=0
+    has_pgo=0
+    grep -Eq '(^|[[:space:]])-DCONFIG_VNGUARD(=1)?([[:space:]]|$)' "$OBJDIR/bsd/${KCONF}/Makefile" 2>/dev/null && has_vnguard=1
+    grep -Eq '(^|[[:space:]])-DPGO(=1)?([[:space:]]|$)' "$OBJDIR/bsd/${KCONF}/Makefile" 2>/dev/null && has_pgo=1
+    [ "$has_vnguard" != "$want_vnguard" ] && abi_drift+=" config_vnguard(want=${want_vnguard})"
+    [ "$has_pgo" != "$want_pgo" ] && abi_drift+=" pgo(want=${want_pgo})"
+  fi
+  if [ -n "$abi_drift" ]; then
+    echo "==> Detected XNU ABI option drift (${abi_drift# }); purging $OBJDIR and native kext objs for clean rebuild..."
+    rm -rf "$OBJDIR" "$WORK/native-kexts" "$WORK/native-kexts-${KCONF_LC}"
+    if [ "$WORK/platform" != "$PLAT" ]; then
+      rm -rf "$WORK/platform"
+    else
+      rm -f "$WORK/platform"/*/*.o "$WORK/platform"/*/*.a
+    fi
+    mkdir -p "$OBJDIR"
+    ( cd "$DVM/k27/iig" && find DEVELOPMENT_ARM64_BCM2837 -type f ) | while read -r f; do
+      dst_f="${f/DEVELOPMENT_ARM64_BCM2837/${KCONF}_ARM64_BCM2837}"
+      dst_f="${dst_f/\/DEVELOPMENT\//\/${KCONF}\/}"
+      mkdir -p "$OBJ/$(dirname "$dst_f")"
+      cp "$DVM/k27/iig/$f" "$OBJ/$dst_f"
+      touch -c "$OBJ/$dst_f"
+    done
+  fi
+fi
+# END_ABI_DRIFT_GUARD
+
 for o in osfmk/${KCONF}/start.o osfmk/${KCONF}/machine_routines.o pexpert/${KCONF}/pe_init.o osfmk/${KCONF}/startup.o \
   osfmk/${KCONF}/copyio.o osfmk/${KCONF}/pcb.o osfmk/${KCONF}/platform_tests.o iokit/${KCONF}/KernelConfigTables.cpo \
   osfmk/${KCONF}/prng_random.o pexpert/${KCONF}/pe_serial.o osfmk/${KCONF}/rtclock.o osfmk/${KCONF}/arm_init.o \
+  osfmk/${KCONF}/video_console.o osfmk/${KCONF}/serial_console.o \
   osfmk/${KCONF}/link_compat.o bsd/${KCONF}/vfs_conf.o bsd/${KCONF}/mockfs_vfsops.o \
   mach.${KCONF_LC}.bcm2837.unstripped.noctf mach.${KCONF_LC}.bcm2837.unstripped mach.${KCONF_LC}.bcm2837 \
   mach.${KCONF_LC}.bcm2837.link/mach.${KCONF_LC}.bcm2837.linkarguments; do

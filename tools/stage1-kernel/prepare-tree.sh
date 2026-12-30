@@ -20,16 +20,31 @@ base=$(git -C "$XNU_SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)
 rm -rf "$WORK/xnu" "$WORK/platform"
 mkdir -p "$WORK/xnu" "$WORK/platform"
 git -C "$XNU_SRC" archive HEAD | tar -x -C "$WORK/xnu"
+X1E_ENABLE_0043="${X1E_ENABLE_0043:-1}"
+applied_patches=0
 while read -r p; do
   [ -n "$p" ] || continue
+  if [ "$p" = "0043-x1e-dev-no-assertions.patch" ] && [ "$X1E_ENABLE_0043" != "1" ]; then
+    echo "  xnu  -- $p (skipped; set X1E_ENABLE_0043=1 to enable)"
+    continue
+  fi
   echo "  xnu  <- $p"
-  patch -s -p1 -d "$WORK/xnu" < "$ROOT/patches/xnu-x1e/$p"
+  if command -v git >/dev/null 2>&1 && (cd "$WORK/xnu" && GIT_CEILING_DIRECTORIES="$WORK" git apply -p1 --check "$ROOT/patches/xnu-x1e/$p" >/dev/null 2>&1); then
+    (cd "$WORK/xnu" && GIT_CEILING_DIRECTORIES="$WORK" git apply -p1 "$ROOT/patches/xnu-x1e/$p")
+  else
+    patch -s -p1 -d "$WORK/xnu" < "$ROOT/patches/xnu-x1e/$p"
+  fi
+  applied_patches=$((applied_patches + 1))
 done < "$ROOT/patches/xnu-x1e/series"
 
 cp -a "$PLAT_SRC/ArmCpu" "$PLAT_SRC/ArmDTPlatform" "$WORK/platform/"
 rm -f "$WORK/platform"/*/*.o "$WORK/platform"/*/*.a
 for p in "$ROOT"/patches/drivers/ArmCpu-*.patch "$ROOT"/patches/drivers/ArmDTPlatform-*.patch; do
   echo "  plat <- $(basename "$p")"
-  patch -s -p1 -d "$WORK/platform" < "$p"
+  if command -v git >/dev/null 2>&1 && (cd "$WORK/platform" && GIT_CEILING_DIRECTORIES="$WORK" git apply -p1 --check "$p" >/dev/null 2>&1); then
+    (cd "$WORK/platform" && GIT_CEILING_DIRECTORIES="$WORK" git apply -p1 "$p")
+  else
+    patch -s -p1 -F0 -d "$WORK/platform" < "$p"
+  fi
 done
-echo "ready: $WORK/xnu ($base + $(grep -c . "$ROOT/patches/xnu-x1e/series") patches), $WORK/platform"
+echo "ready: $WORK/xnu ($base + $applied_patches patches, 0043=${X1E_ENABLE_0043}), $WORK/platform"
