@@ -107,9 +107,9 @@ def patch_backend_xnu_adreno_lib(text: str) -> str:
         "backend-xnu-adreno new() init",
     )
 
-    # 3. Fix poll_status() so successful non-poisoned kernel GPU Hang Recovery
-    #    (`FLAG_POISONED == 0` with `recovery_epoch` advancing) never bumps
-    #    `address_space_generation` or bricks innocent clients with `StaleGeneration`,
+    # 3. Fix poll_status() / apply_polled_status() (split by w3b-lockfree-rust) so successful
+    #    non-poisoned kernel GPU Hang Recovery (`FLAG_POISONED == 0` with `recovery_epoch` advancing)
+    #    never bumps `address_space_generation` or bricks innocent clients with `StaleGeneration`,
     #    while strictly preventing allowance banking across healthy polls/submits/timeouts,
     #    phantom allowance on init_snap == None, wrap-around abuse, and stale snap_before fallback.
     old_poll = """    pub fn poll_status(&mut self) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
@@ -142,6 +142,15 @@ def patch_backend_xnu_adreno_lib(text: str) -> str:
                 self.status_epoch_valid = true;
             }
         }
+        self.apply_polled_status(st)
+    }
+
+    /// Applies a `NativeAdrenoAbiStatus` fetched outside `DeviceInner`'s mutex (`poll_status_tunnel_raw`)
+    /// so completion/wait threads never hold the device lock across an IOKit `GET_STATUS` syscall.
+    pub fn apply_polled_status(
+        &mut self,
+        st: NativeAdrenoAbiStatus,
+    ) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
         if st.faults != self.last_faults {
             let before = self.last_faults;
             self.last_faults = st.faults;
@@ -169,10 +178,6 @@ def patch_backend_xnu_adreno_lib(text: str) -> str:
     }"""
 
     new_poll = """    pub fn poll_status(&mut self) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
-        // Bounded window for the microsecond kernel split-poll race (Scenario B), where the
-        // kernel publishes `recovery_epoch++` before incrementing `gCp.faults++` under `gCp.lock`.
-        const SPLIT_RECOVERY_FAULT_WINDOW: Duration = Duration::from_millis(50);
-
         // M4.9 R2-1: Capture RO status-page snapshot BEFORE any GET_STATUS call.
         // If fault_epoch, suspends, and recovery_epoch are unchanged and page is not poisoned,
         // return in 0 traps.
@@ -198,6 +203,19 @@ def patch_backend_xnu_adreno_lib(text: str) -> str:
         let mut st = NativeAdrenoAbiStatus::default();
         self.transport
             .call_tunnel(method::GET_STATUS, &[], as_bytes_mut(&mut st))?;
+        self.apply_polled_status(st)
+    }
+
+    /// Applies a `NativeAdrenoAbiStatus` fetched outside `DeviceInner`'s mutex (`poll_status_tunnel_raw`)
+    /// so completion/wait threads never hold the device lock across an IOKit `GET_STATUS` syscall.
+    pub fn apply_polled_status(
+        &mut self,
+        st: NativeAdrenoAbiStatus,
+    ) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
+        // Bounded window for the microsecond kernel split-poll race (Scenario B), where the
+        // kernel publishes `recovery_epoch++` before incrementing `gCp.faults++` under `gCp.lock`.
+        const SPLIT_RECOVERY_FAULT_WINDOW: Duration = Duration::from_millis(50);
+
         // Only trust `snap_after` (never fall back to stale `snap_before` to prove `!poisoned`).
         let snap_after = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0));
         let now = Instant::now();

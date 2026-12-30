@@ -1396,6 +1396,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = promote_non_iosurface_xr10_550(text)
     text = approximate_bicubic_with_linear(text)
     text = single_flight_air_compile(text)
+    text = cache_failed_air_compiles(text)
     text = compact_draw_bundle_and_cached_state(text)
     text = wave4a_parallel_compile_and_device_spi(text)
     text = wave4b_compute_wg256_and_rog_barrier(text)
@@ -2976,6 +2977,70 @@ def single_flight_air_compile(text):
                         [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
                     }
                 }""",
+    )
+    return text
+
+
+def cache_failed_air_compiles(text):
+    """Remember shader keys the AIR compiler refused in this process (#147).
+
+    Keeps the branch's higher 64 Mi post-finalize compute budget (air_to_nir.hpp)
+    and integrates cleanly with single_flight_air_compile() so repeated requests
+    (e.g. Preview opening an HEIC) return immediately instead of recompiling.
+    """
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_CACHE
+static const char *nm_v2_air_cache_dir(void) {""",
+        """#if NM_V2_HAS_AIR_CACHE
+// Compile requests the compiler has refused in this process. The key covers everything the compiler sees, so asking again gives
+// the same refusal at full price: Preview asked 15 times while opening one picture. Not kept on disk: a new build may accept it.
+static std::mutex gX1eAirFailedLock;
+static std::unordered_set<std::string> &nm_v2_air_failed_keys(void) {
+    static auto *keys = new std::unordered_set<std::string>();
+    return *keys;
+}
+static bool nm_v2_air_failed_before(const NmAirCacheKey &key) {
+    std::lock_guard<std::mutex> hold(gX1eAirFailedLock);
+    return nm_v2_air_failed_keys().count(std::string(reinterpret_cast<const char *>(key.bytes), sizeof(key.bytes))) != 0u;
+}
+static void nm_v2_air_note_failure(const NmAirCacheKey &key) {
+    std::lock_guard<std::mutex> hold(gX1eAirFailedLock);
+    if (nm_v2_air_failed_keys().size() < 1024u)
+        nm_v2_air_failed_keys().emplace(reinterpret_cast<const char *>(key.bytes), sizeof(key.bytes));
+}
+#endif
+
+#if NM_V2_HAS_AIR_CACHE
+static const char *nm_v2_air_cache_dir(void) {""",
+    )
+    text = replace_once(
+        text,
+        """            if (cacheOnlyEnv && cacheOnlyEnv[0] == '1') {
+                nm_v2_oslog_err("nmv2-air-cache-only MISS fn=%s (refusing cold compile)",
+                                req.function_name ? req.function_name : "?");
+                ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+            } else {
+                struct NMV2AirInFlightEntry {""",
+        """            if (cacheOnlyEnv && cacheOnlyEnv[0] == '1') {
+                nm_v2_oslog_err("nmv2-air-cache-only MISS fn=%s (refusing cold compile)",
+                                req.function_name ? req.function_name : "?");
+                ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+            } else if (haveKey && nm_v2_air_failed_before(cacheKey)) {
+                // The same request already failed in this process and would fail the same way again.
+                ast = NM_AIR_ERR_IR3_COMPILE_FAILED;
+            } else {
+                struct NMV2AirInFlightEntry {""",
+    )
+    text = replace_once(
+        text,
+        """                    if (ast == NM_AIR_OK && haveKey) {
+                        if (airPack) {""",
+        """                    if (ast == NM_AIR_ERR_IR3_COMPILE_FAILED && haveKey) {
+                        nm_v2_air_note_failure(cacheKey);
+                    }
+                    if (ast == NM_AIR_OK && haveKey) {
+                        if (airPack) {""",
     )
     return text
 
