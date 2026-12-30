@@ -211,3 +211,17 @@ The `sysinfo.txt`, `microbench-*.txt` and drag JSON files in the output folder a
 If your change touches the GPU or display, also run `tools/stage4-native-metal/probes/pixel_regression.m`; it must pass 21/21. A PR that raises scores but breaks rendering will not be accepted.
 
 To check compute stores at different mip levels, build and run `tools/stage4-native-metal/probes/mip_writes.mm` using the command in its header. The probe rotates bindings and switches pipelines for 2, 4 and 8 textures. All 12 rows should report `bad=0`. A value from a higher mip at level 0 can indicate that stores still target the base level.
+
+If your change touches the shader compiler, also build and run `tools/stage4-native-metal/probes/short_loops.mm` (the command is in its header). It runs the same loops on the GPU and on the CPU and compares the results; it should report `0 kernels wrong`. The first three rows should take about the same time; a difference of several times means that short loops are not unrolled.
+
+The five programs below cover broken browser drawing and cache errors. The build command is at the top of each file. They compute the right answer themselves, so no reference image is needed; exit status 0 means passed.
+
+| Program (`tools/stage4-native-metal/probes/`) | What it checks | Output when it passes |
+| --- | --- | --- |
+| `gl_depth_steps.m` | OpenGL depth written and read back one step at a time | `correct 1024 of 1024` for all three formats |
+| `resource_completion.mm` | A resource the GPU still uses must not report that it is complete | `0 of 20` on every line |
+| `buffer_texture_rows.mm` | Copies between buffers and textures, including row pitches that are not a multiple of 64 bytes | `0 of N copies wrong`; the slowest copy should take a few milliseconds |
+| `random_passes.mm` | Random drawing, copies and uploads compared with a CPU model | `0 of N cases wrong` |
+| `depth_reuse.mm` | Depth that is loaded again is not affected by earlier passes | `0 cases wrong` |
+
+If your change touches how textures are made on an IOSurface, also build and run `tools/stage4-native-metal/probes/large_surface_reuse.mm` (the command is in its header). The GPU and the CPU take turns writing surfaces of up to 145 MB, with a new texture every time; it should end with `PASS`. The first row should be a few milliseconds a lap; tens of milliseconds mean that a large surface is mapped again for every texture.

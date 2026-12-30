@@ -134,8 +134,8 @@ index 3033f6c..8753b68 100644
  }
  static inline uint64_t nm_v2_volatile_idle_ttl_ns(void) {
      return nm_v2_is_window_server_proc() ? (15000ULL * 1000ULL * 1000ULL) : (2000ULL * 1000ULL * 1000ULL);
-@@ -2756,6 +2814,21 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
-     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+@@ -2771,6 +2829,21 @@ static inline uint64_t nm_v2_iosurface_root_idle_ttl_ns(NMV2IoSurfaceRoot *r) {
+     return nm_v2_iosurface_root_is_large(r) ? kNMV2IoSurfaceIdleLargeTtlNs : nm_v2_iosurface_idle_ttl_ns();
  }
  
 +static inline BOOL nm_v2_direct_write_eager_civac_enabled(void) {
