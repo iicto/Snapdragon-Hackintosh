@@ -798,13 +798,7 @@ def patch_ffi_tests(text: str) -> str:
         "native-metal-v2-ffi host-mock sync_registry_generation",
     )
     marker = "    #[test]\n    fn ffi_fence_wait_and_fault_recovery_resets_registry() {"
-    if marker not in text:
-        idx = text.rfind("\n}\n")
-        if idx == -1:
-            raise ValueError("native-metal-v2-ffi/src/lib.rs: unable to locate test module end")
-        insert_at = idx
-    else:
-        insert_at = text.index(marker)
+    wrap_mod = marker not in text
 
     ffi_test = """    #[test]
     fn x1e_ffi_batch_commit_survives_clean_gpu_hang_recovery_without_stale_generation() {
@@ -932,6 +926,14 @@ def patch_ffi_tests(text: str) -> str:
     }
 
 """
+    if wrap_mod:
+        return (
+            text
+            + "\n#[cfg(test)]\nmod x1e_gpu_hang_recovery_tests {\n    use super::*;\n\n"
+            + ffi_test
+            + "}\n"
+        )
+    insert_at = text.index(marker)
     return text[:insert_at] + ffi_test + text[insert_at:]
 
 
