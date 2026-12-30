@@ -2107,9 +2107,11 @@ public:
     void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
     {
         uint32_t orig = value;
-        uint32_t regOff = static_cast<uint32_t>((base + offset) & 0x7fffu);
-        bool isPortSc = (regOff == 0x420u || regOff == 0x430u);
-        if (regOff == 0x20u) {
+        // IOMemoryMap 仅保证 4 KiB 页对齐；原 & 0x7fffu 在非 32 KiB 对齐时漏拦 USBCMD/PORTSC
+        uint32_t regOff = static_cast<uint32_t>((base + offset) & 0xfffu);
+        bool isUsbCmd = (offset <= 0xfffu && regOff == 0x20u && (offset == 0u || offset == 0x20u));
+        bool isPortSc = (offset <= 0xfffu && (regOff == 0x420u || regOff == 0x430u));
+        if (isUsbCmd) {
             // USBCMD: clear EU3S (bit 10)
             value &= ~(1u << 10);
         } else if (isPortSc) {
@@ -2290,8 +2292,8 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                           p + 1, psc, (psc >> 1) & 1u, (psc >> 9) & 1u, (psc >> 10) & 0xfu, (psc >> 5) & 0xfu);
                 }
             }
-            // At t+60s (after devices & DriverKit drivers are up), inspect Slot1 EP0..EP5 & recent IR[1] events
-            if ((desc.busNum == 0u || desc.busNum == 2u) && tag[2] == '6') {
+            // At t+60s (after devices & DriverKit drivers are up), inspect Slot1 EP0..EP5 & recent IR[0..1] events
+            if (desc.busNum >= 1u && desc.busNum <= 3u && tag[2] == '6') {
                 IOLog("[x1e-usb]     %s PORTPMSC[1]=%#x PORTPMSC[2]=%#x\n",
                       desc.name, mmioRead32(base, capLen + 0x404u), mmioRead32(base, capLen + 0x414u));
                 if (dcbaap >= 0x880000000ULL && dcbaap < 0xA80000000ULL) {
