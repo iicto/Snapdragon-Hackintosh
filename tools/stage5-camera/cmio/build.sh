@@ -119,7 +119,7 @@ METALLIB_HELPER
 
 compile_metallib "$SRC/X1EVideoEffects.metal" "$EXT/Contents/Resources/default.metallib"
 
-CC=(/usr/bin/clang -target arm64-apple-macos15.0 -isysroot "$SDK" "${LD_FLAGS[@]}" -O2 -Wall -Wextra -Werror -fobjc-arc)
+CC=(/usr/bin/clang -target arm64-apple-macos15.0 -isysroot "$SDK" ${LD_FLAGS[@]+"${LD_FLAGS[@]}"} -O2 -Wall -Wextra -Werror -fobjc-arc)
 "${CC[@]}" -framework Foundation -framework SystemExtensions -o "$APP/Contents/MacOS/X1ECameraInstaller" "$SRC/installer.m"
 # Keep device and stream identities stable across local rebuilds.
 ids="$OUT/camera-ids.h"
@@ -145,7 +145,7 @@ TMP_CLEANUP_DIRS+=("$obj_dir")
   -cxx-isystem "$SDK/usr/include/c++/v1" -std=c++17 -O2 -Wall -Wextra -Werror -fobjc-arc \
   -I"$ROOT/tools/stage5-camera" -I"$SRC" \
   -c "$SRC/X1EVideoEffectsPipeline.mm" -o "$obj_dir/X1EVideoEffectsPipeline.o"
-/usr/bin/clang++ -target arm64-apple-macos15.0 -isysroot "$SDK" "${LD_FLAGS[@]}" -fobjc-arc \
+/usr/bin/clang++ -target arm64-apple-macos15.0 -isysroot "$SDK" ${LD_FLAGS[@]+"${LD_FLAGS[@]}"} -fobjc-arc \
   "$obj_dir/X1ECameraExtension.o" \
   "$obj_dir/X1EVideoEffectsState.o" \
   "$obj_dir/X1EVideoEffectsPipeline.o" \
@@ -250,9 +250,9 @@ if [[ "$C5_SIGN" == "1" ]]; then
   fi
 
   # Sign inside-out (never --deep, which would clobber distinct extension vs host entitlements).
-  codesign --force --sign "$SIGN_IDENTITY" "${EXTRA_CS_FLAGS[@]}" \
+  codesign --force --sign "$SIGN_IDENTITY" ${EXTRA_CS_FLAGS[@]+"${EXTRA_CS_FLAGS[@]}"} \
     --identifier "$EXT_ID" --entitlements "$OUT/c5-ext.entitlements" "$EXT"
-  codesign --force --sign "$SIGN_IDENTITY" "${EXTRA_CS_FLAGS[@]}" \
+  codesign --force --sign "$SIGN_IDENTITY" ${EXTRA_CS_FLAGS[@]+"${EXTRA_CS_FLAGS[@]}"} \
     --identifier "$APP_ID" --entitlements "$OUT/c5-host.entitlements" "$APP"
 
   verify_bundle
