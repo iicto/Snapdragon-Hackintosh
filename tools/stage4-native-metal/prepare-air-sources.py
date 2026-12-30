@@ -423,7 +423,7 @@ def cabi_source(text):
     if (ctx->ir3->gen >= 7) {""",
     )
     return replace_once(text, "    return sRev.c_str();", """
-    static const std::string sYogaRev = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math";
+    static const std::string sYogaRev = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam";
     return sYogaRev.c_str();""")
 
 
@@ -500,6 +500,185 @@ def bitcode_reader_source(text):
     return text
 
 
+def ir3_pipeline_source(text):
+    """Per-SSBO-binding read-only analysis for TPL1 isam.v caching in shared-memory shaders (#184).
+
+    Previously promote_readonly_ssbo_can_reorder() throttled ALL 32-bit read-only SSBO loads to
+    scalar (eff_max_comp=1) whenever nir->info.shared_size > 0 or shared memory intrinsics were
+    present, stripping TPL1 isam.v L1 caching from strictly read-only `device const` inputs in
+    Skia Graphite, WebGPU, and tiled SGEMM compute kernels.
+
+    Replace that blanket throttle with per-binding static write/atomic/barrier safety:
+    only keep the shared-memory throttle when X1E_DISABLE_SHARED_RO_ISAM=1 is set, when a
+    device-scope SSBO/global barrier or global/unknown-slot write exists, or when the load's
+    SSBO binding slot is non-constant or written/atomically-modified anywhere in the shader.
+    """
+    helper_anchor = "void promote_readonly_ssbo_can_reorder(nir_shader *nir, bool post_unroll = false) {"
+    helper_code = """struct X1ERoSsboBindingAnalysis {
+    uint64_t written_ssbo_slots = 0ULL;
+    bool has_any_write = false;
+    bool has_device_barrier = false;
+    bool has_global_or_unknown_store = false;
+    bool uses_shared_mem = false;
+};
+
+static inline bool x1e_disable_shared_ro_isam(const char *env) {
+    return env && env[0] == '1' && env[1] == '\\0';
+}
+
+static inline bool x1e_shared_ro_ssbo_slot_safe(const X1ERoSsboBindingAnalysis &a,
+                                                bool has_const_slot,
+                                                uint32_t slot,
+                                                bool disable_shared_ro_isam) {
+    if (disable_shared_ro_isam) return false;
+    if (a.has_device_barrier || a.has_global_or_unknown_store) return false;
+    if (!has_const_slot || slot >= 64u) return false;
+    return (a.written_ssbo_slots & (1ULL << slot)) == 0ULL;
+}
+
+"""
+    text = replace_once(text, helper_anchor, helper_code + helper_anchor)
+
+    old_promote_body = """    if (has_any_write &&
+        (!allow_disjoint_ro_isam || has_device_barrier || has_global_or_unknown_store)) {
+        return;
+    }
+
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+                // Respect the compiler's explicit LSU route and volatile accesses.
+                if (acc & (ACCESS_COHERENT | ACCESS_VOLATILE)) continue;
+                if (!(acc & ACCESS_CAN_REORDER) && ((acc & ACCESS_NON_WRITEABLE) || allow_unwritten_ro_isam)) {
+                    if (has_any_write || !(acc & ACCESS_NON_WRITEABLE)) {
+                        uint32_t slot = 0u;
+                        if (!extract_const_ssbo_slot(intr->src[0], slot) ||
+                            (written_ssbo_slots & (1ULL << slot)) != 0ULL) {
+                            continue;
+                        }
+                        uint32_t eff_max_comp = 1u;
+                        if (has_env_maxc) {
+                            eff_max_comp = max_isam_comp_env;
+                        } else if (intr->def.bit_size <= 16u) {
+                            eff_max_comp = (allow_fp16_outside_loop || block_is_inside_any_loop(block)) ? 4u : 1u;
+                        } else if (intr->def.bit_size == 32u) {
+                            if (allow_fp32_noshared && !uses_shared_mem &&
+                                fp32_vec4_ro_loads <= fp32_vec4_max_loads) {
+                                eff_max_comp = 4u;
+                            } else if (post_unroll && allow_fp32_loop_noshared && !uses_shared_mem &&
+                                       ((block_is_inside_any_loop(block) && fp32_vec4_ro_loads <= 8u) ||
+                                        (allow_fp32_small_vec4 && fp32_vec4_ro_loads <= 2u))) {
+                                eff_max_comp = 4u;
+                            } else if (allow_wg_inv_isam &&
+                                       nir->info.stage == MESA_SHADER_COMPUTE &&
+                                       shader_uses_wg_xy &&
+                                       !block_is_inside_any_loop(block)) {
+                                std::unordered_set<uint64_t> wg_vis;
+                                eff_max_comp = def_depends_on_workgroup_xy(intr->src[1].ssa, 1u, wg_vis, 0)
+                                    ? (uses_shared_mem ? 1u : fp32_max_comp_env)
+                                    : 4u;
+                            } else {
+                                eff_max_comp = uses_shared_mem ? 1u : fp32_max_comp_env;
+                            }
+                        } else {
+                            eff_max_comp = fp32_max_comp_env;
+                        }
+                        if (intr->def.num_components > eff_max_comp) {
+                            continue;
+                        }
+                    }
+                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+                }
+            }
+        }
+    }"""
+
+    new_promote_body = """    if (has_any_write &&
+        (!allow_disjoint_ro_isam || has_device_barrier || has_global_or_unknown_store)) {
+        return;
+    }
+
+    const bool disable_shared_ro_isam =
+        x1e_disable_shared_ro_isam(std::getenv("X1E_DISABLE_SHARED_RO_ISAM"));
+    const X1ERoSsboBindingAnalysis ro_analysis{
+        written_ssbo_slots,
+        has_any_write,
+        has_device_barrier,
+        has_global_or_unknown_store,
+        uses_shared_mem,
+    };
+
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+                // Respect the compiler's explicit LSU route and volatile accesses.
+                if (acc & (ACCESS_COHERENT | ACCESS_VOLATILE)) continue;
+                if (!(acc & ACCESS_CAN_REORDER) && ((acc & ACCESS_NON_WRITEABLE) || allow_unwritten_ro_isam)) {
+                    if (has_any_write || !(acc & ACCESS_NON_WRITEABLE)) {
+                        uint32_t slot = 0u;
+                        const bool has_const_slot = extract_const_ssbo_slot(intr->src[0], slot);
+                        if (!has_const_slot ||
+                            (written_ssbo_slots & (1ULL << slot)) != 0ULL) {
+                            continue;
+                        }
+                        const bool shared_mem_blocks_isam =
+                            uses_shared_mem &&
+                            !x1e_shared_ro_ssbo_slot_safe(
+                                ro_analysis, has_const_slot, slot, disable_shared_ro_isam);
+                        uint32_t eff_max_comp = 1u;
+                        if (has_env_maxc) {
+                            eff_max_comp = max_isam_comp_env;
+                        } else if (intr->def.bit_size <= 16u) {
+                            eff_max_comp = (allow_fp16_outside_loop || block_is_inside_any_loop(block)) ? 4u : 1u;
+                        } else if (intr->def.bit_size == 32u) {
+                            if (allow_fp32_noshared && !shared_mem_blocks_isam &&
+                                fp32_vec4_ro_loads <= fp32_vec4_max_loads) {
+                                eff_max_comp = 4u;
+                            } else if (post_unroll && allow_fp32_loop_noshared && !shared_mem_blocks_isam &&
+                                       ((block_is_inside_any_loop(block) && fp32_vec4_ro_loads <= 8u) ||
+                                        (allow_fp32_small_vec4 && fp32_vec4_ro_loads <= 2u))) {
+                                eff_max_comp = 4u;
+                            } else if (allow_wg_inv_isam &&
+                                       nir->info.stage == MESA_SHADER_COMPUTE &&
+                                       shader_uses_wg_xy &&
+                                       !block_is_inside_any_loop(block)) {
+                                std::unordered_set<uint64_t> wg_vis;
+                                eff_max_comp = def_depends_on_workgroup_xy(intr->src[1].ssa, 1u, wg_vis, 0)
+                                    ? (shared_mem_blocks_isam ? 1u : fp32_max_comp_env)
+                                    : 4u;
+                            } else {
+                                eff_max_comp = shared_mem_blocks_isam ? 1u : fp32_max_comp_env;
+                            }
+                        } else {
+                            eff_max_comp = fp32_max_comp_env;
+                        }
+                        if (intr->def.num_components > eff_max_comp) {
+                            continue;
+                        }
+                    }
+                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+                }
+            }
+        }
+    }"""
+
+    text = replace_once(text, old_promote_body, new_promote_body)
+    # Both FTZ passes widen the runtime divisor. Preserve the local explicit opt-out.
+    return replace_once(text, "            promote_fp16_subnormal_chains(s);", '''
+            // Both FTZ passes widen the runtime divisor. Preserve the local explicit opt-out.
+            const char *opt_out = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+            if (!opt_out || !opt_out[0] || opt_out[0] == '0')
+                promote_fp16_subnormal_chains(s);''')
+
+
 def prepare(source, output):
     if source.resolve() == output.resolve():
         raise ValueError("请使用独立输出目录")
@@ -514,12 +693,7 @@ def prepare(source, output):
             text = replace_once(text, '#include "air_to_nir/mtlb_parser.hpp"',
                                 '#include "air_to_nir/mtlb_parser.hpp"\n#include "X1EAirDigest.hpp"')
         (output / name).write_text(text)
-    pipeline = (source / "ir3_pipeline.cpp").read_text()
-    pipeline = replace_once(pipeline, "            promote_fp16_subnormal_chains(s);", '''
-            // Both FTZ passes widen the runtime divisor. Preserve the local explicit opt-out.
-            const char *opt_out = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
-            if (!opt_out || !opt_out[0] || opt_out[0] == '0')
-                promote_fp16_subnormal_chains(s);''')
+    pipeline = ir3_pipeline_source((source / "ir3_pipeline.cpp").read_text())
     (output / "ir3_pipeline.cpp").write_text(pipeline)
     header_in = source.parent / "include" / "air_to_nir" / "air_cache_cabi.h"
     if header_in.is_file():
