@@ -275,14 +275,12 @@ private:
     uint32_t sleep_ps_enlat_us_ = 0;
     uint32_t sleep_ps_exlat_us_ = 0;
     uint16_t sleep_ps_mw_ = 0;
-    volatile uint32_t suspended_ = 0;
     volatile uint64_t sleep_ok_ = 0;
     volatile uint64_t wake_ok_ = 0;
     volatile uint64_t sleep_fail_ = 0;
     volatile uint64_t last_sleep_ms_ = 0;
     volatile uint64_t last_wake_ms_ = 0;
     int set_power_state_locked(uint8_t ps);
-    X1EPlatformShared *shared_ = nullptr;
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
     friend int x1eNvmeSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
