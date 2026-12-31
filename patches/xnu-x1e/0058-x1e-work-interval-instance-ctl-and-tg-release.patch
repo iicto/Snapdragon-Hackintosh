@@ -203,10 +203,13 @@ index d91869d..a098cf2 100644
  	kfree_type(struct work_interval, work_interval);
  }
  
-@@ -1088,6 +1093,37 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+@@ -1088,6 +1093,48 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
  	return KERN_SUCCESS;
  }
  
++/* Instance IDs only tell instances apart; 0 is reserved (none). */
++static _Atomic uint64_t work_interval_next_instance_id = 1;
++
 +kern_return_t
 +kern_work_interval_instance_ctl(thread_t thread, uint32_t operation,
 +    struct kern_work_interval_instance_args *kwii_args)
@@ -228,12 +231,20 @@ index d91869d..a098cf2 100644
 +		return KERN_INVALID_ARGUMENT;
 +	}
 +
-+	/* The performance controller assigns the instance ID; none leaves it 0. */
++	/* The performance controller assigns the instance ID; fallback skips 0 on 64-bit wrap. */
 +	if (operation == WORK_INTERVAL_OPERATION_START) {
 +		kwii_args->instance_id = 0;
 +	}
 +
 +	machine_work_interval_ctl(thread, operation, kwii_args);
++
++	if (operation == WORK_INTERVAL_OPERATION_START && kwii_args->instance_id == 0) {
++		uint64_t instance_id;
++		do {
++			instance_id = os_atomic_inc_orig(&work_interval_next_instance_id, relaxed);
++		} while (__builtin_expect(instance_id == 0, 0));
++		kwii_args->instance_id = instance_id;
++	}
 +
 +	return KERN_SUCCESS;
 +}

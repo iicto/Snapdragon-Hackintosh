@@ -186,6 +186,54 @@ static inline uint32_t dcvsSleepMs(bool systemSleeping,
     return 10u;
 }
 
+// Adaptive Slumber hysteresis & short-sleep backoff:
+// Waking Adreno X1-85 GX from Slumber runs CM3 warm boot + ME_INIT + preempt prime (~5-7 ms).
+// When periodic light activity wakes GX after a short nap (< kShortSleepMs), exponentially widen
+// the idle-entry threshold (1x -> 2x -> 4x -> 8x, capped at kMaxBackoffThresholdMs) so GX stops
+// thrashing. Sustained deep naps (>= kGoodSleepMs) step the threshold back down cleanly.
+struct SlumberHysteresis {
+    static constexpr uint64_t kShortSleepMs          = 250u;
+    static constexpr uint64_t kGoodSleepMs           = 1500u;
+    static constexpr uint32_t kMaxBackoffShift       = 3u;
+    static constexpr uint32_t kMaxBackoffThresholdMs = 4000u;
+
+    uint32_t backoffShift = 0u;
+    uint32_t shortSleeps  = 0u;
+    uint64_t lastSleepMs  = 0ULL;
+
+    void reset()
+    {
+        backoffShift = 0u;
+        shortSleeps = 0u;
+        lastSleepMs = 0ULL;
+    }
+
+    uint32_t effectiveThresholdMs(uint32_t baseThresholdMs) const
+    {
+        const uint32_t base = sanitizeIdleThresholdMs(baseThresholdMs);
+        const uint64_t scaled = static_cast<uint64_t>(base) << backoffShift;
+        if (scaled > kMaxBackoffThresholdMs)
+            return kMaxBackoffThresholdMs;
+        return static_cast<uint32_t>(scaled);
+    }
+
+    // Returns true if the wake qualified as a short-sleep thrash event.
+    bool recordWake(uint64_t sleepDurationMs)
+    {
+        lastSleepMs = sleepDurationMs;
+        if (sleepDurationMs < kShortSleepMs) {
+            shortSleeps++;
+            if (backoffShift < kMaxBackoffShift)
+                backoffShift++;
+            return true;
+        }
+        if (sleepDurationMs >= kGoodSleepMs && backoffShift > 0u) {
+            backoffShift--;
+        }
+        return false;
+    }
+};
+
 } // namespace x1e_slumber
 
 #endif // X1E_GPU_SLUMBER_POLICY_H

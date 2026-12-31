@@ -3400,6 +3400,9 @@ static x1e_cputopo::Topology x1eDetectedTopology()
     return x1e_cputopo::defaultTopology();
 }
 
+static void x1eMemlatAutoTick(uint64_t nowNs, bool uiActive, bool inputBoost,
+                               bool animBoost, uint32_t peakMaxU, uint32_t totalBusyPct);
+
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
@@ -3583,6 +3586,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     }
                 }
             }
+            x1eMemlatAutoTick(sampleNowNs, uiActive, inputBoost, animBoost, peakMaxU, totalBusyPct);
         } else if (sample.ok) {
             gX1EPerCpuInit = true;
         }
@@ -3876,6 +3880,29 @@ static int x1eMemlatApplyFloorsLocked(uint32_t ddrKhz, uint32_t llccKhz,
         else if (rc == 0) rc = r;
     }
     return rc;
+}
+
+static void x1eMemlatAutoTick(uint64_t nowNs, bool uiActive, bool inputBoost,
+                              bool animBoost, uint32_t peakMaxU, uint32_t totalBusyPct)
+{
+    if (__atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE) == 0)
+        return;
+    if (!gX1ECpuFreqLock || !IOLockTryLock(gX1ECpuFreqLock))
+        return;
+    if (gX1EMemlatFloorAuto && gX1EMemlatState.running && gX1EMemlatState.configured &&
+        (gX1EMemlatFloorRetryNs == 0ULL || nowNs >= gX1EMemlatFloorRetryNs)) {
+        const auto dec = gX1EMemlatFloor.step(nowNs, true, gX1EMemlatUserDdrFloorKhz,
+                                              uiActive, inputBoost, animBoost,
+                                              peakMaxU, totalBusyPct);
+        if (dec.needUpdate) {
+            if (x1eMemlatApplyFloorsLocked(dec.ddrMinKhz, dec.llccMinKhz, dec.qosMinLevel, false) != 0) {
+                gX1EMemlatFloorRetryNs = nowNs + 1000000000ULL;
+            } else {
+                gX1EMemlatFloorRetryNs = 0ULL;
+            }
+        }
+    }
+    IOLockUnlock(gX1ECpuFreqLock);
 }
 
 static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)

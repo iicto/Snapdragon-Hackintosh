@@ -9,6 +9,7 @@
 #include "X1EAdrenoGmu.h"
 #include "X1EAdrenoPreempt.h"
 #include "X1ETurnipHw.h"
+#include "X1EGpuDeferredRelease.h"
 #include "NativeAdrenoABI.h"
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
@@ -455,13 +456,19 @@ private:
     int32_t  fPriorityFg = -1;
     int32_t  fPriorityBg = -1;
     bool     fIsWindowServer = false;
-    // The default lock of IOUserClient is off (see start). fGate keeps the part of it that is needed: every call that
-    // touches client state holds it shared, clientClose() holds it exclusively. Fence waits must not hold it.
+    // PR #219 (hardened): IOUserClient default locking is disabled in start() so WaitFence
+    // never blocks IOConnectMapMemory / externalMethod. fGate serializes client teardown
+    // (exclusive in beginClosing) against all client-state methods AND clientMemoryForType
+    // (shared); WaitFence and pre-submit waitFence never hold fGate.
     IORWLock *fGate = nullptr;
-    bool     fClosing = false;
-    uint64_t fLastFence[2] = {}; // newest fence of this client per ring, 0 = none
-    void noteFence(uint32_t ring, uint64_t fence);
-    void drainFences();
+    bool      fClosing = false;
+    x1e_gpu::ClientFenceTracker    fFenceTracker{};
+    x1e_gpu::ClientCloseDrainState fCloseDrain{};
+    x1e_gpu::ClientCloseDrainState fBosCleaned{};
+    void beginClosing();
+    void drainFencesOnce();
+    void cleanupAllBosOnce();
+    void releaseVaSlice();
     void publishVa(bool force);
     void dumpVaLocked(const char *why);
     void accountUnmapLocked(ClientBo *bo);
@@ -479,7 +486,7 @@ private:
     void detachBoSlotLocked(ClientBo *bo, DetachedBo &out);
     void cleanupAllBos();
     IOReturn dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
-    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
+    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args, X1ER1Pace *outPace);
 };
 
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService)
@@ -533,12 +540,14 @@ void NativeAdrenoGpuPublished::releaseRawState()
 
 void NativeAdrenoGpuPublished::stop(IOService *provider)
 {
+    x1eGpuShutdownReleaseQueue();
     releaseRawState();
     IOService::stop(provider);
 }
 
 void NativeAdrenoGpuPublished::free()
 {
+    x1eGpuShutdownReleaseQueue();
     releaseRawState();
     IOService::free();
 }
@@ -546,6 +555,7 @@ void NativeAdrenoGpuPublished::free()
 void NativeAdrenoUserClient::free()
 {
     if (fMemLock) unregisterIdleClient();
+    releaseClientStorage();
     if (fRaw) {
         fRaw->release();
         fRaw = nullptr;
@@ -804,29 +814,58 @@ void NativeAdrenoUserClient::sweepAllIdleClients(bool forceAll)
     IOLockUnlock(sClientsLock);
 }
 
-void NativeAdrenoUserClient::noteFence(uint32_t ring, uint64_t fence)
+void NativeAdrenoUserClient::beginClosing()
 {
-    uint64_t *slot = &fLastFence[ring ? 1 : 0];
-    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    while ((!cur || static_cast<int32_t>(static_cast<uint32_t>(fence) - static_cast<uint32_t>(cur)) > 0) &&
-           !__atomic_compare_exchange_n(slot, &cur, fence, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
+    if (!fGate)
+        return;
+    IORWLockWrite(fGate);
+    fClosing = true;
+    IORWLockUnlock(fGate);
 }
 
-// Waits until the GPU has finished everything this client submitted, so that its memory can go. fClosing is set, no new
-// submission can arrive. The slices stay below the 500 ms at which a wait resets the GPU; only the last one may do that.
-void NativeAdrenoUserClient::drainFences()
+// Waits once per client across both rings until all GPU work submitted by this client has retired
+// before unmapping BOs or recycling the VA slice. Skips immediately when the GPU is slumbering,
+// sleeping, or poisoned so client teardown never hangs or touches power-gated MMIO.
+void NativeAdrenoUserClient::drainFencesOnce()
 {
-    for (uint32_t ring = 0; ring < 2u; ++ring) {
-        const uint64_t fence = __atomic_load_n(&fLastFence[ring], __ATOMIC_RELAXED);
-        if (!fence) continue;
-        IOReturn ret = kIOReturnTimeout;
-        for (uint32_t slice = 0; slice < 8u && ret == kIOReturnTimeout; ++slice)
-            ret = x1eGpuWaitFence(fence, (slice == 7u) ? 600000000ULL : 400000000ULL);
-        if (ret != kIOReturnSuccess)
-            IOLog("[x1e-gpu] client %llu closed with work in flight: ring=%u fence=%llu ret=%#x\n",
-                  static_cast<unsigned long long>(fClientId), ring, static_cast<unsigned long long>(fence), ret);
-    }
+    if (!fLock)
+        return;
+    fCloseDrain.runOnce(
+        [&]() { IOLockLock(fLock); },
+        [&]() { IOLockUnlock(fLock); },
+        [&](void *ev) { IOLockSleep(fLock, ev, THREAD_UNINT); },
+        [&](void *ev) { IOLockWakeup(fLock, ev, false); },
+        [&]() {
+            for (uint32_t ring = 0u; ring < 2u; ++ring) {
+                const uint64_t fence = fFenceTracker.fenceToDrainOnRing(
+                    ring, x1eGpuShouldDrainOnClientClose(), false, false, false);
+                if (!fence)
+                    continue;
+                IOReturn ret = kIOReturnTimeout;
+                for (uint32_t slice = 0u; slice < 8u && ret == kIOReturnTimeout; ++slice) {
+                    if (!x1eGpuShouldDrainOnClientClose())
+                        break;
+                    ret = x1eGpuWaitFence(fence, (slice == 7u) ? 600000000ULL : 400000000ULL);
+                }
+                if (ret != kIOReturnSuccess && x1eGpuShouldDrainOnClientClose()) {
+                    IOLog("[x1e-gpu] client %llu closed with work in flight: ring=%u fence=%llu ret=%#x\n",
+                          static_cast<unsigned long long>(fClientId), ring,
+                          static_cast<unsigned long long>(fence), ret);
+                }
+            }
+        });
+}
+
+void NativeAdrenoUserClient::releaseVaSlice()
+{
+    if (!gSliceLock)
+        return;
+    IOLockLock(gSliceLock);
+    const uint32_t idx = fSliceIdx;
+    fSliceIdx = 0u;
+    if (idx)
+        gSliceBitmap &= ~(1ULL << (idx - 1u));
+    IOLockUnlock(gSliceLock);
 }
 
 void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
@@ -1196,7 +1235,7 @@ void NativeAdrenoUserClient::cleanupAllBos()
     if (!fLock || !fBos) return;
     const uint64_t cid = fClientId;
     for (;;) {
-        DetachedBo batch[16];
+        DetachedBo batch[8];
         uint32_t n = 0u;
         bool hasPinned = false;
         if (fMemLock) IOLockLock(fMemLock);
@@ -1208,10 +1247,10 @@ void NativeAdrenoUserClient::cleanupAllBos()
                 hasPinned = true;
                 continue;
             }
-            if (n < 16u) {
+            if (n < 8u) {
                 detachBoSlotLocked(&fBos[i], batch[n++]);
             }
-            if (n == 16u)
+            if (n == 8u)
                 break;
         }
         IOLockUnlock(fLock);
@@ -1224,27 +1263,38 @@ void NativeAdrenoUserClient::cleanupAllBos()
             IOSleep(1);
         }
     }
-    x1eGpuFlushPendingTlb();
+    x1eGpuFlushPendingTlb(true);
     unbindScanoutUbwcByClient(cid);
+}
+
+void NativeAdrenoUserClient::cleanupAllBosOnce()
+{
+    if (!fLock || !fBos)
+        return;
+    fBosCleaned.runOnce(
+        [&]() { IOLockLock(fLock); },
+        [&]() { IOLockUnlock(fLock); },
+        [&](void *ev) { IOLockSleep(fLock, ev, THREAD_UNINT); },
+        [&](void *ev) { IOLockWakeup(fLock, ev, false); },
+        [&]() { cleanupAllBos(); });
 }
 
 void NativeAdrenoUserClient::stop(IOService *provider)
 {
+    beginClosing();
     if (fMemLock) unregisterIdleClient();
-    cleanupAllBos();
-    releaseClientStorage();
+    drainFencesOnce();
+    cleanupAllBosOnce();
+    releaseVaSlice();
+    // Keep fBos/fHandleIndex/fLock/fMemLock/fGate allocated until free() so a concurrent
+    // clientClose() or stop() never triggers a use-after-free.
     IOUserClient::stop(provider);
 }
 
-// Also used on init/attach/start failure, before publication to userspace.
+// Called from free() and on init/attach/start failure before publication to userspace.
 void NativeAdrenoUserClient::releaseClientStorage()
 {
-    if (fSliceIdx && gSliceLock) {
-        IOLockLock(gSliceLock);
-        gSliceBitmap &= ~(1ULL << (fSliceIdx - 1u));
-        IOLockUnlock(gSliceLock);
-        fSliceIdx = 0;
-    }
+    releaseVaSlice();
     if (fBos) {
         IOFree(fBos, sizeof(ClientBo) * kMaxClientBos);
         fBos = nullptr;
@@ -1265,15 +1315,10 @@ void NativeAdrenoUserClient::releaseClientStorage()
 
 IOReturn NativeAdrenoUserClient::clientClose()
 {
-    if (fGate) {
-        IORWLockWrite(fGate);
-        fClosing = true;
-        IORWLockUnlock(fGate);
-    }
+    beginClosing();
     if (fMemLock) unregisterIdleClient();
-    if (fGate)
-        drainFences();
-    cleanupAllBos();
+    drainFencesOnce();
+    cleanupAllBosOnce();
     terminate();
     return kIOReturnSuccess;
 }
@@ -1298,7 +1343,7 @@ ClientBo *NativeAdrenoUserClient::findBoByTokenLocked(uint32_t token)
 {
     if (!token) return nullptr;
     for (uint32_t i = 0; i < kMaxClientBos; i++) {
-        if (fBos[i].inUse && fBos[i].cpuToken == token)
+        if (fBos[i].inUse && !fBos[i].pendingFree && fBos[i].cpuToken == token)
             return &fBos[i];
     }
     return nullptr;
@@ -1309,10 +1354,20 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
 {
     if (!options || !memory) return kIOReturnBadArgument;
     *memory = nullptr;
+    if (!fGate) return kIOReturnNotOpen;
+
+    // Shared fGate read lock: runs concurrently with externalMethod and never waits on WaitFence,
+    // while serializing cleanly against clientClose()/stop() setting fClosing under write lock.
+    IORWLockRead(fGate);
+    if (fClosing) {
+        IORWLockUnlock(fGate);
+        return kIOReturnNotOpen;
+    }
 
     // M4.9 R2-1: RO 'STAT' shared status page (0x53544154)
     if (type == NativeAdrenoStatusPageMemoryType) {
         IOMemoryDescriptor *statMd = x1eGpuGetStatusPageMd();
+        IORWLockUnlock(fGate);
         if (!statMd) return kIOReturnNotReady;
         statMd->retain();
         *memory = statMd;
@@ -1324,6 +1379,10 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
     if (!fGate) return kIOReturnNotReady;
     IORWLockRead(fGate);
     if (fClosing) {
+        IORWLockUnlock(fGate);
+        return kIOReturnNotOpen;
+    }
+    if (!fLock || !fBos) {
         IORWLockUnlock(fGate);
         return kIOReturnNotOpen;
     }
@@ -1371,16 +1430,23 @@ IOReturn NativeAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMet
 
 IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
 {
-    // A fence wait uses no client state and may sleep for a whole GPU frame.
+    // A fence wait touches no mutable client state and may sleep for a full GPU frame.
     if (selector == NativeAdrenoMethodWaitFence)
-        return runAbiMethod(selector, args);
+        return runAbiMethod(selector, args, nullptr);
+    if (!fGate)
+        return kIOReturnNotOpen;
+    X1ER1Pace pace{};
     IORWLockRead(fGate);
-    const IOReturn ret = fClosing ? kIOReturnNotOpen : runAbiMethod(selector, args);
+    const IOReturn ret = fClosing ? kIOReturnNotOpen : runAbiMethod(selector, args, &pace);
     IORWLockUnlock(fGate);
+    // Run optional R1 pacing outside fGate so closing clients or writers are never delayed.
+    if (ret == kIOReturnSuccess && pace.limit)
+        x1eGpuPaceR1(pace);
     return ret;
 }
 
-IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
+IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args,
+                                              X1ER1Pace *outPace)
 {
     switch (selector) {
     case NativeAdrenoMethodQuery: {
@@ -1915,8 +1981,15 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         if (!bufferCount || bufferCount > NativeAdrenoAbiMaxBuffers)
             return kIOReturnBadArgument;
         if (waitFence) {
+            // Release fGate read lock across potentially long GPU fence waits so clientClose()
+            // never blocks waiting for a pre-submit fence wait, then re-check fClosing.
+            IORWLockUnlock(fGate);
             IOReturn wr = x1eGpuWaitFence(waitFence, waitTimeoutNs);
-            if (wr != kIOReturnSuccess) return wr;
+            IORWLockRead(fGate);
+            if (wr != kIOReturnSuccess)
+                return wr;
+            if (fClosing)
+                return kIOReturnNotOpen;
         }
         x1e_raw::ScratchLease scratch(fRaw);
         if (!scratch.data) {
@@ -2047,7 +2120,8 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
                                      &ringIdx, writePas, writeCount, writesComplete,
                                      batch.count ? &batch : nullptr,
                                      fIsWindowServer ? nullptr : &pace);
-        if (ret == kIOReturnSuccess) noteFence(ringIdx, fence);
+        if (ret == kIOReturnSuccess)
+            fFenceTracker.recordSubmitOnRing(ringIdx, fence);
         releasePins();
         if (reclaimableImports) finishSubmit(ret == kIOReturnSuccess);
         if (ret == kIOReturnSuccess) {
@@ -2057,8 +2131,9 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             out->fence = fence;
             args->structureOutputSize = sizeof(*out);
             __atomic_fetch_add(&gPerfSubmits, 1, __ATOMIC_RELAXED);
-            // Accepted and published. Pacing cannot alter success or the fence.
-            if (pace.limit) x1eGpuPaceR1(pace);
+            // Accepted and published. Pacing runs outside fGate in dispatchAbiMethod().
+            if (outPace && pace.limit)
+                *outPace = pace;
         }
         return ret;
     }

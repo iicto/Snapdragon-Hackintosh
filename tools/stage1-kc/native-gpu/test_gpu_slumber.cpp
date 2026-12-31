@@ -180,6 +180,49 @@ int main()
         assert(dcvsSleepMs(false, false, 500ULL, false, true) == 50u);
     }
 
+    // 9. Adaptive Slumber hysteresis widens threshold on short naps and recovers on sustained naps.
+    {
+        SlumberHysteresis h{};
+        assert(h.effectiveThresholdMs(500u) == 500u);
+        assert(h.shortSleeps == 0u);
+
+        assert(h.recordWake(28u) == true);
+        assert(h.effectiveThresholdMs(500u) == 1000u);
+        assert(h.recordWake(120u) == true);
+        assert(h.effectiveThresholdMs(500u) == 2000u);
+        assert(h.recordWake(249u) == true);
+        assert(h.effectiveThresholdMs(500u) == 4000u);
+        // Capped at shift=3 / 4000 ms even under continued thrashing.
+        assert(h.recordWake(10u) == true);
+        assert(h.effectiveThresholdMs(500u) == 4000u);
+        assert(h.shortSleeps == 4u);
+
+        // Battery base (200 ms) also obeys cap cleanly.
+        assert(h.effectiveThresholdMs(200u) == 1600u);
+        assert(h.effectiveThresholdMs(10000u) == SlumberHysteresis::kMaxBackoffThresholdMs);
+
+        // Mid-length nap (250..1499 ms) holds current backoff without escalating.
+        assert(h.recordWake(600u) == false);
+        assert(h.effectiveThresholdMs(500u) == 4000u);
+
+        // Sustained naps (>= 1500 ms) step backoff back down cleanly.
+        assert(h.recordWake(1500u) == false);
+        assert(h.effectiveThresholdMs(500u) == 2000u);
+        assert(h.recordWake(3000u) == false);
+        assert(h.effectiveThresholdMs(500u) == 1000u);
+        assert(h.recordWake(5000u) == false);
+        assert(h.effectiveThresholdMs(500u) == 500u);
+        assert(h.recordWake(5000u) == false);
+        assert(h.effectiveThresholdMs(500u) == 500u);
+
+        // Reset clears backoff state.
+        h.recordWake(50u);
+        h.reset();
+        assert(h.effectiveThresholdMs(500u) == 500u);
+        assert(h.shortSleeps == 0u);
+        assert(h.lastSleepMs == 0u);
+    }
+
     std::printf("test_gpu_slumber: ALL PASSED\n");
     return 0;
 }

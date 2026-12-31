@@ -1346,6 +1346,10 @@ static void gpuDcvsThread(void *, wait_result_t)
 
     x1e_dcvs::X1EDcvsState dcvsState = {};
     x1e_dcvs::X1EVideoCadenceTracker videoCadence = {};
+    x1e_slumber::SlumberHysteresis slumberHyst = {};
+    X1EGpuSlumberStats initSlumStats = {};
+    x1eGpuGetSlumberStats(&initSlumStats);
+    uint64_t lastObservedWakes = initSlumStats.wakes;
     dcvsState.curOpp = cur;
     dcvsState.idleSinceNs = startNs;
     uint32_t nextSleepMs = 10u;
@@ -1467,8 +1471,13 @@ static void gpuDcvsThread(void *, wait_result_t)
         }
         const bool animActive = (knobs.animFloorOpp > 0u && swapAnimStreak >= 3u &&
                                  (!shared || __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u));
-        if ((inputActive || animActive) && ddrFloor != 0)
+        // Separate GPU-owned DDR demand from CPU/VPU/CDSP DDR hints so non-GPU activity
+        // never blocks GX Slumber or wakes a power-collapsed GPU just to vote DDR bandwidth.
+        uint32_t gpuDdrFloorIdx = 0u;
+        if ((inputActive || animActive) && ddrFloor != 0) {
             minBwIdx = 8u;
+            gpuDdrFloorIdx = 8u;
+        }
         const bool mediaOrNpuActive = shared &&
             (__atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
              __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u);
@@ -1483,6 +1492,17 @@ static void gpuDcvsThread(void *, wait_result_t)
                 minBwIdx = 8u;
         }
 
+        // Observe all Slumber wakes (including direct wakes from CP submit paths) so adaptive
+        // hysteresis widens the idle-entry threshold after short naps (< 250 ms).
+        X1EGpuSlumberStats curSlumStats = {};
+        x1eGpuGetSlumberStats(&curSlumStats);
+        if (curSlumStats.wakes != lastObservedWakes) {
+            lastObservedWakes = curSlumStats.wakes;
+            slumberHyst.recordWake(curSlumStats.lastSleepMs);
+            if (!isSlumbering)
+                dcvsState.idleSinceNs = nowNs;
+        }
+
         const bool ringBusy = x1eGpuRingBusy();
         const uint64_t lastIdleBaseNs = (lastSubmitNs > dcvsState.idleSinceNs) ? lastSubmitNs : dcvsState.idleSinceNs;
         const uint64_t idleDurationMs = (nowNs >= lastIdleBaseNs) ? ((nowNs - lastIdleBaseNs) / 1000000ULL) : 0ULL;
@@ -1491,7 +1511,7 @@ static void gpuDcvsThread(void *, wait_result_t)
 
         x1e_slumber::X1EGpuSlumberConfig sCfg = {
             (slumberMode > 0) ? 1u : 0u,
-            x1e_slumber::sanitizeIdleThresholdMs(slumberMs)
+            slumberHyst.effectiveThresholdMs(slumberMs)
         };
         x1e_slumber::X1EGpuSlumberInput sIn = {
             slumberMode > 0,
@@ -1504,7 +1524,7 @@ static void gpuDcvsThread(void *, wait_result_t)
             swapDelta > 0ULL,
             (cBoost > 0 && computeDelta > 0ULL),
             (rtLock > 0) ? rtLock : -1,
-            minBwIdx,
+            gpuDdrFloorIdx,
             idleDurationMs,
             slumberFails
         };
@@ -1517,6 +1537,12 @@ static void gpuDcvsThread(void *, wait_result_t)
             if (sAct == x1e_slumber::X1EGpuSlumberAction::kWake) {
                 if (x1eGpuWakeFromSlumber()) {
                     slumberFails = 0;
+                    X1EGpuSlumberStats wakeStats = {};
+                    x1eGpuGetSlumberStats(&wakeStats);
+                    if (wakeStats.wakes != lastObservedWakes) {
+                        lastObservedWakes = wakeStats.wakes;
+                        slumberHyst.recordWake(wakeStats.lastSleepMs);
+                    }
                     lastT = mach_absolute_time();
                     lastBusy = readGmuBusyTicks();
                     cur = __atomic_load_n(&gGmu.curOpp, __ATOMIC_ACQUIRE);
