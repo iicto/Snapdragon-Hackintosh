@@ -151,6 +151,8 @@ struct XhciTrb {
 };
 static_assert(sizeof(XhciTrb) == 16, "XhciTrb must be 16 bytes");
 
+static char gUsbProbeSummary[256] = "none";
+
 // Self-contained raw xHCI probe (HCRST -> No-Op -> Enable Slot -> Address Device -> GET_DESCRIPTOR(18))
 // on a connected port to isolate whether 0xe00002ed comes from hardware/PHY/SMMU or AppleUSBXHCI config.
 static void runRawXhciProbe(const X1EDwc3Desc &desc)
@@ -264,6 +266,7 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
     XhciTrb ev = {};
     bool ok = waitEvent(33u, &ev, 200);
     IOLog("[x1e-usb-probe] No-Op: %s (cc=%u)\n", ok ? "OK" : "TIMEOUT", (ev.status >> 24) & 0xffu);
+    snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "%s noop=%u", desc.name, ok ? ((ev.status >> 24) & 0xffu) : 255u);
 
     // Wait up to 300 ms for USB3 port to auto-link (PED=1) or USB2 port to appear
     for (int ms = 0; ms < 300; ms += 20) {
@@ -338,16 +341,29 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
                 mmioWrite32(base, dbOff + slotId * 4u, 1u); // Ring Doorbell for EP0 (target=1)
                 if (waitEvent(32u, &ev, 2000)) {
                     uint32_t cc = (ev.status >> 24) & 0xffu;
+                    unsigned vid = (unsigned)(dataBuf[8] | (dataBuf[9] << 8));
+                    unsigned pid = (unsigned)(dataBuf[10] | (dataBuf[11] << 8));
                     IOLog("[x1e-usb-probe] GET_DESCRIPTOR: cc=%u bytes=%02x %02x %02x %02x %02x %02x %02x %02x VID:PID=%04x:%04x\n",
                           cc, dataBuf[0], dataBuf[1], dataBuf[2], dataBuf[3], dataBuf[4], dataBuf[5], dataBuf[6], dataBuf[7],
-                          (unsigned)(dataBuf[8] | (dataBuf[9] << 8)), (unsigned)(dataBuf[10] | (dataBuf[11] << 8)));
+                          vid, pid);
+                    snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary),
+                             "%s p=%u spd=%u addr=1 getdesc_cc=%u vid=%04x pid=%04x b0=%02x%02x%02x%02x",
+                             desc.name, targetPort, targetSpeed, cc, vid, pid,
+                             dataBuf[0], dataBuf[1], dataBuf[2], dataBuf[3]);
                 } else {
                     IOLog("[x1e-usb-probe] GET_DESCRIPTOR: TIMEOUT!\n");
+                    snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary),
+                             "%s p=%u spd=%u addr=1 getdesc=TIMEOUT", desc.name, targetPort, targetSpeed);
                 }
             } else {
-                IOLog("[x1e-usb-probe] Address Device failed: cc=%u\n", (ev.status >> 24) & 0xffu);
+                uint32_t acc = (ev.status >> 24) & 0xffu;
+                IOLog("[x1e-usb-probe] Address Device failed: cc=%u\n", acc);
+                snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary),
+                         "%s p=%u spd=%u addr_cc=%u", desc.name, targetPort, targetSpeed, acc);
             }
         }
+    } else if (ok) {
+        snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "%s noop=1 no_ready_port", desc.name);
     }
 
     // Halt cleanly before handing over to AppleUSBXHCI
@@ -2294,14 +2310,15 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
             }
             // At t+60s (after devices & DriverKit drivers are up), inspect Slot1 EP0..EP5 & recent IR[0..1] events
             if (desc.busNum >= 1u && desc.busNum <= 3u && tag[2] == '6') {
-                IOLog("[x1e-usb]     %s PORTPMSC[1]=%#x PORTPMSC[2]=%#x\n",
-                      desc.name, mmioRead32(base, capLen + 0x404u), mmioRead32(base, capLen + 0x414u));
-                if (dcbaap >= 0x880000000ULL && dcbaap < 0xA80000000ULL) {
+                IOLog("[x1e-usb]     %s PORTPMSC[1]=%#x PORTPMSC[2]=%#x PORTLI[2]=%#x\n",
+                      desc.name, mmioRead32(base, capLen + 0x404u), mmioRead32(base, capLen + 0x414u),
+                      mmioRead32(base, capLen + 0x418u));
+                if (dcbaap >= 0x880000000ULL && dcbaap < 0x1000000000ULL) {
                     if (IOMemoryDescriptor *dmd = IOMemoryDescriptor::withPhysicalAddress(dcbaap & ~0xfffULL, 4096u, kIODirectionIn)) {
                         if (IOMemoryMap *dmap = dmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
                             const uint64_t *dcbaa = reinterpret_cast<const uint64_t *>(dmap->getVirtualAddress());
                             uint64_t s1 = dcbaa[1];
-                            if (s1 >= 0x880000000ULL && s1 < 0xA80000000ULL) {
+                            if (s1 >= 0x880000000ULL && s1 < 0x1000000000ULL) {
                                 if (IOMemoryDescriptor *smd = IOMemoryDescriptor::withPhysicalAddress(s1 & ~0xfffULL, 4096u, kIODirectionIn)) {
                                     if (IOMemoryMap *smap = smd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
                                         const uint32_t *ctx = reinterpret_cast<const uint32_t *>(smap->getVirtualAddress() + (s1 & 0xfffu));
@@ -2331,7 +2348,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                     uint64_t erdp = ((uint64_t)mmioRead32(base, irBase + 0x18u) |
                                     ((uint64_t)mmioRead32(base, irBase + 0x1Cu) << 32)) & ~0xfULL;
                     IOLog("[x1e-usb]     %s IR[%u]: IMAN=%#x ERDP=%#llx\n", desc.name, ir, iman, (unsigned long long)erdp);
-                    if (erdp >= 0x880000000ULL && erdp < 0xA80000000ULL) {
+                    if (erdp >= 0x880000000ULL && erdp < 0x1000000000ULL) {
                         uint64_t pagePa = erdp & ~0xfffULL;
                         if (IOMemoryDescriptor *emd = IOMemoryDescriptor::withPhysicalAddress(pagePa, 4096u, kIODirectionIn)) {
                             if (IOMemoryMap *emap = emd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
@@ -2430,6 +2447,81 @@ static int x1eUsbRxStatus(struct sysctl_oid *, void *, int, struct sysctl_req *r
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
                   x1eUsbRxStatus, "A", "X1E DWC3 host receive policy at initialization");
 
+static int x1eUsbDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    static char text[4096];
+    size_t off = 0;
+    auto append = [&](const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+        if (off + 1u >= sizeof(text))
+            return;
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(text + off, sizeof(text) - off, fmt, ap);
+        va_end(ap);
+        if (n > 0)
+            off += (static_cast<size_t>(n) < sizeof(text) - off) ? static_cast<size_t>(n) : (sizeof(text) - off - 1u);
+    };
+    append("probe: %s\n", gUsbProbeSummary);
+    for (const auto &desc : kControllers) {
+#if X1E_USB4_HANDOFF
+        if (desc.busNum == gExcludedBus ||
+            x1e_usb4::isBusReservedForUsb4(gUsb4PortMask, desc.busNum)) continue;
+#endif
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionIn);
+        if (!md) continue;
+        IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+        md->release();
+        if (!map) continue;
+        volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+        uint32_t capLen = mmioRead32(base, 0x00u) & 0xffu;
+        uint32_t cmd = mmioRead32(base, capLen + 0x00u);
+        uint32_t sts = mmioRead32(base, capLen + 0x04u);
+        uint32_t p1 = mmioRead32(base, capLen + 0x400u);
+        uint32_t p2 = mmioRead32(base, capLen + 0x410u);
+        uint32_t pm2 = mmioRead32(base, capLen + 0x414u);
+        uint32_t li2 = mmioRead32(base, capLen + 0x418u);
+        uint32_t gctl = mmioRead32(base, 0xC110u);
+        uint32_t guctl = mmioRead32(base, 0xC12Cu);
+        uint32_t guctl1 = mmioRead32(base, 0xC11Cu);
+        uint32_t guctl2 = mmioRead32(base, 0xC19Cu);
+        uint32_t gtx = mmioRead32(base, 0xC108u);
+        uint32_t grx = mmioRead32(base, 0xC10Cu);
+        uint32_t phy2 = mmioRead32(base, 0xC200u);
+        uint32_t pipe3 = mmioRead32(base, 0xC2C0u);
+        uint32_t rtsOff = mmioRead32(base, 0x18u) & ~0x1fu;
+        uint64_t erdp = ((uint64_t)mmioRead32(base, rtsOff + 0x38u) |
+                        ((uint64_t)mmioRead32(base, rtsOff + 0x3Cu) << 32)) & ~0xfULL;
+        append("%s cmd=%x sts=%x p1=%x p2=%x pm2=%x li2=%x gctl=%x guctl=%x g1=%x g2=%x tx=%x rx=%x phy2=%x pipe3=%x erdp=%llx\n",
+               desc.name, cmd, sts, p1, p2, pm2, li2, gctl, guctl, guctl1, guctl2, gtx, grx, phy2, pipe3,
+               (unsigned long long)erdp);
+        if ((p2 & 1u) && erdp >= 0x880000000ULL && erdp < 0x1000000000ULL) {
+            uint64_t pagePa = erdp & ~0xfffULL;
+            if (IOMemoryDescriptor *emd = IOMemoryDescriptor::withPhysicalAddress(pagePa, 4096u, kIODirectionIn)) {
+                if (IOMemoryMap *emap = emd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
+                    const XhciTrb *trbs = reinterpret_cast<const XhciTrb *>(emap->getVirtualAddress());
+                    uint32_t cur = (uint32_t)((erdp - pagePa) / 16u);
+                    uint32_t start = (cur >= 16u) ? (cur - 16u) : 0u;
+                    for (uint32_t k = start; k < cur && k < 256u; k++) {
+                        uint32_t t = (trbs[k].control >> 10) & 0x3fu;
+                        uint32_t cc = (trbs[k].status >> 24) & 0xffu;
+                        append("  evt[%u] t=%u cc=%u slot=%u ep=%u p=%llx s=%x c=%x\n",
+                               k, t, cc, (trbs[k].control >> 24) & 0xffu, (trbs[k].control >> 16) & 0x1fu,
+                               (unsigned long long)trbs[k].param, trbs[k].status, trbs[k].control);
+                    }
+                    emap->release();
+                }
+                emd->release();
+            }
+        }
+        map->release();
+    }
+    text[off] = 0;
+    return SYSCTL_OUT(req, text, off + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_diag,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+                  x1eUsbDiagSysctl, "A", "Live DWC3/xHCI registers and IR[0] events (read-only)");
+
 static int x1eUsbIrqSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     int val = __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE) ? 1 : 0;
@@ -2513,6 +2605,7 @@ bool X1EUsbManager::start(IOService *provider)
     static uint32_t rxRegistered = 0;
     if (!__atomic_exchange_n(&rxRegistered, 1u, __ATOMIC_ACQ_REL)) {
         sysctl_register_oid(&sysctl__debug_x1e_usb_rx);
+        sysctl_register_oid(&sysctl__debug_x1e_usb_diag);
         sysctl_register_oid(&sysctl__debug_x1e_usb_irq);
         sysctl_register_oid(&sysctl__debug_x1e_usb_wake_reset);
         sysctl_register_oid(&sysctl__debug_x1e_usb_irq_stats);
@@ -2706,11 +2799,32 @@ bool X1EUsbManager::start(IOService *provider)
     uint32_t runProbe = 0;
     PE_parse_boot_argn("x1e-usb-probe", &runProbe, sizeof(runProbe));
     if (enableHost && runProbe) {
-        for (uint32_t idx = 0; idx < (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])); idx++) {
-            if (validMask[idx] && connectedMask[idx]) {
-                runRawXhciProbe(kControllers[idx]);
-                break;
+        int probeIdx = -1;
+        for (int wait = 0; wait < 15 && probeIdx < 0; wait++) {
+            for (uint32_t idx = 0; idx < (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])); idx++) {
+                if (!validMask[idx]) continue;
+                if (connectedMask[idx]) { probeIdx = (int)idx; break; }
+                if (IOMemoryDescriptor *pmd = IOMemoryDescriptor::withPhysicalAddress(kControllers[idx].phys, kXhciWindowBytes, kIODirectionIn)) {
+                    if (IOMemoryMap *pmap = pmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly)) {
+                        volatile uint32_t *pb = reinterpret_cast<volatile uint32_t *>(pmap->getVirtualAddress());
+                        uint32_t cl = mmioRead32(pb, 0x00u) & 0xffu;
+                        if (cl >= 0x20u && cl <= 0x100u &&
+                            ((mmioRead32(pb, cl + 0x400u) & 1u) || (mmioRead32(pb, cl + 0x410u) & 1u))) {
+                            connectedMask[idx] = true;
+                            probeIdx = (int)idx;
+                        }
+                        pmap->release();
+                    }
+                    pmd->release();
+                }
+                if (probeIdx >= 0) break;
             }
+            if (probeIdx < 0) IOSleep(100);
+        }
+        if (probeIdx >= 0) {
+            runRawXhciProbe(kControllers[probeIdx]);
+        } else {
+            snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "no_connected_port_after_1500ms");
         }
     }
 
