@@ -48,6 +48,7 @@
 #endif
 #include "X1EDpuPcc.h"
 #include "X1EDpu10Bit.h"
+#include "X1EDpuFlushGuard.h"
 #include "X1EDpuFp16Csc.h"
 #include "X1ECpuFreq.h"
 #include "X1ECpuTopology.h"
@@ -83,6 +84,7 @@ extern "C" void (* volatile x1e_klog_flush_fn)(void);
 extern "C" int x1e_get_cpu_busy_idle(unsigned int cpu_id, uint64_t *busy_mach, uint64_t *idle_mach);
 extern "C" int ml_get_cpu_number(uint32_t phys_id);
 extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
+static x1e_dpu::FlushCoalesceStats gX1EDpuFlushStats{};
 #include "X1EDisplayPacing.h"
 #include "X1EDpuSlotMap.h"
 #include "../native-gpu/X1EScanoutUbwc.h"
@@ -13499,8 +13501,8 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
     if (flush) {
         if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
         flush |= dpuCursorCtlLocked(layer0, layer1, fetchAct);
-        fDpuMdp[(0x15000u + 0x18u) / 4u] = flush;
         __asm__ volatile("dsb sy" ::: "memory");
+        (void)x1e_dpu::ctl0FlushMerged(fDpuMdp, flush, &gX1EDpuFlushStats);
         if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
         fDpuCursorLeftOn  = wantL;
         fDpuCursorRightOn = wantR;
@@ -13731,8 +13733,7 @@ void XnuDisplay::syncEdrScaleLocked(bool isFp16Hw, bool wantXr10, bool flushVig)
     }
     if (flushVig && vigTouched) {
         __asm__ volatile("dsb sy" ::: "memory");
-        fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u;
-        __asm__ volatile("dsb sy" ::: "memory");
+        (void)x1e_dpu::ctl0FlushMerged(fDpuMdp, 0x3u, &gX1EDpuFlushStats);
     }
 }
 
@@ -13824,8 +13825,7 @@ int XnuDisplay::runDpu10BitSelfTest(int mode)
         pccOk = x1e_pcc::programBothHalves(fDpuMdp, fPccMat, true, &rbPccR, true, &rbPccC);
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u;
-    __asm__ volatile("dsb sy" ::: "memory");
+    (void)x1e_dpu::ctl0FlushMerged(fDpuMdp, 0x3u, &gX1EDpuFlushStats);
     rbFmt0 = fDpuMdp[(0x4000u + 0x30u) / 4u];
     rbFmt1 = fDpuMdp[(0x6000u + 0x30u) / 4u];
     rbUnp0 = fDpuMdp[(0x4000u + 0x34u) / 4u];
@@ -13843,8 +13843,7 @@ int XnuDisplay::runDpu10BitSelfTest(int mode)
         programPccWithEdrLocked(fPccActive, savedXr10, fDpuPccEdrQ16);
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u;
-    __asm__ volatile("dsb sy" ::: "memory");
+    (void)x1e_dpu::ctl0FlushMerged(fDpuMdp, 0x3u, &gX1EDpuFlushStats);
     if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
 
     const uint32_t fsr = fDpuCb ? fDpuCb[0x58u / 4u] : 0u;
@@ -13949,8 +13948,7 @@ void XnuDisplay::dpuShowBootFbForCopy(uint32_t srcW, uint32_t srcH)
     fDpuVigIsUbwc = false;
     syncEdrScaleLocked(false, false, false);
     __asm__ volatile("dsb sy" ::: "memory");
-    fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u; // CTL_0 FLUSH: VIG_0 | VIG_1
-    __asm__ volatile("dsb sy" ::: "memory");
+    (void)x1e_dpu::ctl0FlushMerged(fDpuMdp, 0x3u, &gX1EDpuFlushStats); // CTL_0 FLUSH: VIG_0 | VIG_1
     if (const uint32_t mirror = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE))
         x1e_typec_dp::dpuMirrorSyncFetch(fDpuMdp, mirror);
     if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
@@ -14316,8 +14314,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         else if (isFp16Hw) fDpuFp16HwFlips++;
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u; // CTL_0 FLUSH: BIT(0)=VIG_0 | BIT(1)=VIG_1
-    __asm__ volatile("dsb sy" ::: "memory");
+    (void)x1e_dpu::ctl0FlushMerged(fDpuMdp, 0x3u, &gX1EDpuFlushStats); // CTL_0 FLUSH: BIT(0)=VIG_0 | BIT(1)=VIG_1
     if (const uint32_t mirror = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE))
         x1e_typec_dp::dpuMirrorSyncFetch(fDpuMdp, mirror);
     if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
