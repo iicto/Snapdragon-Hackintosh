@@ -2773,6 +2773,8 @@ static volatile int32_t gX1EThermalLimitC = 95;
 static volatile int32_t gX1EThermalState = 0; // 0=Nominal, 1=Fair, 2=Serious, 3=Critical
 static volatile uint32_t gX1EThermalMaxLvl = 12u;
 static volatile uint32_t gX1EThermalClusterMaxLvl[3] = { 12u, 12u, 12u };
+[[maybe_unused]] static x1e_tsens::ThermalPolicyState gX1EThermalPolicy{};
+static x1e_cpufreq::TickReentryGuard gX1ECpuGovGuard{};
 static x1e_thermal::DomainEnvelope gX1ECpuEnv[3] = {};
 static x1e_thermal::DomainEnvelope gX1EGpuEnv = {};
 static x1e_thermal::BoardThermalState gX1EBoardEnv = {};
@@ -2830,6 +2832,15 @@ static uint32_t x1eCpuLevelToKhz(uint32_t lvl)
     return lvl * gX1ECpuFreqMult;
 }
 
+static uint32_t x1eCpuOppToKhz(uint32_t raw)
+{
+    // SCMI PERF v4 on X1E80100 reports kHz directly in PERF_DESCRIBE_LEVELS word 0;
+    // avoid re-scaling kHz values through x1eCpuLevelToKhz() which would overflow 32-bit math.
+    if (raw >= 300000u && raw <= 6000000u)
+        return raw;
+    return x1eCpuLevelToKhz(raw);
+}
+
 static uint32_t x1eCpuKhzToNearestLevel(uint32_t wantKhz)
 {
     if (wantKhz <= 12u)
@@ -2868,10 +2879,10 @@ static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
         gX1ECpuSustainedLvl = ra.rx[3];
     }
 
-    // Enumerate OPPs for domain 0 (SCMI Perf v4.0 uses 5-word entries, v1..v3 uses 3-word entries)
+    // Enumerate OPPs for domain 0 (up to 32 pages to cover 1-OPP/page SCMI v4 firmware)
     gX1ECpuLevelCount = 0u;
     uint32_t idx = 0u;
-    for (int page = 0; page < 4 && gX1ECpuLevelCount < 32u; ++page) {
+    for (int page = 0; page < 32 && gX1ECpuLevelCount < 32u; ++page) {
         uint32_t req[2] = { 0u, idx };
         auto rl = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                         x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgDescLevels,
@@ -2890,8 +2901,8 @@ static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
     }
 
     if (gX1ECpuLevelCount > 0u) {
-        gX1ECpuMinKhz = x1eCpuLevelToKhz(gX1ECpuLevels[0]);
-        gX1ECpuMaxKhz = x1eCpuLevelToKhz(gX1ECpuLevels[gX1ECpuLevelCount - 1u]);
+        gX1ECpuMinKhz = x1eCpuOppToKhz(gX1ECpuLevels[0]);
+        gX1ECpuMaxKhz = x1eCpuOppToKhz(gX1ECpuLevels[gX1ECpuLevelCount - 1u]);
     }
 
     uint32_t cur[3] = { 0, 0, 0 };
@@ -3391,6 +3402,16 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
         return;
+    if (!gX1ECpuGovGuard.tryEnter())
+        return;
+    struct GuardExit {
+        ~GuardExit() {
+            if (gX1ECpuGovGuard.leaveAndShouldRepend() && gX1ECpuGovCall &&
+                __atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) == 0) {
+                thread_call_enter(gX1ECpuGovCall);
+            }
+        }
+    } guardExit;
     int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
     if (gov == 0)
         return;
@@ -3794,13 +3815,20 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_trace, CTLTYPE_STRING | CTLFLAG_RD
 // Shares CPUCP mailbox/shmem under gX1ECpuFreqLock.
 // ============================================================================
 static x1e_memlat::State gX1EMemlatState = {};
-static uint32_t gX1EMemlatDdrMinKhz = 200000u;
+static uint32_t gX1EMemlatDdrMinKhz = x1e_memlat::kDdrMinKhz;
+static uint32_t gX1EMemlatLlccMinKhz = x1e_memlat::kLlccMinKhz;
+static uint32_t gX1EMemlatQosMin = 0u;
+static uint32_t gX1EMemlatUserDdrFloorKhz = x1e_memlat::kDdrMinKhz;
+static volatile int gX1EMemlatFloorEnable = 0;
+static bool gX1EMemlatFloorAuto = false;
+static uint64_t gX1EMemlatFloorRetryNs = 0ULL;
+static x1e_memlat::MemlatFloorController gX1EMemlatFloor = {};
 
 static void x1eMemlatFormatStatusLocked(char *out, size_t sz)
 {
     snprintf(out, sz,
         "run=%d cfg=%d ver=0x%x(rc=%d,st=%d) tx=%u fail=%u/%u(rc=%d,st=%d) "
-        "ddr=[%u,%u,%u,%u]kHz llcc=[%u,%u,%u]kHz qos=[%u,%u,%u] ddrMin=%u qrc=%d",
+        "ddr=[%u,%u,%u,%u]kHz llcc=[%u,%u,%u]kHz qos=[%u,%u,%u] ddrMin=%u llccMin=%u qosMin=%u tier=%u qrc=%d",
         gX1EMemlatState.running ? 1 : 0,
         gX1EMemlatState.configured ? 1 : 0,
         gX1EMemlatState.protoVer,
@@ -3815,8 +3843,37 @@ static void x1eMemlatFormatStatusLocked(char *out, size_t sz)
         gX1EMemlatState.ddrKhz[2], gX1EMemlatState.ddrKhz[3],
         gX1EMemlatState.llccKhz[0], gX1EMemlatState.llccKhz[1], gX1EMemlatState.llccKhz[2],
         gX1EMemlatState.qosVal[0], gX1EMemlatState.qosVal[1], gX1EMemlatState.qosVal[2],
-        gX1EMemlatDdrMinKhz,
+        gX1EMemlatDdrMinKhz, gX1EMemlatLlccMinKhz, gX1EMemlatQosMin,
+        static_cast<unsigned>(gX1EMemlatFloor.curTier),
         gX1EMemlatState.queryRc);
+}
+
+static int x1eMemlatApplyFloorsLocked(uint32_t ddrKhz, uint32_t llccKhz,
+                                      uint32_t qosLvl, bool force)
+{
+    (void)qosLvl;
+    if (!gX1EMemlatState.configured || !x1eCpuFreqEnsureMappedLocked())
+        return -1;
+    if (ddrKhz < x1e_memlat::kDdrMinKhz) ddrKhz = x1e_memlat::kDdrMinKhz;
+    if (ddrKhz > x1e_memlat::kDdrMaxKhz) ddrKhz = x1e_memlat::kDdrMaxKhz;
+    if (llccKhz < x1e_memlat::kLlccMinKhz) llccKhz = x1e_memlat::kLlccMinKhz;
+    if (llccKhz > x1e_memlat::kLlccMaxKhz) llccKhz = x1e_memlat::kLlccMaxKhz;
+    int rc = 0;
+    if (force || ddrKhz != gX1EMemlatDdrMinKhz) {
+        int r = x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                               x1e_memlat::kHwDdr, 4u, ddrKhz,
+                                               gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+        if (r == 0) gX1EMemlatDdrMinKhz = ddrKhz;
+        else rc = r;
+    }
+    if (rc == 0 && (force || llccKhz != gX1EMemlatLlccMinKhz)) {
+        int r = x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                               x1e_memlat::kHwLlcc, 3u, llccKhz,
+                                               gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+        if (r == 0) gX1EMemlatLlccMinKhz = llccKhz;
+        else if (rc == 0) rc = r;
+    }
+    return rc;
 }
 
 static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -3844,13 +3901,21 @@ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
                                          gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
                                          x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
         if (mrc == 0) {
-            gX1EMemlatDdrMinKhz = 200000u;
+            gX1EMemlatUserDdrFloorKhz = x1e_memlat::kDdrMinKhz;
+            gX1EMemlatDdrMinKhz = x1e_memlat::kDdrMinKhz;
+            gX1EMemlatLlccMinKhz = x1e_memlat::kLlccMinKhz;
+            gX1EMemlatQosMin = 0u;
+            gX1EMemlatFloor.reset();
+            gX1EMemlatFloorRetryNs = 0ULL;
+            gX1EMemlatFloorAuto = (__atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE) != 0);
             (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
         } else {
             rc = EIO;
         }
     } else {
+        gX1EMemlatFloorAuto = false;
+        gX1EMemlatFloor.reset();
         int src = x1e_memlat::stopHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                         gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
         if (src != 0) rc = EIO;
@@ -3904,8 +3969,12 @@ static int x1eMemlatDdrMinSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
         int mrc = x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                  x1e_memlat::kHwDdr, 4u, static_cast<uint32_t>(val),
                                                  gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
-        if (mrc == 0) gX1EMemlatDdrMinKhz = static_cast<uint32_t>(val);
-        else rc = EIO;
+        if (mrc == 0) {
+            gX1EMemlatDdrMinKhz = static_cast<uint32_t>(val);
+            gX1EMemlatUserDdrFloorKhz = static_cast<uint32_t>(val);
+        } else {
+            rc = EIO;
+        }
     }
     if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
     return rc;
@@ -3913,6 +3982,30 @@ static int x1eMemlatDdrMinSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_ddr_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eMemlatDdrMinSysctl, "I",
                   "X1E CPUCP MEMLAT DDR min frequency floor in kHz (200000..4224000)");
+
+static int x1eMemlatFloorSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+
+    if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
+    if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+    __atomic_store_n(&gX1EMemlatFloorEnable, val, __ATOMIC_RELEASE);
+    gX1EMemlatFloorAuto = (val != 0) && gX1EMemlatState.running;
+    gX1EMemlatFloor.reset();
+    gX1EMemlatFloorRetryNs = 0ULL;
+    if (val == 0 && gX1EMemlatState.configured && x1eCpuFreqEnsureMappedLocked()) {
+        (void)x1eMemlatApplyFloorsLocked(gX1EMemlatUserDdrFloorKhz, x1e_memlat::kLlccMinKhz, 0u, true);
+    }
+    if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eMemlatFloorSysctl, "I",
+                  "X1E dynamic MEMLAT DDR/LLCC bandwidth floor controller (0=off, 1=on; root-only)");
 
 static int x1eTsensSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -8868,6 +8961,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_memlat);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_status);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_ddr_min);
+    sysctl_register_oid(&sysctl__debug_x1e_memlat_floor);
     sysctl_register_oid(&sysctl__debug_x1e_tsens);
     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
@@ -9092,6 +9186,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     {
         uint32_t mlMode = 0u;
         PE_parse_boot_argn("x1e-memlat", &mlMode, sizeof(mlMode));
+        uint32_t mlFloor = 0u;
+        PE_parse_boot_argn("x1e-memlat-floor", &mlFloor, sizeof(mlFloor));
+        __atomic_store_n(&gX1EMemlatFloorEnable, (mlFloor != 0u) ? 1 : 0, __ATOMIC_RELEASE);
         if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
         if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
         int mlrc = 0;
@@ -9102,6 +9199,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
                                               gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
                                               x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
                 if (mlrc == 0) {
+                    gX1EMemlatFloor.reset();
+                    gX1EMemlatFloorRetryNs = 0ULL;
+                    gX1EMemlatFloorAuto = (mlFloor != 0u);
                     (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                        gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
                 }

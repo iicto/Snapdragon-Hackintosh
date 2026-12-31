@@ -105,15 +105,35 @@ static inline uint32_t makeHeader(uint8_t proto, uint8_t msgId, uint16_t token)
          | (((uint32_t)token & 0x3FFu) << 18);
 }
 
-static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *shmemBase,
-                                  uint8_t proto, uint8_t msgId,
-                                  const uint32_t *txWords, uint32_t txCount,
-                                  uint16_t token, void (*delayUs)(uint32_t))
+static inline void scmiDsbSy()
 {
-    XferResult r = {};
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline void scmiDmbSy()
+{
+#if defined(__aarch64__)
+    __asm__ volatile("dmb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline void scmiXferInto(volatile uint8_t *txBase, volatile uint8_t *shmemBase,
+                                uint8_t proto, uint8_t msgId,
+                                const uint32_t *txWords, uint32_t txCount,
+                                uint16_t token, void (*delayUs)(uint32_t),
+                                XferResult &r)
+{
     r.rc = -1;
+    r.scmiStatus = 0;
+    r.rxWords = 0u;
     if (!txBase || !shmemBase || txCount > 48u)
-        return r;
+        return;
 
     volatile ScmiShmem *shm = reinterpret_cast<volatile ScmiShmem *>(shmemBase);
 
@@ -128,7 +148,7 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     }
     if (!freeOk) {
         r.rc = -2; // channel busy timeout
-        return r;
+        return;
     }
 
     // 2. Populate SCMI shared memory in polling mode (flags = 0)
@@ -140,11 +160,11 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     for (uint32_t i = 0; i < txCount; ++i) {
         shm->msg_payload[i] = txWords[i];
     }
-    __asm__ volatile("dsb sy" ::: "memory");
+    scmiDsbSy();
 
     // 3. Ring CPUCP TX channel 0 doorbell
     *reinterpret_cast<volatile uint32_t *>(txBase + kTxMboxCmd0Off) = 0u;
-    __asm__ volatile("dsb sy" ::: "memory");
+    scmiDsbSy();
 
     // 4. Poll for completion (CHANNEL_FREE set by CPUCP, up to 10 ms)
     bool doneOk = false;
@@ -154,7 +174,7 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
             doneOk = true;
             if (st & kChanError) {
                 r.rc = -4;
-                return r;
+                return;
             }
             break;
         }
@@ -162,18 +182,22 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     }
     if (!doneOk) {
         r.rc = -3; // response timeout
-        return r;
+        return;
     }
 
-    __asm__ volatile("dmb sy" ::: "memory");
-    if (shm->msg_header != expectedHdr) {
+    scmiDmbSy();
+    if ((shm->msg_header & 0x0FFFFFFFu) != (expectedHdr & 0x0FFFFFFFu)) {
         r.rc = -7; // stale or mismatched SCMI header
-        return r;
+        return;
     }
     uint32_t len = shm->length;
     if (len < 8u) {
         r.rc = -5;
-        return r;
+        return;
+    }
+    if (len > 0x200u) {
+        r.rc = -7; // response length exceeds 0x200 shmem window
+        return;
     }
     r.scmiStatus = static_cast<int32_t>(shm->msg_payload[0]);
     uint32_t dataBytes = len - 8u;
@@ -184,6 +208,15 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
         r.rx[i] = shm->msg_payload[1u + i];
     }
     r.rc = (r.scmiStatus == 0) ? 0 : -6;
+}
+
+static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *shmemBase,
+                                  uint8_t proto, uint8_t msgId,
+                                  const uint32_t *txWords, uint32_t txCount,
+                                  uint16_t token, void (*delayUs)(uint32_t))
+{
+    XferResult r = {};
+    scmiXferInto(txBase, shmemBase, proto, msgId, txWords, txCount, token, delayUs, r);
     return r;
 }
 
@@ -206,5 +239,33 @@ static inline int perfSetLevel(volatile uint8_t *txBase, volatile uint8_t *shmem
     auto r = scmiXfer(txBase, shmemBase, kProtoPerf, kMsgLevelSet, req, 2, token, delayUs);
     return r.rc;
 }
+
+struct TickReentryGuard {
+    volatile uint32_t running = 0u;
+    volatile uint32_t repend  = 0u;
+
+    void reset()
+    {
+        __atomic_store_n(&repend, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+    }
+
+    bool tryEnter()
+    {
+        if (__atomic_exchange_n(&running, 1u, __ATOMIC_SEQ_CST) != 0u) {
+            __atomic_store_n(&repend, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_exchange_n(&running, 1u, __ATOMIC_SEQ_CST) != 0u)
+                return false;
+        }
+        __atomic_store_n(&repend, 0u, __ATOMIC_SEQ_CST);
+        return true;
+    }
+
+    bool leaveAndShouldRepend()
+    {
+        __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+        return __atomic_exchange_n(&repend, 0u, __ATOMIC_SEQ_CST) != 0u;
+    }
+};
 
 } // namespace x1e_cpufreq

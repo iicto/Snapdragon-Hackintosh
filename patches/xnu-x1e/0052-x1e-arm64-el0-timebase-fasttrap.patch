@@ -289,6 +289,10 @@ index 7cd7cd6..8b1a92c 100644
 +	cmp		x1, x2
 +	b.ne	Lel0_fast_timebase_fallback
 +
++	/* Fall back to slow path when single-step debugging (SPSR_EL1.SS=1). */
++	mrs		x1, SPSR_EL1
++	tbnz	x1, #21, Lel0_fast_timebase_fallback
++
 +	/*
 +	 * Fall back when kdebug is actively tracing DBG_MACH_EXCP_SYNC_ARM (0x0103).
 +	 * Background tailspind keeps KDEBUG_ENABLE_TRACE active with

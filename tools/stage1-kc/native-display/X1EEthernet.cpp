@@ -53,6 +53,7 @@
 #include "../native-wifi/X1EWifiEthernet.h"
 #include "../native-wifi/X1EWifiMacPolicy.h"
 #include "../native-wifi/X1EWifiIoctlPolicy.h"
+#include "../native-wifi/X1EWifiOffloadPolicy.h"
 #include "../native-wifi/X1EWifiQuality.h"
 #include "../native-wifi/WifiAwdlIoucRing.h"
 
@@ -60,7 +61,7 @@
 extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 
 namespace {
-constexpr UInt64 kLinkSpeed = 1000 * 1000000ULL;
+constexpr UInt64 kLinkSpeed = x1e_wifi_offload::kDefaultLinkSpeedBps;
 constexpr uint32_t kSubfamilyWifi = 3; // IFNET_SUBFAMILY_WIFI (bsd/net/kpi_interface.h, private)
 constexpr uint32_t kA80211CardCaps = 12u;
 constexpr uint32_t kA80211VirtualIfCreate = 94u;
@@ -99,6 +100,11 @@ volatile bool gAwdlEnabled = false;
 // 2026-12-05): the subclasses below are allocated with the SDK headers' sizes, which must be the same.
 static_assert(sizeof(IOEthernetController) == 0x118, "IOEthernetController as the collection has it");
 static_assert(sizeof(IOEthernetInterface) == 0x148, "IOEthernetInterface as the collection has it");
+static_assert(x1e_wifi_offload::kIoCsumIp == IONetworkController::kChecksumIP, "kChecksumIP mismatch");
+static_assert(x1e_wifi_offload::kIoCsumTcp == IONetworkController::kChecksumTCP, "kChecksumTCP mismatch");
+static_assert(x1e_wifi_offload::kIoCsumUdp == IONetworkController::kChecksumUDP, "kChecksumUDP mismatch");
+static_assert(x1e_wifi_offload::kIoCsumTcpIpv6 == IONetworkController::kChecksumTCPIPv6, "kChecksumTCPIPv6 mismatch");
+static_assert(x1e_wifi_offload::kIoCsumUdpIpv6 == IONetworkController::kChecksumUDPIPv6, "kChecksumUDPIPv6 mismatch");
 
 // IONetworkInterface::setInterfaceSubType(uint32_t) is in the collection's IONetworkingFamily but not in the SDK header.
 extern "C" void x1e_set_interface_subtype(IONetworkInterface *interface, uint32_t subtype)
@@ -575,16 +581,23 @@ class X1EEthernet : public IOEthernetController {
     IOEthernetAddress fAddress = {{X1E_LAA_PREFIX, 0x00, 0x01}}; // locally administered "X1E"
     bool fIsAwdl = false;
     bool fEnabled = false;
+    bool fHwCsumEnabled = true;
+    UInt64 fLinkSpeedBps = x1e_wifi_offload::kDefaultLinkSpeedBps;
+    UInt64 fPublishedLinkSpeedBps = 0ULL;
 
+    void applyLinkSpeedLocked(bool linkActive);
     static IOReturn gatedLink(OSObject *owner, void *up, void *, void *, void *);
+    static IOReturn gatedLinkSpeed(OSObject *owner, void *bpsPtr, void *, void *, void *);
     static IOReturn gatedAddress(OSObject *owner, void *mac, void *, void *, void *);
     static IOReturn gatedAwdlLink(OSObject *owner, void *up, void *, void *, void *);
     static void wifiInput(const uint8_t *eth, size_t length);
     static void wifiInputPacket(void *context, size_t length, x1e_wifi_packet_reader reader);
+    static void wifiInputPacketEx(void *context, size_t length, x1e_wifi_packet_reader reader, uint32_t nwCsumFlags);
     static void wifiInputFlush();
     static void wifiOutputReady();
     bool fPull = false;
     static void wifiLink(int up);
+    static void wifiLinkSpeed(uint64_t bps);
     static void wifiQuality(bool stationUp, int dbm);
     static IOReturn gatedQuality(OSObject *owner, void *sample, void *, void *, void *);
     int fLastQuality = -3;
@@ -606,6 +619,7 @@ public:
     IOReturn enable(IONetworkInterface *interface) override;
     IOReturn disable(IONetworkInterface *interface) override;
     UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
+    IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool isOutput) override;
     IONetworkInterface *createInterface() override
     {
         X1EWifiInterface *made = OSTypeAlloc(X1EWifiInterface);
@@ -634,12 +648,14 @@ namespace {
 X1EEthernet *gEth = nullptr;
 X1EEthernet *gAwdlEth = nullptr;
 int (*volatile gWifiOutput)(mbuf_t) = nullptr;
+int (*volatile gWifiOutputEx)(mbuf_t, uint32_t) = nullptr;
 unsigned (*volatile gWifiTxRoom)(void) = nullptr;
 int (*volatile gAwdlOutput)(mbuf_t) = nullptr;
 volatile bool gWifiAttached = false;
 volatile bool gWifiLink = false;
 volatile bool gAwdlLink = false;
 uint32_t gRxFrames = 0, gRxNoBuf = 0, gTxFrames = 0, gTxRefused = 0; // approximate counters (log only)
+uint32_t gRxCsumValid = 0, gTxCsumOffloaded = 0;                    // approximate HW checksum offload counters
 uint32_t gRxBatchPackets = 0, gRxBatchBytes = 0, gRxBatchErrors = 0; // W7: batched ifnet RX stats (worker thread only)
 
 void deriveAwdlMac(uint8_t out[6])
@@ -704,6 +720,16 @@ bool X1EEthernet::start(IOService *provider)
     if (!IOEthernetController::start(provider))
         return false;
 
+    if (!fIsAwdl) {
+        uint32_t hwCsumArg = 1u;
+        if (PE_parse_boot_argn("x1e-wifi-hw-csum", &hwCsumArg, sizeof(hwCsumArg)))
+            fHwCsumEnabled = (hwCsumArg != 0u);
+        fLinkSpeedBps = kLinkSpeed;
+        fPublishedLinkSpeedBps = kLinkSpeed;
+    } else {
+        fHwCsumEnabled = false;
+    }
+
     OSDictionary *media = OSDictionary::withCapacity(1);
     IONetworkMedium *medium = IONetworkMedium::medium(
         IOMediumType(kIOMediumIEEE80211Auto), kLinkSpeed); // W6: an 802.11 medium (the SIOCGIFMEDIA answer)
@@ -744,8 +770,8 @@ bool X1EEthernet::start(IOService *provider)
         IOLog("[x1e-net] awdl0 (IOBuiltin) published, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
               m[0], m[1], m[2], m[3], m[4], m[5]);
     } else {
-        IOLog("[x1e-net] en0 (IOBuiltin, mac-src=%s) published, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
-              x1e_wifi_mac::macSourceName(macSrc), m[0], m[1], m[2], m[3], m[4], m[5]);
+        IOLog("[x1e-net] en0 (IOBuiltin, mac-src=%s, hw-csum=%u) published, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+              x1e_wifi_mac::macSourceName(macSrc), fHwCsumEnabled ? 1u : 0u, m[0], m[1], m[2], m[3], m[4], m[5]);
     }
 
     if (!fIsAwdl) {
@@ -790,7 +816,8 @@ void X1EEthernet::stop(IOService *provider)
         if (gAwdlEth == this)
             gAwdlEth = nullptr;
     } else {
-        gWifiOutput = nullptr;
+        __atomic_store_n(&gWifiOutput, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWifiOutputEx, nullptr, __ATOMIC_RELEASE);
         gWifiTxRoom = nullptr;
         gWifiRequest = nullptr;
         gWifiKernelRequest = nullptr;
@@ -831,6 +858,29 @@ IOReturn X1EEthernet::setHardwareAddress(const IOEthernetAddress *address)
     return kIOReturnSuccess;
 }
 
+IOReturn X1EEthernet::getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool isOutput)
+{
+    if (!checksumMask)
+        return kIOReturnBadArgument;
+    if (fIsAwdl || checksumFamily != kChecksumFamilyTCPIP)
+        return kIOReturnUnsupported;
+    if (!fHwCsumEnabled) {
+        *checksumMask = 0;
+        return kIOReturnUnsupported;
+    }
+    *checksumMask = x1e_wifi_offload::checksumSupportMask(true, isOutput);
+    return kIOReturnSuccess;
+}
+
+void X1EEthernet::applyLinkSpeedLocked(bool linkActive)
+{
+    const UInt64 speed = x1e_wifi_offload::effectiveLinkSpeedBps(linkActive, fLinkSpeedBps);
+    fPublishedLinkSpeedBps = speed;
+    setLinkStatus(kIONetworkLinkValid | (linkActive ? kIONetworkLinkActive : 0), fMedium, speed);
+    if (ifnet_t ifp = bsdIfnet())
+        (void)ifnet_set_baudrate(ifp, speed);
+}
+
 IOReturn X1EEthernet::enable(IONetworkInterface * /*interface*/)
 {
     if (fPull && fInterface) {
@@ -843,7 +893,7 @@ IOReturn X1EEthernet::enable(IONetworkInterface * /*interface*/)
         setLinkStatus(kIONetworkLinkValid | (up ? kIONetworkLinkActive : 0), fMedium, up ? kLinkSpeed : 0);
     } else {
         const bool up = !gWifiAttached || gWifiLink;
-        setLinkStatus(kIONetworkLinkValid | (up ? kIONetworkLinkActive : 0), fMedium, up ? kLinkSpeed : 0);
+        applyLinkSpeedLocked(up);
     }
     return kIOReturnSuccess;
 }
@@ -855,7 +905,11 @@ IOReturn X1EEthernet::disable(IONetworkInterface * /*interface*/)
         if (rc != kIOReturnSuccess) return rc;
     }
     fEnabled = false;
-    setLinkStatus(kIONetworkLinkValid, fMedium, 0);
+    if (fIsAwdl) {
+        setLinkStatus(kIONetworkLinkValid, fMedium, 0);
+    } else {
+        applyLinkSpeedLocked(false);
+    }
     return kIOReturnSuccess;
 }
 
@@ -905,16 +959,27 @@ UInt32 X1EEthernet::outputPacket(mbuf_t packet, void * /*param*/)
     }
     const uint32_t len = static_cast<uint32_t>(mbuf_pkthdr_len(packet));
     ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr;
-    int (*output)(mbuf_t) = gWifiOutput;
-    if (output && output(packet) == 0) {
+    uint32_t nwCsumFlags = 0u;
+    if (fHwCsumEnabled) {
+        UInt32 demandMask = 0;
+        getChecksumDemand(packet, kChecksumFamilyTCPIP, &demandMask);
+        nwCsumFlags = x1e_wifi_offload::mapTxChecksumDemand(demandMask, true);
+    }
+    int (*outputEx)(mbuf_t, uint32_t) = __atomic_load_n(&gWifiOutputEx, __ATOMIC_ACQUIRE);
+    int (*output)(mbuf_t) = __atomic_load_n(&gWifiOutput, __ATOMIC_ACQUIRE);
+    const bool haveOutput = (outputEx != nullptr) || (output != nullptr);
+    const int rc = outputEx ? outputEx(packet, nwCsumFlags) : (output ? output(packet) : -1);
+    if (haveOutput && rc == 0) {
         gTxFrames++;
+        if (nwCsumFlags != 0u)
+            gTxCsumOffloaded++;
         if (ifp)
             ifnet_stat_increment_out(ifp, 1, fPull ? 0 : len, 0);
         return kIOReturnOutputSuccess;
     }
-    if (output && gTxRefused++ < 8)
+    if (haveOutput && gTxRefused++ < 8)
         IOLog("[x1e-net] Wi-Fi refused a %u byte frame (link down or queue full)\n", len);
-    if (ifp && output)
+    if (ifp && haveOutput)
         ifnet_stat_increment_out(ifp, 0, 0, 1);
     freePacket(packet);
     return kIOReturnOutputSuccess; // dropped, as a full hardware queue would
@@ -931,7 +996,7 @@ int flatEthRead(void *context, size_t offset, void *destination, size_t length)
 
 // Ported from UniXNU sheng WifiNet.cpp on_rx_packet (BSD-2-Clause-Patent, Copyright (c) 2026, UniXNU contributors):
 // reads directly from Ath12kWifi fragments into mbuf chain, reserving 2 bytes before Ethernet header so IP header is 4-byte aligned.
-void X1EEthernet::wifiInputPacket(void *context, size_t length, x1e_wifi_packet_reader reader)
+void X1EEthernet::wifiInputPacketEx(void *context, size_t length, x1e_wifi_packet_reader reader, uint32_t nwCsumFlags)
 {
     X1EEthernet *self = gEth;
     if (!self || !self->fInterface || !reader || length < ETHER_HDR_LEN || length > 2048)
@@ -943,6 +1008,9 @@ void X1EEthernet::wifiInputPacket(void *context, size_t length, x1e_wifi_packet_
         gRxBatchErrors++;
         return;
     }
+    const bool inspectHdr = self->fHwCsumEnabled && ((nwCsumFlags & x1e_wifi_offload::kNwCsumRxValid) != 0u);
+    uint8_t hdr[x1e_wifi_offload::kRxHeaderInspectMax];
+    size_t hdrLen = 0;
     size_t done = 0;
     bool first = true;
     for (mbuf_t n = m; n && done < length; n = mbuf_next(n)) {
@@ -955,9 +1023,16 @@ void X1EEthernet::wifiInputPacket(void *context, size_t length, x1e_wifi_packet_
             room -= kAlign;
         }
         const size_t take = (length - done < room) ? (length - done) : room;
-        if (reader(context, done, mbuf_data(n), take)) {
+        uint8_t *dst = static_cast<uint8_t *>(mbuf_data(n));
+        if (reader(context, done, dst, take)) {
             done = 0;
             break;
+        }
+        if (inspectHdr && hdrLen < sizeof(hdr)) {
+            const size_t want = sizeof(hdr) - hdrLen;
+            const size_t copy = take < want ? take : want;
+            memcpy(hdr + hdrLen, dst, copy);
+            hdrLen += copy;
         }
         mbuf_setlen(n, take);
         done += take;
@@ -970,12 +1045,24 @@ void X1EEthernet::wifiInputPacket(void *context, size_t length, x1e_wifi_packet_
         return;
     }
     mbuf_pkthdr_setlen(m, length);
+    if (inspectHdr) {
+        const uint32_t rxMask = x1e_wifi_offload::classifyRxChecksumValid(hdr, hdrLen, length, nwCsumFlags, true);
+        if (rxMask != 0u) {
+            (void)self->setChecksumResult(m, kChecksumFamilyTCPIP, rxMask, rxMask);
+            gRxCsumValid++;
+        }
+    }
     gRxFrames++;
     gRxBatchPackets++;
     gRxBatchBytes += static_cast<uint32_t>(length);
     self->fInterface->inputPacket(m, UInt32(length), IONetworkInterface::kInputOptionQueuePacket);
     if (gRxBatchPackets >= 64)
         wifiInputFlush();
+}
+
+void X1EEthernet::wifiInputPacket(void *context, size_t length, x1e_wifi_packet_reader reader)
+{
+    wifiInputPacketEx(context, length, reader, 0u);
 }
 
 void X1EEthernet::wifiInput(const uint8_t *eth, size_t length)
@@ -1002,10 +1089,13 @@ IOReturn X1EEthernet::gatedLink(OSObject *owner, void *up, void *, void *, void 
 {
     X1EEthernet *self = static_cast<X1EEthernet *>(owner);
     bool on = up != nullptr;
-    self->setLinkStatus(kIONetworkLinkValid | (on ? kIONetworkLinkActive : 0), self->fMedium, on ? kLinkSpeed : 0);
+    if (!on)
+        self->fLinkSpeedBps = 0ULL;
+    self->applyLinkSpeedLocked(on && self->fEnabled);
     if (on) wifiOutputReady();
-    IOLog("[x1e-net] en0 link %s (rx %u, rx-nobuf %u, tx %u, tx-refused %u)\n", on ? "up" : "down", gRxFrames, gRxNoBuf,
-          gTxFrames, gTxRefused);
+    IOLog("[x1e-net] en0 link %s speed=%llu bps (rx %u csum %u, rx-nobuf %u, tx %u csum %u, tx-refused %u)\n",
+          on ? "up" : "down", static_cast<unsigned long long>(self->fPublishedLinkSpeedBps),
+          gRxFrames, gRxCsumValid, gRxNoBuf, gTxFrames, gTxCsumOffloaded, gTxRefused);
     return kIOReturnSuccess;
 }
 
@@ -1048,6 +1138,24 @@ void X1EEthernet::wifiLink(int up)
     gWifiLink = up != 0;
     if (gEth && gEth->getCommandGate())
         gEth->getCommandGate()->runAction(gatedLink, up ? reinterpret_cast<void *>(1) : nullptr);
+}
+
+IOReturn X1EEthernet::gatedLinkSpeed(OSObject *owner, void *bpsPtr, void *, void *, void *)
+{
+    X1EEthernet *self = static_cast<X1EEthernet *>(owner);
+    const uint64_t bps = *static_cast<const uint64_t *>(bpsPtr);
+    self->fLinkSpeedBps = bps;
+    const bool active = gWifiLink && self->fEnabled;
+    const UInt64 target = x1e_wifi_offload::effectiveLinkSpeedBps(active, bps);
+    if (target != self->fPublishedLinkSpeedBps)
+        self->applyLinkSpeedLocked(active);
+    return kIOReturnSuccess;
+}
+
+void X1EEthernet::wifiLinkSpeed(uint64_t bps)
+{
+    if (gEth && gEth->getCommandGate())
+        gEth->getCommandGate()->runAction(gatedLinkSpeed, &bps);
 }
 
 IOReturn X1EEthernet::gatedAwdlLink(OSObject *owner, void *up, void *, void *, void *)
@@ -1133,11 +1241,21 @@ IOReturn X1EEthernet::callPlatformFunction(const OSSymbol *name, bool waitForFun
         gWifiKernelRequest = ops->kernelRequest;
         ops->resumeTx = wifiOutputReady;
         gWifiTxRoom = ops->txRoom;
-        gWifiOutput = ops->output;
+        __atomic_store_n(&gWifiOutput, ops->output, __ATOMIC_RELEASE);
+        if (p2) {
+            auto *offload = static_cast<x1e_wifi_offload::X1EWifiOffloadOps *>(p2);
+            if (offload->magic == x1e_wifi_offload::kOpsMagic &&
+                offload->version == x1e_wifi_offload::kOpsVersion) {
+                offload->inputPacketEx = wifiInputPacketEx;
+                offload->linkSpeed = wifiLinkSpeed;
+                __atomic_store_n(&gWifiOutputEx, offload->outputEx, __ATOMIC_RELEASE);
+            }
+        }
         gWifiAttached = true;
         // From here the link follows the Wi-Fi port: down until the supplicant authorizes it.
         wifiLink(0);
-        IOLog("[x1e-net] Wi-Fi attached to en0\n");
+        IOLog("[x1e-net] Wi-Fi attached to en0 (hw-csum=%u offload-ops=%u)\n",
+              fHwCsumEnabled ? 1u : 0u, __atomic_load_n(&gWifiOutputEx, __ATOMIC_ACQUIRE) ? 1u : 0u);
         return kIOReturnSuccess;
     }
     if (fIsAwdl && name && name->isEqualTo(kX1EAwdlAttachFunction) && p1) {

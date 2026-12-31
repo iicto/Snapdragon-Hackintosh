@@ -89,3 +89,4 @@
 0089-x1e-endpointsecurity-service-port-derive-ret.patch
 0090-x1e-bnns-cluster-count-without-sme.patch
 0091-x1e-video-console-quarter-scroll.patch
+0092-x1e-iokit-pm-instant-sleep-cancel-and-darkwake-wake-time.patch
