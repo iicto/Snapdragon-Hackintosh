@@ -2628,13 +2628,23 @@ static int x1eUsbExpSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_r
     } else if (val == 3) {
         uint32_t llu = mmioRead32(base, 0xD024u);
         mmioWrite32(base, 0xD024u, llu | (1u << 10)); // FORCE_GEN1 (5 Gbps)
+        uint32_t cur = mmioRead32(base, p2Off);
+        mmioWrite32(base, p2Off, cur & 0x0E000000u); // PP=0
+        IOSleep(150);
+        mmioWrite32(base, p2Off, (cur & 0x0E000000u) | (1u << 9)); // PP=1
+        IOSleep(150);
         doWpr();
-        snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "exp3 llu %x->%x +WPR", llu, mmioRead32(base, 0xD024u));
+        snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "exp3 llu %x->%x +PP+WPR p2=%x", llu, mmioRead32(base, 0xD024u), mmioRead32(base, p2Off));
     } else if (val == 4) {
         uint32_t llu = mmioRead32(base, 0xD024u);
         mmioWrite32(base, 0xD024u, llu & ~(1u << 10)); // restore Gen2
+        uint32_t cur = mmioRead32(base, p2Off);
+        mmioWrite32(base, p2Off, cur & 0x0E000000u); // PP=0
+        IOSleep(150);
+        mmioWrite32(base, p2Off, (cur & 0x0E000000u) | (1u << 9)); // PP=1
+        IOSleep(150);
         doWpr();
-        snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "exp4 llu %x->%x +WPR", llu, mmioRead32(base, 0xD024u));
+        snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "exp4 llu %x->%x +PP+WPR p2=%x", llu, mmioRead32(base, 0xD024u), mmioRead32(base, p2Off));
     } else if (val == 6) {
         uint32_t g1 = mmioRead32(base, 0xC11Cu);
         mmioWrite32(base, 0xC11Cu, g1 & ~(1u << 17));
@@ -2748,6 +2758,7 @@ bool X1EUsbManager::start(IOService *provider)
     if (!__atomic_exchange_n(&rxRegistered, 1u, __ATOMIC_ACQ_REL)) {
         sysctl_register_oid(&sysctl__debug_x1e_usb_rx);
         sysctl_register_oid(&sysctl__debug_x1e_usb_diag);
+        sysctl_register_oid(&sysctl__debug_x1e_usb_exp);
         sysctl_register_oid(&sysctl__debug_x1e_usb_irq);
         sysctl_register_oid(&sysctl__debug_x1e_usb_wake_reset);
         sysctl_register_oid(&sysctl__debug_x1e_usb_irq_stats);
