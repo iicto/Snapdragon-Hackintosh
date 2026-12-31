@@ -232,10 +232,10 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc, int variant = 0)
     mmioWrite64HiLo(base, ir0 + 0x10u, pa + 0x3000u); // ERSTBA
     mmioWrite32(base, ir0 + 0x00u, 2u); // IMAN.IE = 1
 
-    // Start controller (RS=1; variant 11 mimics AppleUSBXHCI USBCMD=0xd INTE=1 HSEE=1)
-    mmioWrite32(base, capLen + 0x00u, (variant == 11) ? 0xdu : 1u);
+    // Start controller (RS=1; variant 11/12/13 mimics AppleUSBXHCI USBCMD=0xd INTE=1 HSEE=1)
+    mmioWrite32(base, capLen + 0x00u, (variant >= 11) ? 0xdu : 1u);
     for (int i = 0; i < 50 && (mmioRead32(base, capLen + 0x04u) & 1u); i++) IOSleep(1);
-    if (variant == 11 && maxPorts >= 2u) {
+    if (variant >= 11 && maxPorts >= 2u) {
         uint32_t cur = mmioRead32(base, capLen + 0x410u);
         mmioWrite32(base, capLen + 0x410u, (cur & 0x0E000200u) | 0x0E000200u);
     }
@@ -348,12 +348,42 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc, int variant = 0)
             __asm__ volatile("dsb sy" ::: "memory");
             mmioWrite32(base, dbOff, 0u);
             if (waitEvent(33u, &ev, 1000) && ((ev.status >> 24) & 0xffu) == 1u) {
+                XhciTrb *txRing = ep0Ring;
+                if (variant == 12) {
+                    // 复刻 AppleUSBXHCI: Stop Endpoint -> Evaluate Context -> Set TR Dequeue Pointer
+                    cmdRing[cmdIdx++] = { 0, 0, (slotId << 24) | (1u << 16) | (15u << 10) | 1u };
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    mmioWrite32(base, dbOff, 0u);
+                    (void)waitEvent(33u, &ev, 500);
+
+                    bzero(inCtx, 4096u);
+                    icc[1] = 0x2u; // Add Context Flags: EP0 only
+                    ep0Ctx[1] = (3u << 1) | (4u << 3) | (mps << 16);
+                    ep0Ctx[2] = static_cast<uint32_t>((pa + 0x6400u) | 1u);
+                    ep0Ctx[3] = static_cast<uint32_t>((pa + 0x6400u) >> 32);
+                    ep0Ctx[4] = 8u;
+                    cmdRing[cmdIdx++] = { pa + 0x5000u, 0, (slotId << 24) | (13u << 10) | 1u };
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    mmioWrite32(base, dbOff, 0u);
+                    (void)waitEvent(33u, &ev, 500);
+
+                    cmdRing[cmdIdx++] = { (pa + 0x6800u) | 1ULL, 0, (slotId << 24) | (1u << 16) | (16u << 10) | 1u };
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    mmioWrite32(base, dbOff, 0u);
+                    (void)waitEvent(33u, &ev, 500);
+                    txRing = reinterpret_cast<XhciTrb *>(v + 0x6800);
+                } else if (variant == 13 && targetPort == 2u) {
+                    // 复刻端口进入 U3 (PLS=3) 后直接发 GET_DESCRIPTOR
+                    uint32_t cur = mmioRead32(base, capLen + 0x410u);
+                    mmioWrite32(base, capLen + 0x410u, (cur & 0x0E000200u) | (1u << 16) | (3u << 5));
+                    IOSleep(2);
+                }
                 // 4. GET_DESCRIPTOR (Device, 18 bytes) on EP0: Setup + Data(IN) + Status(OUT)
                 // Setup packet: bmReqType=0x80, bReq=0x06, wValue=0x0100, wIndex=0, wLength=18
                 uint64_t setupPkt = 0x0012000001000680ULL;
-                ep0Ring[0] = { setupPkt, 8u, (3u << 16) | (2u << 10) | (1u << 6) | 1u }; // Setup Stage (TRT=3 IN, IDT=1)
-                ep0Ring[1] = { pa + 0x7000u, 18u, (1u << 16) | (3u << 10) | ((variant == 11) ? 4u : 0u) | 1u }; // Data Stage (DIR=IN, ISP)
-                ep0Ring[2] = { 0, 0, (4u << 10) | (1u << 5) | 1u };                      // Status Stage (DIR=OUT, IOC=1)
+                txRing[0] = { setupPkt, 8u, (3u << 16) | (2u << 10) | (1u << 6) | 1u }; // Setup Stage (TRT=3 IN, IDT=1)
+                txRing[1] = { pa + 0x7000u, 18u, (1u << 16) | (3u << 10) | ((variant >= 11) ? 4u : 0u) | 1u }; // Data Stage (DIR=IN, ISP)
+                txRing[2] = { 0, 0, (4u << 10) | (1u << 5) | 1u };                      // Status Stage (DIR=OUT, IOC=1)
                 __asm__ volatile("dsb sy" ::: "memory");
                 mmioWrite32(base, dbOff + slotId * 4u, 1u); // Ring Doorbell for EP0 (target=1)
                 if (waitEvent(32u, &ev, 2000)) {
@@ -396,6 +426,12 @@ static uint32_t gPortScWrLogCount = 0;
 struct PortWrLog { uint32_t off, orig, wr; };
 static PortWrLog gPortWrRing[24] = {};
 static uint32_t gPortWrRingIdx = 0;
+struct P2TraceEntry { uint32_t dtMs, val; };
+static P2TraceEntry gP2Trace[24] = {};
+static uint32_t gP2TraceIdx = 0;
+static volatile uint32_t gFastU3Guard = 0;
+static uint64_t gP2TraceBaseNs = 0;
+static uint32_t gP2TraceLastVal = 0xffffffffu;
 static IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
 static uint32_t gSmmuBank = ~0u;
 static uint32_t gSmmuPages = 0;
@@ -476,6 +512,14 @@ static void usbU3GuardianThread(void *, wait_result_t)
             // Port 2 (USB3): direct LWS=1, PLS=0 (U0)
             uint32_t p2Off = capLens[i] + 0x410u;
             uint32_t p2 = mmioRead32(base, p2Off);
+            if (i == 1u && __atomic_load_n(&gFastU3Guard, __ATOMIC_ACQUIRE) != 0u && p2 != gP2TraceLastVal) {
+                uint64_t tNs = 0ULL;
+                absolutetime_to_nanoseconds(mach_absolute_time(), &tNs);
+                if (gP2TraceBaseNs == 0ULL) gP2TraceBaseNs = tNs;
+                uint32_t idx = __atomic_fetch_add(&gP2TraceIdx, 1u, __ATOMIC_RELAXED) % 24u;
+                gP2Trace[idx] = { static_cast<uint32_t>((tNs - gP2TraceBaseNs) / 1000000ULL), p2 };
+                gP2TraceLastVal = p2;
+            }
             if ((p2 & 1u) != 0u)
                 anyConnectedOrResuming = true;
             if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
@@ -489,12 +533,13 @@ static void usbU3GuardianThread(void *, wait_result_t)
             }
         }
 #if X1E_USB_ROUTE_IR0
+        const bool fastGuard = __atomic_load_n(&gFastU3Guard, __ATOMIC_ACQUIRE) != 0u;
         const bool anyUsb2Resuming = (usb2ResumeCountdown[0] | usb2ResumeCountdown[1] | usb2ResumeCountdown[2]) != 0u;
         uint64_t nowNs = 0ULL;
         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
         const uint64_t lastWrNs = __atomic_load_n(&gUsbLastPortScWriteNs, __ATOMIC_ACQUIRE);
         const bool recentPortSc = (lastWrNs != 0ULL) && (nowNs >= lastWrNs) && ((nowNs - lastWrNs) < 2000000000ULL);
-        const uint32_t sleepMs = x1e_usb_irq::u3GuardianSleepMs(false, anyUsb2Resuming, recentPortSc, true);
+        const uint32_t sleepMs = fastGuard ? 1u : x1e_usb_irq::u3GuardianSleepMs(false, anyUsb2Resuming, recentPortSc, true);
         if (sleepMs > 5u) {
             __atomic_store_n(&gUsbU3GuardWake, 0u, __ATOMIC_SEQ_CST);
             wait_result_t wr = assert_wait_timeout(
@@ -2172,6 +2217,9 @@ public:
             if (n < 40u) {
                 IOLog("[x1e-usb] regWrite32 PORTSC regOff=%#x orig=%#x -> wr=%#x\n", regOff, orig, value);
             }
+        } else if (offset < 0x1000u && !(regOff == 0x20u && orig == 3u) && regOff != 0x24u) {
+            uint32_t ridx = __atomic_fetch_add(&gPortWrRingIdx, 1u, __ATOMIC_RELAXED) % 24u;
+            gPortWrRing[ridx] = { ((static_cast<uint32_t>(base & 0xfffu)) << 12) | (offset & 0xfffu), orig, value };
         }
         volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
         r[offset / 4u] = value;
@@ -2501,6 +2549,19 @@ static int x1eUsbDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
             append("\n");
         }
     }
+    {
+        uint32_t total = __atomic_load_n(&gP2TraceIdx, __ATOMIC_RELAXED);
+        uint32_t show = (total < 24u) ? total : 24u;
+        uint32_t start = total - show;
+        if (show > 0) {
+            append("p2tr[%u]: ", total);
+            for (uint32_t i = start; i < total; i++) {
+                const auto &e = gP2Trace[i % 24u];
+                append("%u:%x ", e.dtMs, e.val);
+            }
+            append("\n");
+        }
+    }
     for (const auto &desc : kControllers) {
 #if X1E_USB4_HANDOFF
         if (desc.busNum == gExcludedBus ||
@@ -2662,9 +2723,24 @@ static int x1eUsbExpSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_r
     if (err || !req->newptr)
         return err;
     const auto &desc = kControllers[1]; // usb-host1 (0x0A600000)
-    if (val == 5 || val == 11) {
+    if (val == 5 || val == 11 || val == 12 || val == 13) {
         (void)armcpu_spi_set_enabled(desc.spiIntid, false);
         runRawXhciProbe(desc, val);
+        return 0;
+    }
+    if (val == 14 || val == 15) {
+        if (val == 14) {
+            gP2TraceBaseNs = 0ULL;
+            gP2TraceLastVal = 0xffffffffu;
+            __atomic_store_n(&gP2TraceIdx, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gFastU3Guard, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUsbU3GuardWake, 1u, __ATOMIC_SEQ_CST);
+            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gUsbU3GuardWake)));
+            snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "exp14 fast_u3_guard=1");
+        } else {
+            __atomic_store_n(&gFastU3Guard, 0u, __ATOMIC_RELEASE);
+            snprintf(gUsbProbeSummary, sizeof(gUsbProbeSummary), "exp15 fast_u3_guard=0");
+        }
         return 0;
     }
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
