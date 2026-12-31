@@ -945,8 +945,12 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     }
     if (!gVpu.msgScratch) return -12;
 
+    /* DecSlot[0]=480 MiB, DecSlot[1]=864 MiB: route >1080p streams (e.g. 4K 10-bit P010 ~585 MiB) to slot 1 first */
+    const bool preferLarge = (cfg.codedW > 1920u || cfg.codedH > 1088u);
+    const uint32_t firstSlot = preferLarge ? 1u : 0u;
     uint32_t slot = kMaxDecSessions;
-    for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
+    for (uint32_t k = 0; k < kMaxDecSessions; ++k) {
+        const uint32_t i = (firstSlot + k) % kMaxDecSessions;
         if (!gDecSess[i]) {
             gDecSess[i] = static_cast<DecSession *>(IOMalloc(sizeof(DecSession)));
             if (!gDecSess[i]) return -12;
