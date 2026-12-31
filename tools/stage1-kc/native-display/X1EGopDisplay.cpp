@@ -8805,12 +8805,6 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         }
         return kIOReturnSuccess;
     }
-    case kIOMessageCanSystemPowerOff:
-    case kIOMessageSystemWillPowerOff:
-    case kIOMessageSystemWillRestart:
-        if (messageArgument)
-            acknowledgeSleepWakeNotification(messageArgument);
-        return kIOReturnSuccess;
     default:
         return kIOReturnSuccess;
     }
