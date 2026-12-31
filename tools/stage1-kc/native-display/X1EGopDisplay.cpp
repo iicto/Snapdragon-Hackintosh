@@ -6427,7 +6427,10 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sleep_quiesce,
                   "X1E M3: unified peripheral sleep quiesce bitmask");
 
 // Campaign B1: Qualcomm X1E80100 GCC (0x00100000) 空闲 GDSC 分级门控与实时遥测
-static volatile uint32_t gX1EBoardGdscMode = 3u; // 默认 3 (已实机验证 UFS+USB 12路 GDSC 全收放 0 超时)，可 boot-arg/sysctl 热退回 0..2
+// 默认 2（仅关 Tier 1 UFS/USB4 + Tier 2 USB4 PCIe Tunnel）：kIOMessageSystemWillSleep 早于
+// AppleUSBXHCI::lowerOnePowerStateTo() ~400 ms，mode=3 会提前 collapse 10 路 USB GDSC (0x3ff00)，
+// 导致 timed out halting、醒后 MMIO 全 0 与 5s reset failed 死循环；mode=2 实机验收 0 错误。
+static volatile uint32_t gX1EBoardGdscMode = 2u;
 static volatile uint64_t gX1EBoardGdscSleepCnt = 0ULL;
 static x1e_board_pwr::GdscSleepState gX1EBoardGdscLast = {};
 
