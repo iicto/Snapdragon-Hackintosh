@@ -11,7 +11,7 @@ Ported from sqlsec/Snapdragon-Hackintosh PR #242 (0052-x1e-sleh-irq-null-guard.p
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -3332,10 +3332,20 @@ sleh_irq(arm_saved_state_t *state)
+@@ -3332,9 +3332,20 @@ sleh_irq(arm_saved_state_t *state)
  	PE_handle_ext_interrupt();
  #else
  	/* Run the registered interrupt handler. */
