@@ -65,6 +65,7 @@ def compute_member_uuid(data: bytes, name: str, fileoff: int):
     hasher.update(name.encode("utf-8"))
     hasher.update(b"\0")
     uuid_off = None
+    segments = []
 
     for _ in range(ncmds):
         if off + 8 > end:
@@ -84,13 +85,28 @@ def compute_member_uuid(data: bytes, name: str, fileoff: int):
             if segname_raw != b"__LINKEDIT" and seg_filesize > 0:
                 if seg_fileoff + seg_filesize > len(data):
                     raise ValueError(f"{name}: segment {segname_raw!r} exceeds file size")
-                hasher.update(segname_raw)
-                hasher.update(struct.pack("<QQQ", vmaddr, vmsize, seg_filesize))
-                hasher.update(data[seg_fileoff : seg_fileoff + seg_filesize])
+                segments.append((segname_raw, vmaddr, vmsize, seg_fileoff, seg_filesize))
         off += cmdsize
 
     if uuid_off is None:
         return None, None
+    uuid_end = uuid_off + 16
+    for segname_raw, vmaddr, vmsize, seg_fileoff, seg_filesize in segments:
+        seg_end = seg_fileoff + seg_filesize
+        hasher.update(segname_raw)
+        hasher.update(struct.pack("<QQQ", vmaddr, vmsize, seg_filesize))
+        # Real MH_FILESET __TEXT segments cover the member Mach-O header (including LC_UUID);
+        # zero out those 16 bytes during hashing so rewriting LC_UUID stays idempotent.
+        if seg_fileoff < uuid_end and uuid_off < seg_end:
+            z0 = max(seg_fileoff, uuid_off)
+            z1 = min(seg_end, uuid_end)
+            if z0 > seg_fileoff:
+                hasher.update(data[seg_fileoff:z0])
+            hasher.update(b"\0" * (z1 - z0))
+            if seg_end > z1:
+                hasher.update(data[z1:seg_end])
+        else:
+            hasher.update(data[seg_fileoff:seg_end])
     new_uuid = uuid.uuid5(uuid.NAMESPACE_OID, f"com.x1e.kc-member:{name}:{hasher.hexdigest()}")
     return uuid_off, new_uuid
 

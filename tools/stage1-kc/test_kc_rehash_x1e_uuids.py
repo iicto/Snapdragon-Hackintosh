@@ -47,15 +47,16 @@ def _build_synthetic_fileset(members):
 
         m_hdr = struct.pack("<8I", MH_MAGIC_64, CPU_TYPE_ARM64, 0x80000002, 11, 2, 24 + 72, 0, 0)
         u_cmd = struct.pack("<II", LC_UUID, 24) + init_uuid.bytes
+        total_sz = 32 + 24 + 72 + len(text_bytes)
         seg_cmd = struct.pack(
             "<II16s4Q4I",
             LC_SEGMENT_64,
             72,
             b"__TEXT".ljust(16, b"\0"),
             0xFFFF0000,
-            len(text_bytes),
-            t_off,
-            len(text_bytes),
+            total_sz,
+            m_off,
+            total_sz,
             5,
             5,
             0,
