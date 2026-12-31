@@ -117,7 +117,8 @@ static void testStormGuardAndFallbackPolicy()
     /* U3 守护线程休眠间隔验证 */
     assert(x1e_usb_irq::u3GuardianSleepMs(true, true, true, true) == 500u);
     assert(x1e_usb_irq::u3GuardianSleepMs(false, true, false, true) == 5u);
-    assert(x1e_usb_irq::u3GuardianSleepMs(false, false, true, true) == 5u);
+    assert(x1e_usb_irq::u3GuardianSleepMs(false, false, true, true) == 1u);
+    assert(x1e_usb_irq::u3GuardianSleepMs(false, true, true, true) == 1u);
     assert(x1e_usb_irq::u3GuardianSleepMs(false, false, false, true) == 1000u);
     assert(x1e_usb_irq::u3GuardianSleepMs(false, false, false, false) == 50u);
 }

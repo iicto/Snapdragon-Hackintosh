@@ -167,14 +167,17 @@ static inline bool shouldRunFallbackPoll(bool wantIrq, bool spiAttached, bool st
 
 // 裁决 route-ir0 模式下 U3 守护线程等待间隔（ms）：
 // - 系统睡眠：500 ms
-// - 正在处理 USB2 Resume 倒计时或近期（<=2s）拦截到 PORTSC 写操作：5 ms 速扫
-// - 稳态零事件：1000 ms（消除原 5ms/50ms 隐性轮询唤醒）
+// - 近期（<=2s）有 USB 中断或 PORTSC 活动：1 ms 极速守护（确保 USB3 Address Device 后 1 ms 内 U3 立即拉回 U0）
+// - 仅 USB2 Resume 倒计时：5 ms 速扫
+// - 稳态零事件：1000 ms（保持零隐性轮询唤醒）
 static inline uint32_t u3GuardianSleepMs(bool sysSleeping, bool anyUsb2Resuming,
                                          bool recentPortScWrite, bool routeIr0)
 {
     if (sysSleeping)
         return 500u;
-    if (anyUsb2Resuming || recentPortScWrite)
+    if (recentPortScWrite)
+        return 1u;
+    if (anyUsb2Resuming)
         return 5u;
     return routeIr0 ? 1000u : 50u;
 }
