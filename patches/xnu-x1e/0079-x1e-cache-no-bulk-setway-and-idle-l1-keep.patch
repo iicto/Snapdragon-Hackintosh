@@ -16,18 +16,21 @@ kernel/patches/surface-desktop/0012-a-processor-that-waits-keeps-its-cache.patch
 diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
 --- a/osfmk/arm/cpuid.c
 +++ b/osfmk/arm/cpuid.c
-@@ -512,6 +512,11 @@ do_cacheid(void)
+@@ -534,9 +534,14 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_l2size = 0;
+ 
  		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
- 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
+ 	}
  
 +#if defined(BCM2837)
-+		/* X1E multi-cluster: set/way only reaches this cluster; always maintain by VA/PA. */
-+		cpuid_cache_info_p->c_bulksize_op = 0;
++	/* X1E multi-cluster: set/way only reaches this cluster; always maintain by VA/PA. */
++	cpuid_cache_info_p->c_bulksize_op = 0;
 +#endif
 +
- 		/*
- 		 * L2 cache is actually L3, wait for it to flush
- 		 */
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+ 		uint32_t c_linesz = 64, c_assoc = 1, c_nsets = 1, c_ctype = 0x4;
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c

@@ -108,7 +108,7 @@ static constexpr uint32_t kNonPixSlotSpan = 0x06000000u; /* 96 MiB x 4 = 384 MiB
 static constexpr uint32_t kPixSlotBase    = 0x99000000u; /* [0x99000000..0xAA000000) 4x68 MiB pixel slots (covers 4K 60 MiB) */
 static constexpr uint32_t kPixSlotSpan    = 0x04400000u; /* 68 MiB per encoder slot */
 static constexpr uint32_t kDecSlotBase[kMaxDecSessions] = { 0x62000000u, 0xAA000000u };
-static constexpr uint32_t kDecSlotEnd[kMaxDecSessions]  = { 0x7E000000u, 0xE0000000u }; /* 448 MiB + 864 MiB */
+static constexpr uint32_t kDecSlotEnd[kMaxDecSessions]  = { 0x80000000u, 0xE0000000u }; /* 480 MiB + 864 MiB (recover 32 MiB gap before UC) */
 static_assert(X1E_VPU33_IOVA_WIN_BASE == 0x40000000u && X1E_VPU33_IOVA_WIN_END == 0xE0000000u);
 static_assert(x1e_vpu33::zerocopy::kZeroCopyBase == X1E_VPU33_IOVA_WIN_BASE);
 static_assert(x1e_vpu33::zerocopy::kZeroCopyEnd <= kDecSlotBase[0]);
