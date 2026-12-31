@@ -266,7 +266,7 @@ index 7cd7cd6..8b1a92c 100644
  	EL0_64_VECTOR	sync
  	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
  	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
-@@ -1047,6 +1062,134 @@ el0_serror_vector_64_long:
+@@ -1047,6 +1062,138 @@ el0_serror_vector_64_long:
  	mov		x2, #(FLEH_DISPATCH64_OPTION_NONE)
  	b		fleh_dispatch64
  
