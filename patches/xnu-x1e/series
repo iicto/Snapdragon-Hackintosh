@@ -76,7 +76,6 @@
 0075-x1e-cpuidle-latency-hold-for-scm.patch
 0076-x1e-strip-xnupost-and-vm-stats-rev.patch
 0077-x1e-reboot-clean-unmount-and-dext-budget.patch
-0078-x1e-pm-ptrauth-override-checks.patch
 0079-x1e-sleh-irq-null-guard.patch
 0080-x1e-non-trapping-user-pointer-auth.patch
 0081-x1e-vcputc-panic-trylock.patch
