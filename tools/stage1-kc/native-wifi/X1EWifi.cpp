@@ -1537,17 +1537,17 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr)
         return EPERM;
-    if (!gStatsLock)
+    if (!gStatsLock || !gStatsText)
         return ENOENT;
-    char *copy = static_cast<char *>(IOMallocData(sizeof(gStatsText)));
+    char *copy = static_cast<char *>(IOMallocData(kStatsBytes));
     if (!copy)
         return ENOMEM;
     IOSimpleLockLock(gStatsLock);
-    const size_t n = gStatsLen < sizeof(gStatsText) ? gStatsLen : sizeof(gStatsText);
+    const size_t n = gStatsLen < kStatsBytes ? gStatsLen : kStatsBytes;
     memcpy(copy, gStatsText, n);
     IOSimpleLockUnlock(gStatsLock);
     const int rc = SYSCTL_OUT(req, copy, n);
-    IOFreeData(copy, sizeof(gStatsText));
+    IOFreeData(copy, kStatsBytes);
     return rc;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -1835,7 +1835,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         char txr[160];
         char rxs[240];
         char rings[240];
-        char buf[sizeof(gStatsText)];
+        char buf[kStatsBytes];
     };
     auto *sc = static_cast<StatsScratch *>(IOMallocZero(sizeof(StatsScratch)));
     if (!sc)
@@ -1934,8 +1934,8 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         x1e_wifi_rddm::stateName(rddmSnap.state), rddmSnap.crashes,
         rddmSnap.recOk, rddmSnap.recFail, rddmSnap.consecAttempts, rddmSnap.maxAttempts,
         rddmSnap.state == x1e_wifi_rddm::State::Capped ? 1u : 0u);
-    if (n > 0) {
-        const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
+    if (n > 0 && gStatsLock && gStatsText) {
+        const size_t len = static_cast<size_t>(n) < kStatsBytes ? static_cast<size_t>(n) : kStatsBytes - 1;
         IOSimpleLockLock(gStatsLock);
         memcpy(gStatsText, sc->buf, len);
         gStatsText[len] = '\0';
@@ -1979,6 +1979,7 @@ void worker(void *, wait_result_t)
     xlog("worker: nw_wifi_start\n");
     gControlLock = IOLockAlloc();
     gStatsLock = IOSimpleLockAlloc();
+    gStatsText = static_cast<char *>(IOMallocZero(kStatsBytes));
     gWifiRddmLock = IOSimpleLockAlloc();
     gWifiRddmScratch = static_cast<uint8_t *>(IOMallocData(x1e_wifi_rddm::kScratchBytes));
     gWifiRddmReport = static_cast<x1e_wifi_rddm::DecodeReport *>(IOMallocData(sizeof(x1e_wifi_rddm::DecodeReport)));
