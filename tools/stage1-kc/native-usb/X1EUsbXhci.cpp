@@ -155,7 +155,7 @@ static char gUsbProbeSummary[512] = "none";
 
 // Self-contained raw xHCI probe (HCRST -> No-Op -> Enable Slot -> Address Device -> GET_DESCRIPTOR(18))
 // on a connected port to isolate whether 0xe00002ed comes from hardware/PHY/SMMU or AppleUSBXHCI config.
-static void runRawXhciProbe(const X1EDwc3Desc &desc)
+static void runRawXhciProbe(const X1EDwc3Desc &desc, int variant = 0)
 {
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kXhciWindowBytes, kIODirectionInOut);
     if (!md) return;
@@ -232,9 +232,13 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
     mmioWrite64HiLo(base, ir0 + 0x10u, pa + 0x3000u); // ERSTBA
     mmioWrite32(base, ir0 + 0x00u, 2u); // IMAN.IE = 1
 
-    // Start controller (RS=1)
-    mmioWrite32(base, capLen + 0x00u, 1u);
+    // Start controller (RS=1; variant 11 mimics AppleUSBXHCI USBCMD=0xd INTE=1 HSEE=1)
+    mmioWrite32(base, capLen + 0x00u, (variant == 11) ? 0xdu : 1u);
     for (int i = 0; i < 50 && (mmioRead32(base, capLen + 0x04u) & 1u); i++) IOSleep(1);
+    if (variant == 11 && maxPorts >= 2u) {
+        uint32_t cur = mmioRead32(base, capLen + 0x410u);
+        mmioWrite32(base, capLen + 0x410u, (cur & 0x0E000200u) | 0x0E000200u);
+    }
 
     uint32_t evtIdx = 0, evtCycle = 1;
     char pbuf[240];
@@ -348,7 +352,7 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
                 // Setup packet: bmReqType=0x80, bReq=0x06, wValue=0x0100, wIndex=0, wLength=18
                 uint64_t setupPkt = 0x0012000001000680ULL;
                 ep0Ring[0] = { setupPkt, 8u, (3u << 16) | (2u << 10) | (1u << 6) | 1u }; // Setup Stage (TRT=3 IN, IDT=1)
-                ep0Ring[1] = { pa + 0x7000u, 18u, (1u << 16) | (3u << 10) | 1u };        // Data Stage (DIR=IN)
+                ep0Ring[1] = { pa + 0x7000u, 18u, (1u << 16) | (3u << 10) | ((variant == 11) ? 4u : 0u) | 1u }; // Data Stage (DIR=IN, ISP)
                 ep0Ring[2] = { 0, 0, (4u << 10) | (1u << 5) | 1u };                      // Status Stage (DIR=OUT, IOC=1)
                 __asm__ volatile("dsb sy" ::: "memory");
                 mmioWrite32(base, dbOff + slotId * 4u, 1u); // Ring Doorbell for EP0 (target=1)
@@ -2146,8 +2150,10 @@ public:
         if (isUsbCmd) {
             // USBCMD: clear EU3S (bit 10)
             value &= ~(1u << 10);
-            uint32_t ridx = __atomic_fetch_add(&gPortWrRingIdx, 1u, __ATOMIC_RELAXED) % 24u;
-            gPortWrRing[ridx] = { regOff, orig, value };
+            if (orig != 3u) {
+                uint32_t ridx = __atomic_fetch_add(&gPortWrRingIdx, 1u, __ATOMIC_RELAXED) % 24u;
+                gPortWrRing[ridx] = { regOff, orig, value };
+            }
         } else if (isPortSc) {
             // PORTSC: block LWS=1 && PLS=3 (U3 Suspend), keeping port active in U0
             if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
@@ -2656,9 +2662,9 @@ static int x1eUsbExpSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_r
     if (err || !req->newptr)
         return err;
     const auto &desc = kControllers[1]; // usb-host1 (0x0A600000)
-    if (val == 5) {
+    if (val == 5 || val == 11) {
         (void)armcpu_spi_set_enabled(desc.spiIntid, false);
-        runRawXhciProbe(desc);
+        runRawXhciProbe(desc, val);
         return 0;
     }
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
