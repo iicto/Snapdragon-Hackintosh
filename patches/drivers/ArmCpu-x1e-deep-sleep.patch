@@ -291,9 +291,9 @@
    uint64_t value = 0;
    __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
  }
-@@ -933,3 +1132,78 @@
-   }
-   return 0;
+@@ -1012,3 +1211,78 @@
+   armcpuSpiUnlockIrqRestore (daif);
+   return kIOReturnSuccess;
  }
 +
 +/* 导出给 osfmk/arm64/x1e_s2idle.c 的 XNU 12377 原生 CPU 上下线与主核系统深睡控制接口 */
