@@ -138,6 +138,7 @@ uint32_t gWifiIrqCpu = x1e_wifi_offload::kDefaultWifiIrqCpu;
 uint32_t gWifiIrqCpuApplied = 0u;
 // M1: Wi-Fi 睡眠分级开关：0=旧轮询停放，1=同步关AWDL+关射频+屏SPI141+停放，2=完整排队式 MHI M3（免重载固件）
 volatile uint32_t gWifiSleepMode = 2u;
+volatile uint32_t gWifiDriverReady = 0u;
 volatile uint32_t gWifiParkRequested = 0u;
 volatile uint32_t gWifiWorkerParked = 0u;
 volatile uint32_t gWifiSuspended = 0u;
