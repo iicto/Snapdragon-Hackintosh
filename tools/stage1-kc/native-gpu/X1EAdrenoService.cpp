@@ -1376,12 +1376,6 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
         return kIOReturnSuccess;
     }
 
-    if (!fGate) return kIOReturnNotReady;
-    IORWLockRead(fGate);
-    if (fClosing) {
-        IORWLockUnlock(fGate);
-        return kIOReturnNotOpen;
-    }
     if (!fLock || !fBos) {
         IORWLockUnlock(fGate);
         return kIOReturnNotOpen;
