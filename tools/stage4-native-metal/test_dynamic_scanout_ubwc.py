@@ -53,8 +53,12 @@ def main() -> None:
         assert "(surfFourCC == 0x26424741u /* '&BGA' */ && planeCount <= 2u)" in mm_text
         assert "ubwc.total_bo_bytes == 21757952ULL" not in mm_text, \
             "hardcoded 2944x1840 scanout UBWC constants must be replaced with dynamic layout"
-        # Strict orthogonality: zero 10-bit or '&b38' code mixed in
-        assert "0x26623338u" not in mm_text
+        # Strict orthogonality: zero 10-bit or '&b38' code mixed into scanout UBWC helpers
+        # (patch_lossless_b38_pitch() intentionally keeps '&b38' 16-line linear pitch accounting).
+        elig_pos = mm_text.index("nm_v2_validate_scanout_ubwc4_layout(")
+        elig_end = mm_text.index("static void nm_v2_release_scanout_ubwc_root", elig_pos) if "static void nm_v2_release_scanout_ubwc_root" in mm_text[elig_pos:] else elig_pos + 8000
+        assert "0x26623338u" not in mm_text[elig_pos:elig_end], \
+            "scanout UBWC helpers must not mix in '&b38' 10-bit compression"
         assert "SCANOUT_UBWC_10BIT" not in mm_text
         print("  [PASS] 01_dynamic_scanout_ubwc_and_bga_markers_and_orphan_removed")
 

@@ -641,8 +641,22 @@ def cabi_source(text):
     if (ctx->ir3->gen >= 7) {""",
     )
     return replace_once(text, "    return sRev.c_str();", """
-    static const std::string sYogaRev = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam";
-    return sYogaRev.c_str();""")
+    const char *no_sl_env = std::getenv("NM_AIR_NO_UNROLL_SHORT_LOOPS");
+    const bool no_short_loop = (no_sl_env && no_sl_env[0] == '1' && no_sl_env[1] == '\\0');
+    const char *no_f16_div_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+    const bool no_f16_div = (no_f16_div_env && no_f16_div_env[0] && no_f16_div_env[0] != '0');
+    if (!no_f16_div && !no_short_loop) {
+        static const std::string kYogaBase = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam";
+        return kYogaBase.c_str();
+    }
+    static const std::string kYogaVariants[4] = {
+        sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam",
+        sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam-nof16div",
+        sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam-noshortloop",
+        sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam-nof16div-noshortloop",
+    };
+    const unsigned mask = (no_f16_div ? 1u : 0u) | (no_short_loop ? 2u : 0u);
+    return kYogaVariants[mask].c_str();""")
 
 
 def bitcode_reader_source(text):
@@ -890,11 +904,177 @@ static inline bool x1e_shared_ro_ssbo_slot_safe(const X1ERoSsboBindingAnalysis &
 
     text = replace_once(text, old_promote_body, new_promote_body)
     # Both FTZ passes widen the runtime divisor. Preserve the local explicit opt-out.
-    return replace_once(text, "            promote_fp16_subnormal_chains(s);", '''
+    text = replace_once(text, "            promote_fp16_subnormal_chains(s);", '''
             // Both FTZ passes widen the runtime divisor. Preserve the local explicit opt-out.
             const char *opt_out = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
             if (!opt_out || !opt_out[0] || opt_out[0] == '0')
                 promote_fp16_subnormal_chains(s);''')
+    # PR #221 (5f16a4a): short-loop unroll 6 hardenings (escape hatch, null checks,
+    # preheader block-type guard, 64-bit cost overflow, stack FoldsChecker, early break).
+    text = replace_once(
+        text,
+        """// LLVM turns `for (i = 0; i < 2; i++)` into a loop driven by a boolean phi that is one constant on the first
+// iteration and the other one afterwards. nir_loop_analyze only understands comparisons with a counter, so such a loop
+// has no known trip count and is never unrolled. Give it a counter.
+bool canonicalize_first_iteration_loops(nir_shader *nir) {
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        bool impl_progress = false;
+        nir_foreach_block(header, impl) {
+            nir_cf_node *parent = header->cf_node.parent;
+            if (parent->type != nir_cf_node_loop) continue;
+            nir_loop *loop = nir_cf_node_as_loop(parent);
+            if (nir_loop_first_block(loop) != header || nir_loop_has_continue_construct(loop)) continue;
+            nir_block *preheader = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));""",
+        """static inline bool x1e_short_loop_unroll_disabled_eval(const char *env) {
+    return env && env[0] == '1' && env[1] == '\\0';
+}
+
+static inline bool x1e_short_loop_cost_within_budget(uint32_t instr_cost,
+                                                     uint32_t max_trip_count,
+                                                     uint32_t max_trips,
+                                                     uint64_t max_cost) {
+    if (max_trip_count > max_trips) return false;
+    return static_cast<uint64_t>(instr_cost) * (static_cast<uint64_t>(max_trip_count) + 1ULL) <= max_cost;
+}
+
+// LLVM turns `for (i = 0; i < 2; i++)` into a loop driven by a boolean phi that is one constant on the first
+// iteration and the other one afterwards. nir_loop_analyze only understands comparisons with a counter, so such a loop
+// has no known trip count and is never unrolled. Give it a counter.
+bool canonicalize_first_iteration_loops(nir_shader *nir) {
+    if (!nir || x1e_short_loop_unroll_disabled_eval(std::getenv("NM_AIR_NO_UNROLL_SHORT_LOOPS"))) {
+        return false;
+    }
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        bool impl_progress = false;
+        nir_foreach_block(header, impl) {
+            nir_cf_node *parent = header->cf_node.parent;
+            if (!parent || parent->type != nir_cf_node_loop) continue;
+            nir_loop *loop = nir_cf_node_as_loop(parent);
+            if (nir_loop_first_block(loop) != header || nir_loop_has_continue_construct(loop)) continue;
+            nir_cf_node *prev_node = nir_cf_node_prev(&loop->cf_node);
+            if (!prev_node || prev_node->type != nir_cf_node_block) continue;
+            nir_block *preheader = nir_cf_node_as_block(prev_node);""",
+    )
+    text = replace_once(
+        text,
+        """void unroll_short_loops_over_local_arrays(nir_shader *nir) {
+    constexpr unsigned kMaxTrips = 4u;
+    constexpr unsigned kMaxCost = 8192u;
+    nir_foreach_function_impl(impl, nir) {
+        nir_metadata_require(impl, nir_metadata_loop_analysis, nir->options->force_indirect_unrolling,
+                             nir->options->force_indirect_unrolling_sampler);
+        nir_foreach_block(header, impl) {
+            nir_cf_node *parent = header->cf_node.parent;
+            if (parent->type != nir_cf_node_loop) continue;
+            nir_loop *loop = nir_cf_node_as_loop(parent);
+            const nir_loop_info *info = loop->info;
+            if (nir_loop_first_block(loop) != header || loop->control != nir_loop_control_none || !info ||
+                !info->exact_trip_count_known || info->max_trip_count > kMaxTrips ||
+                info->instr_cost * (info->max_trip_count + 1u) > kMaxCost)
+                continue;
+
+            // Made of constants and of header phis that start at a constant and are updated with constants.
+            std::function<bool(nir_def *, unsigned)> folds = [&](nir_def *def, unsigned depth) -> bool {
+                if (nir_def_is_const(def)) return true;
+                if (depth == 0u) return false;
+                nir_instr *instr = nir_def_instr(def);
+                if (instr->type == nir_instr_type_phi) {
+                    if (instr->block != header) return false;
+                    nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+                        if (nir_src_is_const(src->src)) continue;
+                        nir_instr *update = nir_def_instr(src->src.ssa);
+                        if (update->type != nir_instr_type_alu) return false;
+                        nir_alu_instr *alu = nir_instr_as_alu(update);
+                        for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+                            if (alu->src[i].src.ssa != def && !nir_src_is_const(alu->src[i].src)) return false;
+                    }
+                    return true;
+                }
+                if (instr->type != nir_instr_type_alu) return false;
+                nir_alu_instr *alu = nir_instr_as_alu(instr);
+                for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+                    if (!folds(alu->src[i].src.ssa, depth - 1u)) return false;
+                return true;
+            };
+            bool helps = false;
+            nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_deref) continue;
+                    nir_deref_instr *deref = nir_instr_as_deref(instr);
+                    helps |= deref->deref_type == nir_deref_type_array &&
+                             nir_deref_mode_is(deref, nir_var_function_temp) &&
+                             !nir_src_is_const(deref->arr.index) && folds(deref->arr.index.ssa, 8u);
+                }
+            }
+            if (helps) loop->control = nir_loop_control_unroll;""",
+        """void unroll_short_loops_over_local_arrays(nir_shader *nir) {
+    if (!nir || !nir->options ||
+        x1e_short_loop_unroll_disabled_eval(std::getenv("NM_AIR_NO_UNROLL_SHORT_LOOPS"))) {
+        return;
+    }
+    constexpr uint32_t kMaxTrips = 4u;
+    constexpr uint64_t kMaxCost = 8192ULL;
+    nir_foreach_function_impl(impl, nir) {
+        nir_metadata_require(impl, nir_metadata_loop_analysis, nir->options->force_indirect_unrolling,
+                             nir->options->force_indirect_unrolling_sampler);
+        nir_foreach_block(header, impl) {
+            nir_cf_node *parent = header->cf_node.parent;
+            if (!parent || parent->type != nir_cf_node_loop) continue;
+            nir_loop *loop = nir_cf_node_as_loop(parent);
+            const nir_loop_info *info = loop->info;
+            if (nir_loop_first_block(loop) != header || loop->control != nir_loop_control_none || !info ||
+                !info->exact_trip_count_known ||
+                !x1e_short_loop_cost_within_budget(info->instr_cost, info->max_trip_count, kMaxTrips, kMaxCost))
+                continue;
+
+            // Made of constants and of header phis that start at a constant and are updated with constants.
+            struct FoldsChecker {
+                nir_block *header;
+                bool check(nir_def *def, unsigned depth) const {
+                    if (!def) return false;
+                    if (nir_def_is_const(def)) return true;
+                    if (depth == 0u) return false;
+                    nir_instr *instr = nir_def_instr(def);
+                    if (instr->type == nir_instr_type_phi) {
+                        if (instr->block != header) return false;
+                        nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+                            if (nir_src_is_const(src->src)) continue;
+                            if (!src->src.ssa) return false;
+                            nir_instr *update = nir_def_instr(src->src.ssa);
+                            if (update->type != nir_instr_type_alu) return false;
+                            nir_alu_instr *alu = nir_instr_as_alu(update);
+                            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+                                if (alu->src[i].src.ssa != def && !nir_src_is_const(alu->src[i].src)) return false;
+                        }
+                        return true;
+                    }
+                    if (instr->type != nir_instr_type_alu) return false;
+                    nir_alu_instr *alu = nir_instr_as_alu(instr);
+                    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+                        if (!check(alu->src[i].src.ssa, depth - 1u)) return false;
+                    return true;
+                }
+            } folds{header};
+            bool helps = false;
+            nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+                if (helps) break;
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_deref) continue;
+                    nir_deref_instr *deref = nir_instr_as_deref(instr);
+                    if (deref->deref_type == nir_deref_type_array &&
+                        nir_deref_mode_is(deref, nir_var_function_temp) &&
+                        !nir_src_is_const(deref->arr.index) &&
+                        folds.check(deref->arr.index.ssa, 8u)) {
+                        helps = true;
+                        break;
+                    }
+                }
+            }
+            if (helps) loop->control = nir_loop_control_unroll;""",
+    )
+    return text
 
 
 def prepare(source, output):

@@ -1417,9 +1417,410 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = upgrade_iosurface_index_and_pr222_203_fixes(text)
     text = harden_sysmem_policy_and_remove_vfs_polling(text)
     text = upgrade_dynamic_scanout_ubwc_and_bga(text)
+    text = upgrade_resource_completion_sync(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
+
+def upgrade_resource_completion_sync(text):
+    """PR #182 (512c5d5): 32-slot inline GPU-use tracker + single-fence Dekker wakeup.
+
+    Replaces the baseline _gpuUsesHeld std::vector + 2*N seq_cst barriers + extra commit lock
+    with inline _gpuUsesInline[32] (overflowing only above 32 unique resources), relaxed fetch_add
+    + single release fence inside the existing commit NMV2_LOCK, and lock-free release outside
+    NMV2_LOCK (while objc_precise_lifetime snapshots keep counters alive) with at most one
+    Dekker seq_cst fence on 1->0 drain.
+    """
+    text = replace_once(
+        text,
+        """// ============================================================================
+// GPU use tracking behind -[MTLResource isComplete] / isWriteComplete / waitUntilComplete
+// ============================================================================
+// Apple's OpenGL layer asks these before it reads, rewrites or recycles a resource from the CPU, so
+// they must stay NO from -commit until the GPU has finished. Each committed command buffer holds one
+// count on every resource it retained and drops it when it completes. Views share the counter of
+// the resource that owns the storage. Reads and writes are not told apart.
+static std::mutex gNMV2GpuUseMutex;
+static std::condition_variable gNMV2GpuUseCond;
+static std::atomic<uint32_t> gNMV2GpuUseWaiters{0u};
+
+static inline std::atomic<uint32_t> *nm_v2_gpu_use_counter(__unsafe_unretained id obj) {
+    static Class const sTexCls = [NMV2Texture class];
+    static Class const sBufCls = [NMV2Buffer class];
+    static Class const sHeapCls = [NMV2Heap class];
+    const Class cls = object_getClass(obj);
+    if (cls == sTexCls) {
+        __unsafe_unretained NMV2Texture *t = (NMV2Texture *)obj;
+        while (t->_parentTexture) t = t->_parentTexture;
+        return t->_parentBuffer ? &t->_parentBuffer->_gpuUses : &t->_gpuUses;
+    }
+    if (cls == sBufCls) return &((NMV2Buffer *)obj)->_gpuUses;
+    if (cls == sHeapCls) return &((NMV2Heap *)obj)->_gpuUses;
+    return nullptr;
+}
+
+static inline bool nm_v2_gpu_use_pending(__unsafe_unretained id obj, __unsafe_unretained NMV2Heap *heap) {
+    std::atomic<uint32_t> *const uses = nm_v2_gpu_use_counter(obj);
+    return (uses && uses->load(std::memory_order_seq_cst) != 0u) ||
+           (heap && heap->_gpuUses.load(std::memory_order_seq_cst) != 0u);
+}
+
+static void nm_v2_gpu_uses_end(std::vector<std::atomic<uint32_t> *> &uses) {
+    bool drained = false;
+    for (std::atomic<uint32_t> *c : uses) {
+        if (c->fetch_sub(1u, std::memory_order_seq_cst) == 1u) drained = true;
+    }
+    uses.clear();
+    if (drained && gNMV2GpuUseWaiters.load(std::memory_order_seq_cst) != 0u) {
+        std::lock_guard<std::mutex> g(gNMV2GpuUseMutex);
+        gNMV2GpuUseCond.notify_all();
+    }
+}
+
+// Waits until no committed command buffer uses the resource. Command buffers complete on the queues
+// checked below, so waiting there could never succeed; those callers rely on the device idle wait.
+static void nm_v2_gpu_use_wait(__unsafe_unretained id obj, __unsafe_unretained NMV2Heap *heap,
+                               __unsafe_unretained NMV2DeviceState *st) {
+    if (!st || !nm_v2_gpu_use_pending(obj, heap)) return;
+    void *const stPtr = (__bridge void *)st;
+    if (dispatch_get_specific(&kNMV2CompletionQueueKey) == stPtr ||
+        dispatch_get_specific(&kNMV2PresentQueueKey) == stPtr ||
+        dispatch_get_specific(&kNMV2SubmitQueueKey) != nullptr ||
+        (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread())) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(gNMV2GpuUseMutex);
+    gNMV2GpuUseWaiters.fetch_add(1u, std::memory_order_seq_cst);
+    (void)gNMV2GpuUseCond.wait_for(lk, std::chrono::nanoseconds(nm_v2_fence_wait_timeout_ns()),
+                                   [&] { return !nm_v2_gpu_use_pending(obj, heap); });
+    gNMV2GpuUseWaiters.fetch_sub(1u, std::memory_order_seq_cst);
+}""",
+        """// ============================================================================
+// Zero-alloc single-fence GPU use tracking behind isComplete / waitUntilComplete
+// ============================================================================
+// Apple's OpenGL layer asks these before it reads, rewrites or recycles a resource from the CPU, so
+// they must stay NO from -commit until the GPU has finished. Each committed command buffer holds one
+// count on every resource it retained and drops it on completion. Views share the counter of the
+// resource that owns the storage. Up to 32 counters stay inline on NMV2CommandBuffer (zero heap
+// allocation on the hot submit path), committing with relaxed fetch_add + one release fence and
+// releasing outside NMV2_LOCK with release fetch_sub + one Dekker seq_cst fence on 1->0 drain.
+static std::mutex gNMV2GpuUseMutex;
+static std::condition_variable gNMV2GpuUseCond;
+static std::atomic<uint32_t> gNMV2GpuUseWaiters{0u};
+static constexpr uint32_t kNMV2GpuUsesInlineCap = 32u;
+
+static inline std::atomic<uint32_t> *nm_v2_gpu_use_counter(__unsafe_unretained id obj) {
+    if (!obj) return nullptr;
+    static Class const sTexCls = [NMV2Texture class];
+    static Class const sBufCls = [NMV2Buffer class];
+    static Class const sHeapCls = [NMV2Heap class];
+    const Class cls = object_getClass(obj);
+    if (cls == sTexCls) {
+        __unsafe_unretained NMV2Texture *t = (NMV2Texture *)obj;
+        for (unsigned d = 0u; t->_parentTexture && d < 16u; ++d) {
+            t = t->_parentTexture;
+        }
+        return t->_parentBuffer ? &t->_parentBuffer->_gpuUses : &t->_gpuUses;
+    }
+    if (cls == sBufCls) return &((NMV2Buffer *)obj)->_gpuUses;
+    if (cls == sHeapCls) return &((NMV2Heap *)obj)->_gpuUses;
+    return nullptr;
+}
+
+static inline bool nm_v2_gpu_use_pending(__unsafe_unretained id obj,
+                                         __unsafe_unretained NMV2Heap *heap) {
+    std::atomic<uint32_t> *const uses = nm_v2_gpu_use_counter(obj);
+    return (uses && uses->load(std::memory_order_acquire) != 0u) ||
+           (heap && heap->_gpuUses.load(std::memory_order_acquire) != 0u);
+}
+
+static inline void nm_v2_gpu_uses_end(std::atomic<uint32_t> *const *inlineUses,
+                                      uint32_t inlineCount,
+                                      std::vector<std::atomic<uint32_t> *> &overflowUses) {
+    bool drained = false;
+    for (uint32_t i = 0u; i < inlineCount; ++i) {
+        if (inlineUses[i]->fetch_sub(1u, std::memory_order_release) == 1u) drained = true;
+    }
+    for (std::atomic<uint32_t> *c : overflowUses) {
+        if (c->fetch_sub(1u, std::memory_order_release) == 1u) drained = true;
+    }
+    overflowUses.clear();
+    if (drained) {
+        // Dekker pair with nm_v2_gpu_use_wait's seq_cst fence: guarantees zero missed wakeups
+        // with at most one seq_cst fence per command buffer completion.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (gNMV2GpuUseWaiters.load(std::memory_order_relaxed) != 0u) {
+            std::lock_guard<std::mutex> g(gNMV2GpuUseMutex);
+            gNMV2GpuUseCond.notify_all();
+        }
+    }
+}
+
+// Waits until no committed command buffer uses the resource. Command buffers complete on the queues
+// checked below, so waiting there could never succeed; those callers rely on the device idle wait.
+static void nm_v2_gpu_use_wait(__unsafe_unretained id obj, __unsafe_unretained NMV2Heap *heap,
+                               __unsafe_unretained NMV2DeviceState *st) {
+    if (!st || !nm_v2_gpu_use_pending(obj, heap)) return;
+    void *const stPtr = (__bridge void *)st;
+    if (dispatch_get_specific(&kNMV2CompletionQueueKey) == stPtr ||
+        dispatch_get_specific(&kNMV2PresentQueueKey) == stPtr ||
+        dispatch_get_specific(&kNMV2SubmitQueueKey) != nullptr ||
+        (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread())) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(gNMV2GpuUseMutex);
+    gNMV2GpuUseWaiters.fetch_add(1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    (void)gNMV2GpuUseCond.wait_for(lk, std::chrono::nanoseconds(nm_v2_fence_wait_timeout_ns()),
+                                   [&] { return !nm_v2_gpu_use_pending(obj, heap); });
+    gNMV2GpuUseWaiters.fetch_sub(1u, std::memory_order_relaxed);
+}""",
+    )
+    text = replace_once(
+        text,
+        "    std::vector<std::atomic<uint32_t> *> _gpuUsesHeld; // counters owned by objects in _retainedObjects\n    BOOL _gpuUsesBegun;",
+        "    std::atomic<uint32_t> *_gpuUsesInline[kNMV2GpuUsesInlineCap];\n    uint32_t _gpuUsesInlineCount;\n    std::vector<std::atomic<uint32_t> *> _gpuUsesOverflow;\n    BOOL _gpuUsesBegun;",
+    )
+    text = replace_once(text, "- (void)_beginGpuUses;\n", "")
+    text = replace_once(
+        text,
+        "static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,",
+        """static inline void nm_v2_cb_note_gpu_use_obj(__unsafe_unretained NMV2CommandBuffer *cb,
+                                             __unsafe_unretained id obj) {
+    if (!cb || !obj || cb->_gpuUsesBegun) return;
+    std::atomic<uint32_t> *const c = nm_v2_gpu_use_counter(obj);
+    if (!c) return;
+    if (__builtin_expect(cb->_gpuUsesInlineCount < kNMV2GpuUsesInlineCap, 1)) {
+        cb->_gpuUsesInline[cb->_gpuUsesInlineCount++] = c;
+    } else {
+        cb->_gpuUsesOverflow.push_back(c);
+    }
+}
+
+static inline void nm_v2_cb_begin_gpu_uses_locked(__unsafe_unretained NMV2CommandBuffer *cb) {
+    if (!cb || cb->_gpuUsesBegun || cb->_completing || cb->_finished) return;
+    cb->_gpuUsesBegun = YES;
+    const uint32_t inlineN = cb->_gpuUsesInlineCount;
+    if (__builtin_expect(inlineN == 0u && cb->_gpuUsesOverflow.empty(), 1)) return;
+    for (uint32_t i = 0u; i < inlineN; ++i) {
+        cb->_gpuUsesInline[i]->fetch_add(1u, std::memory_order_relaxed);
+    }
+    for (std::atomic<uint32_t> *c : cb->_gpuUsesOverflow) {
+        c->fetch_add(1u, std::memory_order_relaxed);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,""",
+    )
+    text = replace_once(
+        text,
+        "            cb->_x1eHasMultiPlane = YES;\n    }",
+        "            cb->_x1eHasMultiPlane = YES;\n    }\n    nm_v2_cb_note_gpu_use_obj(cb, obj);",
+    )
+    text = replace_once(
+        text,
+        """                [cmdBuf->_curBatchDeferredUboCopies addObject:dc];
+                [cmdBuf->_retainedObjects addObject:deferredStage];
+                [cmdBuf->_retainedObjects addObject:buf];""",
+        """                [cmdBuf->_curBatchDeferredUboCopies addObject:dc];
+                [cmdBuf->_retainedObjects addObject:deferredStage];
+                [cmdBuf->_retainedObjects addObject:buf];
+                nm_v2_cb_note_gpu_use_obj(cmdBuf, buf);""",
+    )
+    text = replace_once(
+        text,
+        """        [cmdBuf->_commitTimeUboCopies addObject:commitCopy];
+        [cmdBuf->_retainedObjects addObject:buf];""",
+        """        [cmdBuf->_commitTimeUboCopies addObject:commitCopy];
+        [cmdBuf->_retainedObjects addObject:buf];
+        nm_v2_cb_note_gpu_use_obj(cmdBuf, buf);""",
+    )
+    text = replace_once(text, "    [cb _beginGpuUses];\n", "")
+    text = replace_once(
+        text,
+        """            if (cb->_status < MTLCommandBufferStatusCommitted) {
+                cb->_status = MTLCommandBufferStatusCommitted;
+            }
+            cb->_waitFlagAtCommit = cb->_hasEventWaits;""",
+        """            if (cb->_status < MTLCommandBufferStatusCommitted) {
+                cb->_status = MTLCommandBufferStatusCommitted;
+            }
+            nm_v2_cb_begin_gpu_uses_locked(cb);
+            cb->_waitFlagAtCommit = cb->_hasEventWaits;""",
+    )
+    text = replace_once(
+        text,
+        """// Runs inside -commit, before the command buffer can be submitted, so that a caller which asks
+// -isComplete right after -commit already sees the use.
+- (void)_beginGpuUses {
+    NMV2_LOCK(self) {
+        if (_gpuUsesBegun || _completing || _finished) return;
+        _gpuUsesBegun = YES;
+        _gpuUsesHeld.reserve(_retainedObjects.count);
+        for (__unsafe_unretained id obj in _retainedObjects) {
+            if (std::atomic<uint32_t> *c = nm_v2_gpu_use_counter(obj)) {
+                c->fetch_add(1u, std::memory_order_seq_cst);
+                _gpuUsesHeld.push_back(c);
+            }
+        }
+    }
+}
+""",
+        "",
+    )
+    text = replace_once(
+        text,
+        """    NMV2_LOCK(self) {
+        [_retainedObjects addObject:allocs];
+    }""",
+        """    NMV2_LOCK(self) {
+        [_retainedObjects addObject:allocs];
+        for (id a in allocs) {
+            nm_v2_cb_note_gpu_use_obj(self, a);
+        }
+    }""",
+    )
+    text = replace_once(
+        text,
+        """        [_retainedObjects addObject:nmTex];
+        _hasGpuCommands = YES;""",
+        """        nm_v2_cb_retain_fast(self, nmTex);
+        _hasGpuCommands = YES;""",
+    )
+    text = replace_once(
+        text,
+        """    __attribute__((objc_precise_lifetime)) NSArray *toQuarantine = nil;
+    NMV2_LOCK(self) {""",
+        """    __attribute__((objc_precise_lifetime)) NSArray *toQuarantine = nil;
+    std::atomic<uint32_t> *inlineUsesCopy[kNMV2GpuUsesInlineCap];
+    uint32_t inlineUsesCount = 0u;
+    std::vector<std::atomic<uint32_t> *> overflowUsesCopy;
+    NMV2_LOCK(self) {""",
+    )
+    text = replace_once(
+        text,
+        "        nm_v2_gpu_uses_end(_gpuUsesHeld); // while _retainedObjects still keeps the counters alive",
+        """        if (_gpuUsesBegun) {
+            inlineUsesCount = _gpuUsesInlineCount;
+            if (inlineUsesCount > 0u) {
+                std::memcpy(inlineUsesCopy, _gpuUsesInline,
+                            inlineUsesCount * sizeof(inlineUsesCopy[0]));
+                _gpuUsesInlineCount = 0u;
+            }
+            overflowUsesCopy.swap(_gpuUsesOverflow);
+        } else {
+            _gpuUsesInlineCount = 0u;
+            _gpuUsesOverflow.clear();
+        }""",
+    )
+    text = replace_once(
+        text,
+        """        [_retainedObjects removeAllObjects];
+        memset(_retainedRecent, 0, sizeof(_retainedRecent));
+    }
+    if (toQuarantine.count > 0 && recycleSt) {""",
+        """        [_retainedObjects removeAllObjects];
+        memset(_retainedRecent, 0, sizeof(_retainedRecent));
+    }
+    if (inlineUsesCount > 0u || !overflowUsesCopy.empty()) {
+        nm_v2_gpu_uses_end(inlineUsesCopy, inlineUsesCount, overflowUsesCopy);
+    }
+    if (toQuarantine.count > 0 && recycleSt) {""",
+    )
+    text = replace_once(text, "    [self _beginGpuUses];\n", "")
+    text = replace_once(
+        text,
+        """            _committedFlag = YES;
+            shouldRun = YES;
+        }
+    }
+    if (shouldRun) {""",
+        """            _committedFlag = YES;
+            shouldRun = YES;
+        }
+        nm_v2_cb_begin_gpu_uses_locked(self);
+    }
+    if (shouldRun) {""",
+    )
+    text = replace_once(
+        text,
+        "    nm_v2_gpu_uses_end(_gpuUsesHeld);",
+        """    if (_gpuUsesBegun && (_gpuUsesInlineCount > 0u || !_gpuUsesOverflow.empty())) {
+        nm_v2_gpu_uses_end(_gpuUsesInline, _gpuUsesInlineCount, _gpuUsesOverflow);
+        _gpuUsesInlineCount = 0u;
+    }""",
+    )
+    # Route direct _cmdBuf->_retainedObjects adds through nm_v2_cb_retain_fast / nm_v2_cb_note_gpu_use_obj.
+    for old_s, new_s in (
+        (
+            "    [_cmdBuf->_retainedObjects addObject:b];\n    const int32_t frc = nm_v2_batch_blit_fill_buffer(",
+            "    nm_v2_cb_retain_fast(_cmdBuf, b);\n    const int32_t frc = nm_v2_batch_blit_fill_buffer(",
+        ),
+        (
+            "    [_cmdBuf->_retainedObjects addObject:b];\n\n    // Exact 4-byte aligned range:",
+            "    nm_v2_cb_retain_fast(_cmdBuf, b);\n\n    // Exact 4-byte aligned range:",
+        ),
+        (
+            "    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];\n    const int32_t crc = nm_v2_batch_blit_copy_buffer(",
+            "    nm_v2_cb_retain_fast(_cmdBuf, s);\n    nm_v2_cb_retain_fast(_cmdBuf, d);\n    const int32_t crc = nm_v2_batch_blit_copy_buffer(",
+        ),
+        (
+            "    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];\n    [_cmdBuf->_retainedObjects addObject:stage];\n    int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(",
+            "    nm_v2_cb_retain_fast(_cmdBuf, s);\n    nm_v2_cb_retain_fast(_cmdBuf, d);\n    [_cmdBuf->_retainedObjects addObject:stage];\n    int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(",
+        ),
+        (
+            "            [_cmdBuf->_retainedObjects addObject:s];\n            [_cmdBuf->_retainedObjects addObject:d];\n            const int32_t crc = nm_v2_batch_blit_copy_buffer(",
+            "            nm_v2_cb_retain_fast(_cmdBuf, s);\n            nm_v2_cb_retain_fast(_cmdBuf, d);\n            const int32_t crc = nm_v2_batch_blit_copy_buffer(",
+        ),
+        (
+            "        [_cmdBuf->_retainedObjects addObject:s];\n        [_cmdBuf->_retainedObjects addObject:d];\n        const int32_t crc = nm_v2_batch_blit_copy_texture(",
+            "        nm_v2_cb_retain_fast(_cmdBuf, s);\n        nm_v2_cb_retain_fast(_cmdBuf, d);\n        const int32_t crc = nm_v2_batch_blit_copy_texture(",
+        ),
+        (
+            "        [_cmdBuf->_retainedObjects addObject:s];\n        [_cmdBuf->_retainedObjects addObject:d];\n        [_cmdBuf->_retainedObjects addObject:stage];\n        const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(",
+            "        nm_v2_cb_retain_fast(_cmdBuf, s);\n        nm_v2_cb_retain_fast(_cmdBuf, d);\n        [_cmdBuf->_retainedObjects addObject:stage];\n        const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(",
+        ),
+        (
+            "                [_cmdBuf->_retainedObjects addObject:s];\n                [_cmdBuf->_retainedObjects addObject:d];\n                [_cmdBuf->_retainedObjects addObject:stage];\n                const int32_t rc1 = nm_v2_batch_blit_copy_texture_to_buffer(",
+            "                nm_v2_cb_retain_fast(_cmdBuf, s);\n                nm_v2_cb_retain_fast(_cmdBuf, d);\n                [_cmdBuf->_retainedObjects addObject:stage];\n                const int32_t rc1 = nm_v2_batch_blit_copy_texture_to_buffer(",
+        ),
+        (
+            "    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];\n    NMV2PhysRange sPr{}, dPr{};",
+            "    nm_v2_cb_retain_fast(_cmdBuf, s);\n    nm_v2_cb_retain_fast(_cmdBuf, d);\n    NMV2PhysRange sPr{}, dPr{};",
+        ),
+        (
+            "    const uint64_t texSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:texPitch height:lh];\n    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];",
+            "    const uint64_t texSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:texPitch height:lh];\n    nm_v2_cb_note_gpu_use_obj(_cmdBuf, s);\n    nm_v2_cb_note_gpu_use_obj(_cmdBuf, d);\n    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];",
+        ),
+        (
+            "    const uint64_t texSliceStride = [s _sliceStrideForMipLevel:sourceLevel pitch:texPitch height:lh];\n    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];",
+            "    const uint64_t texSliceStride = [s _sliceStrideForMipLevel:sourceLevel pitch:texPitch height:lh];\n    nm_v2_cb_note_gpu_use_obj(_cmdBuf, s);\n    nm_v2_cb_note_gpu_use_obj(_cmdBuf, d);\n    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];",
+        ),
+        (
+            "    [_cmdBuf->_retainedObjects addObject:tex];\n    const int32_t rc = nm_v2_batch_blit_generate_mipmaps(",
+            "    nm_v2_cb_retain_fast(_cmdBuf, tex);\n    const int32_t rc = nm_v2_batch_blit_generate_mipmaps(",
+        ),
+        (
+            "    [_cmdBuf->_retainedObjects addObject:resource];\n\n    if (didSplit) {",
+            "    nm_v2_cb_retain_fast(_cmdBuf, resource);\n\n    if (didSplit) {",
+        ),
+        (
+            "        [_cmdBuf->_retainedObjects addObject:h];\n    }\n}\n- (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])heaps count:(NSUInteger)count {",
+            "        nm_v2_cb_retain_fast(_cmdBuf, h);\n    }\n}\n- (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])heaps count:(NSUInteger)count {",
+        ),
+        (
+            "            [self _recordError:rc message:@\"render useHeap failed\"];\n            return;\n        }\n        [_cmdBuf->_retainedObjects addObject:h];",
+            "            [self _recordError:rc message:@\"render useHeap failed\"];\n            return;\n        }\n        nm_v2_cb_retain_fast(_cmdBuf, h);",
+        ),
+        (
+            "                    [_cmdBuf->_retainedObjects addObject:c.src];\n                    [_cmdBuf->_retainedObjects addObject:c.dst];",
+            "                    nm_v2_cb_retain_fast(_cmdBuf, c.src);\n                    nm_v2_cb_retain_fast(_cmdBuf, c.dst);",
+        ),
+    ):
+        text = replace_once(text, old_s, new_s)
+    return text
+
 
 def sandbox_cache_and_ro_pcm(text):
     """Enable sandbox-safe Metal pack shader cache, persistent 16 MiB worker, and shared RO-PCM."""

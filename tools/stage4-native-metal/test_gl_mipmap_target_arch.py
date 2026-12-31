@@ -258,7 +258,18 @@ def check_staged_source_tree(src_root: Path, tmp: Path) -> None:
     ):
         (obj_dir / hdr).write_bytes((tool_dir / hdr).read_bytes())
 
-    # 1. Verify photos/frontend.patch applies with 0 fuzz.
+    # 1. Verify NativeMetal-depth-frontend.patch + photos/frontend.patch apply with 0 fuzz
+    #    in the exact build-bundle-on-mac.sh order.
+    subprocess.run(
+        ["git", "apply", "--check", "--whitespace=nowarn", str(tool_dir / "NativeMetal-depth-frontend.patch")],
+        cwd=obj_dir,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", str(tool_dir / "NativeMetal-depth-frontend.patch")],
+        cwd=obj_dir,
+        check=True,
+    )
     subprocess.run(
         ["git", "apply", "--check", str(tool_dir / "photos/frontend.patch")],
         cwd=obj_dir,

@@ -82,7 +82,7 @@ def check_prepared_sources(frontend_mm: Path) -> None:
     # PR #203 bug #3: _packA740Descriptor: must run null check + lock-free _cachedA740DescState
     # fast-path BEFORE 540/543 swizzle, and _packA740DescriptorForMipLevel: must also apply it.
     pack_pos = fe.index("- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {")
-    pack_end = fe.index("- (BOOL)_detachFromScratch {", pack_pos)
+    pack_end = fe.index("- (void)dealloc {", pack_pos)
     pack_body = fe[pack_pos:pack_end]
     null_pos = pack_body.index("if (!outDwords || !_desc || _res.gpu_va == 0) return NO;")
     cache_pos = pack_body.index("if (_cachedA740DescState.load(std::memory_order_acquire) == 2u")

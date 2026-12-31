@@ -705,6 +705,333 @@ bool pre_vsc_fb_guard_disabled() {
     }
     st = writer.finish(out);""",
     )
+    # PR #183 (512c5d5): harden emit_linear_rows_a2d (VA disjoint check, 16384-row vertical strips,
+    # uint64_t row counts) and LRZ invalidation (exact per-format span + all 5 blit write paths).
+    text = replace_once(
+        text,
+        """// Copies `rows` rows of `row_bytes` bytes between two linear, 4-byte aligned layouts with the 2D engine, as raw 32-bit
+// texels. The engine wants 64-byte aligned bases and pitches. A base can always be rounded down and the rest expressed
+// as an x offset; a pitch cannot, but k pitches add up to a multiple of 64 bytes for some k <= 16, so rows y, y + k,
+// y + 2k, ... form an aligned surface of their own and k interleaved blits cover the rectangle.
+template <typename AttachRefs>
+static NmEmitStatus emit_linear_rows_a2d(IbWriter &writer, uint64_t src, uint32_t src_pitch, uint64_t dst,
+                                         uint32_t dst_pitch, uint64_t row_bytes, uint32_t rows,
+                                         uint32_t bo_refs, uint32_t relocs, AttachRefs attach_refs) {
+    constexpr uint32_t kMaxPitch = 0x1FFFC0u;      // TPL1_A2D_SRC_TEXTURE_PITCH: 21 bits
+    constexpr uint64_t kStripBytes = 32768u;       // 8192 texels; the 2D engine's x is 14 bits. A multiple of 64.
+    enum a3xx_color_swap swap{};
+    enum a6xx_2d_ifmt ifmt{};
+    bool srgb = false;
+    const enum a6xx_format fmt = map_copy_pixel_format(NM_FMT_R32_UINT, swap, ifmt, srgb);
+    const auto phase = [](uint32_t pitch) { return pitch & 63u ? 64u / (pitch & (0u - pitch)) : 1u; };
+    uint32_t groups = std::max(phase(src_pitch), phase(dst_pitch));
+    const bool single = static_cast<uint64_t>(groups) * std::max(src_pitch, dst_pitch) > kMaxPitch;
+    if (single || groups > rows) groups = rows;    // One row per blit: its pitch is never applied.
+    const bool one_row = groups == rows;
+    const uint32_t src_step = one_row ? kStripBytes + 64u : src_pitch * groups;
+    const uint32_t dst_step = one_row ? kStripBytes + 64u : dst_pitch * groups;""",
+        """static inline bool x1e_blit_va_disjoint(uint64_t a, uint64_t asz, uint64_t b, uint64_t bsz) {
+    if (asz == 0ULL || bsz == 0ULL) return true;
+    if (a > UINT64_MAX - asz || b > UINT64_MAX - bsz) return false;
+    return (a + asz <= b) || (b + bsz <= a);
+}
+
+// Copies `rows` rows of `row_bytes` bytes between two non-overlapping linear, 4-byte aligned layouts with the 2D
+// engine, as raw 32-bit texels. The engine wants 64-byte aligned bases and pitches. A base can always be rounded
+// down and the rest expressed as an x offset; a pitch cannot, but k pitches add up to a multiple of 64 bytes for
+// some k <= 16, so rows y, y + k, y + 2k, ... form an aligned surface of their own and k interleaved blits cover
+// the rectangle. Vertical strips cap each blit height at 16384 so GRAS_A2D_DEST_BR.y never overflows 14 bits.
+template <typename AttachRefs>
+static NmEmitStatus emit_linear_rows_a2d(IbWriter &writer, uint64_t src, uint32_t src_pitch, uint64_t dst,
+                                         uint32_t dst_pitch, uint64_t row_bytes, uint32_t rows,
+                                         uint32_t bo_refs, uint32_t relocs, AttachRefs attach_refs) {
+    constexpr uint32_t kMaxPitch = 0x1FFFC0u;      // TPL1_A2D_SRC_TEXTURE_PITCH: 21 bits
+    constexpr uint64_t kStripBytes = 32768u;       // 8192 texels; the 2D engine's x is 14 bits. A multiple of 64.
+    constexpr uint32_t kMaxStripRows = 16384u;     // The 2D engine's y is 14 bits (GRAS_A2D_DEST_BR.y <= 16383).
+    enum a3xx_color_swap swap{};
+    enum a6xx_2d_ifmt ifmt{};
+    bool srgb = false;
+    const enum a6xx_format fmt = map_copy_pixel_format(NM_FMT_R32_UINT, swap, ifmt, srgb);
+    const auto phase = [](uint32_t pitch) { return pitch & 63u ? 64u / (pitch & (0u - pitch)) : 1u; };
+    uint32_t groups = std::max(phase(src_pitch), phase(dst_pitch));
+    const bool single = static_cast<uint64_t>(groups) * std::max(src_pitch, dst_pitch) > kMaxPitch;
+    if (single || groups > rows) groups = rows;    // One row per blit: its pitch is never applied.
+    const bool one_row = (groups == rows);
+    const uint32_t src_step = one_row ? static_cast<uint32_t>(kStripBytes + 64u) : src_pitch * groups;
+    const uint32_t dst_step = one_row ? static_cast<uint32_t>(kStripBytes + 64u) : dst_pitch * groups;""",
+    )
+    text = replace_once(
+        text,
+        """    bool ready = false;
+    for (uint32_t g = 0; g < groups; ++g) {
+        const uint32_t height = (rows - g + groups - 1u) / groups;
+        for (uint64_t at = 0; at < row_bytes; at += kStripBytes) {
+            const uint32_t width = static_cast<uint32_t>(std::min(kStripBytes, row_bytes - at) / 4u);
+            const uint64_t from = src + static_cast<uint64_t>(g) * src_pitch + at;
+            const uint64_t to = dst + static_cast<uint64_t>(g) * dst_pitch + at;
+            const uint64_t from_base = from & ~63ULL, to_base = to & ~63ULL;
+            const uint32_t sx = static_cast<uint32_t>(from - from_base) / 4u;
+            const uint32_t dx = static_cast<uint32_t>(to - to_base) / 4u;
+            const uint32_t seg = writer.segment_count();
+            NmEmitStatus st = writer.ensure_budget(72, bo_refs, relocs, NM_IB_SEG_CONTAINS_BLIT);
+            if (st != NM_EMIT_OK) return st;
+            if (!ready || writer.segment_count() != seg) {
+                st = state();
+                if (st != NM_EMIT_OK) return st;
+                ready = true;
+            }
+            const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+                A7XX, .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
+                .srgb = false, .samples = MSAA_ONE, .unk20 = true, .unk22 = true, );
+            const uint32_t src_regs[5] = {
+                static_cast<uint32_t>(src_info.value),
+                static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = sx + width, .height = height).value),
+                static_cast<uint32_t>(from_base & 0xFFFFFFFFu), static_cast<uint32_t>(from_base >> 32u),
+                static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = src_step).value),
+            };
+            st = writer.emit_pkt4(src_info.reg, src_regs, 5);
+            if (st != NM_EMIT_OK) return st;
+            const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+                .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
+                .srgb = false, .samples = MSAA_ONE, );
+            const uint32_t dst_regs[4] = {
+                static_cast<uint32_t>(dst_info.value),
+                static_cast<uint32_t>(to_base & 0xFFFFFFFFu), static_cast<uint32_t>(to_base >> 32u),
+                static_cast<uint32_t>(A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_step).value),
+            };
+            st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+            if (st != NM_EMIT_OK) return st;
+            const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = dx, .y = 0);
+            const auto br = GRAS_A2D_DEST_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
+            const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
+            st = writer.emit_pkt4(tl.reg, rect, 2);
+            if (st != NM_EMIT_OK) return st;
+            const auto x0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = static_cast<int32_t>(sx));
+            const auto x1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(sx + width - 1u));
+            const auto y0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
+            const auto y1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(height - 1u));
+            const uint32_t window[4] = {static_cast<uint32_t>(x0.value), static_cast<uint32_t>(x1.value),
+                                        static_cast<uint32_t>(y0.value), static_cast<uint32_t>(y1.value)};
+            st = writer.emit_pkt4(x0.reg, window, 4);
+            if (st != NM_EMIT_OK) return st;
+            const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = dx, .y = 0);
+            const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
+            const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+            st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+            if (st != NM_EMIT_OK) return st;
+            const uint32_t blit = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+            st = writer.emit_pkt7(CP_BLIT, &blit, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }""",
+        """    bool ready = false;
+    for (uint32_t g = 0; g < groups; ++g) {
+        const uint32_t total_height = static_cast<uint32_t>(
+            (static_cast<uint64_t>(rows - g) + static_cast<uint64_t>(groups) - 1ULL) /
+            static_cast<uint64_t>(groups));
+        for (uint32_t y_strip = 0; y_strip < total_height; y_strip += kMaxStripRows) {
+            const uint32_t height = std::min(kMaxStripRows, total_height - y_strip);
+            const uint64_t row_idx = static_cast<uint64_t>(g) + static_cast<uint64_t>(y_strip) * groups;
+            for (uint64_t at = 0; at < row_bytes; at += kStripBytes) {
+                const uint32_t width = static_cast<uint32_t>(std::min(kStripBytes, row_bytes - at) / 4u);
+                const uint64_t from = src + row_idx * src_pitch + at;
+                const uint64_t to = dst + row_idx * dst_pitch + at;
+                const uint64_t from_base = from & ~63ULL, to_base = to & ~63ULL;
+                const uint32_t sx = static_cast<uint32_t>(from - from_base) / 4u;
+                const uint32_t dx = static_cast<uint32_t>(to - to_base) / 4u;
+                const uint32_t seg = writer.segment_count();
+                NmEmitStatus st = writer.ensure_budget(72, bo_refs, relocs, NM_IB_SEG_CONTAINS_BLIT);
+                if (st != NM_EMIT_OK) return st;
+                if (!ready || writer.segment_count() != seg) {
+                    st = state();
+                    if (st != NM_EMIT_OK) return st;
+                    ready = true;
+                }
+                const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+                    A7XX, .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
+                    .srgb = false, .samples = MSAA_ONE, .unk20 = true, .unk22 = true, );
+                const uint32_t src_regs[5] = {
+                    static_cast<uint32_t>(src_info.value),
+                    static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = sx + width, .height = height).value),
+                    static_cast<uint32_t>(from_base & 0xFFFFFFFFu), static_cast<uint32_t>(from_base >> 32u),
+                    static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = src_step).value),
+                };
+                st = writer.emit_pkt4(src_info.reg, src_regs, 5);
+                if (st != NM_EMIT_OK) return st;
+                const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+                    .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
+                    .srgb = false, .samples = MSAA_ONE, );
+                const uint32_t dst_regs[4] = {
+                    static_cast<uint32_t>(dst_info.value),
+                    static_cast<uint32_t>(to_base & 0xFFFFFFFFu), static_cast<uint32_t>(to_base >> 32u),
+                    static_cast<uint32_t>(A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_step).value),
+                };
+                st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+                if (st != NM_EMIT_OK) return st;
+                const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = dx, .y = 0);
+                const auto br = GRAS_A2D_DEST_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
+                const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
+                st = writer.emit_pkt4(tl.reg, rect, 2);
+                if (st != NM_EMIT_OK) return st;
+                const auto x0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = static_cast<int32_t>(sx));
+                const auto x1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(sx + width - 1u));
+                const auto y0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
+                const auto y1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(height - 1u));
+                const uint32_t window[4] = {static_cast<uint32_t>(x0.value), static_cast<uint32_t>(x1.value),
+                                            static_cast<uint32_t>(y0.value), static_cast<uint32_t>(y1.value)};
+                st = writer.emit_pkt4(x0.reg, window, 4);
+                if (st != NM_EMIT_OK) return st;
+                const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = dx, .y = 0);
+                const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
+                const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+                st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+                if (st != NM_EMIT_OK) return st;
+                const uint32_t blit = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+                st = writer.emit_pkt7(CP_BLIT, &blit, 1);
+                if (st != NM_EMIT_OK) return st;
+            }
+        }
+    }""",
+    )
+    text = replace_once(
+        text,
+        """                    // One CP_MEM_TO_MEM per 8 bytes keeps the CP busy, and the ring unpreemptable, for 700 ms on a
+                    // 2808x1580 BGRA8 upload (11232 bytes per row). Only tiny copies are cheaper on the CP.
+                    if (row_bytes * eff_copy_h > 512ULL) {
+                        const uint64_t tex0 = cp.tex_va +
+                            static_cast<uint64_t>(eff_origin_y) * cp.tex_bytes_per_row + x_off_bytes;
+                        st = emit_linear_rows_a2d(
+                            writer, b2t ? cp.buf_va : tex0, b2t ? cp.buf_bytes_per_row : cp.tex_bytes_per_row,
+                            b2t ? tex0 : cp.buf_va, b2t ? cp.tex_bytes_per_row : cp.buf_bytes_per_row,
+                            row_bytes, eff_copy_h, n_bos + 2, n_relocs, attach_cmd_refs);
+                        if (st != NM_EMIT_OK) return st;
+                        break;
+                    }""",
+        """                    // One CP_MEM_TO_MEM per 8 bytes keeps the CP busy, and the ring unpreemptable, for 700 ms on a
+                    // 2808x1580 BGRA8 upload (11232 bytes per row). Route >512B non-overlapping copies to interleaved
+                    // A2D (up to 16 groups + 16384-row vertical strips); overlapping or <=512B stay on CP_MEM_TO_MEM.
+                    const uint64_t tex0 = cp.tex_va +
+                        static_cast<uint64_t>(eff_origin_y) * cp.tex_bytes_per_row + x_off_bytes;
+                    const uint64_t a2d_src = b2t ? cp.buf_va : tex0;
+                    const uint64_t a2d_dst = b2t ? tex0 : cp.buf_va;
+                    const uint32_t a2d_src_pitch = b2t ? cp.buf_bytes_per_row : cp.tex_bytes_per_row;
+                    const uint32_t a2d_dst_pitch = b2t ? cp.tex_bytes_per_row : cp.buf_bytes_per_row;
+                    const uint64_t a2d_src_span = (eff_copy_h > 1u)
+                        ? (static_cast<uint64_t>(eff_copy_h - 1u) * a2d_src_pitch + row_bytes)
+                        : row_bytes;
+                    const uint64_t a2d_dst_span = (eff_copy_h > 1u)
+                        ? (static_cast<uint64_t>(eff_copy_h - 1u) * a2d_dst_pitch + row_bytes)
+                        : row_bytes;
+                    if (eff_copy_h > 0u &&
+                        row_bytes <= UINT64_MAX / eff_copy_h &&
+                        row_bytes * eff_copy_h > 512ULL &&
+                        x1e_blit_va_disjoint(a2d_src, a2d_src_span, a2d_dst, a2d_dst_span)) {
+                        st = emit_linear_rows_a2d(
+                            writer, a2d_src, a2d_src_pitch, a2d_dst, a2d_dst_pitch,
+                            row_bytes, eff_copy_h, n_bos + 2, n_relocs, attach_cmd_refs);
+                        if (st != NM_EMIT_OK) return st;
+                        break;
+                    }""",
+    )
+    text = replace_once(
+        text,
+        """    // A write that bypasses the depth test makes the coarse depth kept for that surface stale.
+    auto invalidate_lrz_write = [&](uint64_t va, uint64_t bytes) {
+        if (!limits.lrz_tracker || va == 0ULL) return;
+        for (auto &slot : limits.lrz_tracker->slots) {
+            const uint64_t span = ((slot.width + 63ULL) & ~63ULL) * ((slot.height + 63ULL) & ~63ULL) * 8ULL;
+            if (slot.valid && va < slot.depth_va + span && slot.depth_va < va + std::max<uint64_t>(bytes, 1ULL)) slot.valid = 0u;
+        }
+    };""",
+        """    // Precise per-format depth-plane span so LRZ invalidation never clobbers neighboring MTLHeap surfaces.
+    auto lrz_slot_span_bytes = [](const NmPm4LrzSlot &slot) -> uint64_t {
+        const uint16_t fmt = static_cast<uint16_t>(slot.pixel_format);
+        const uint16_t depth_fmt =
+            (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8)
+                ? static_cast<uint16_t>(NM_FMT_DEPTH32_FLOAT)
+                : fmt;
+        NmA740Tiled63Layout tl{};
+        if (nm_a740_compute_tiled63_layout(slot.width, slot.height, depth_fmt, 1u, 1u, &tl) == NM_EMIT_OK &&
+            tl.layer_size > 0u) {
+            return static_cast<uint64_t>(tl.layer_size);
+        }
+        uint64_t bpp = 4ULL;
+        if (fmt == NM_FMT_DEPTH16_UNORM) {
+            bpp = 2ULL;
+        } else if (fmt == NM_FMT_STENCIL8) {
+            bpp = 1ULL;
+        } else if (const uint32_t p = pixel_format_bpp(fmt); p > 0u) {
+            bpp = static_cast<uint64_t>(p);
+        }
+        const uint64_t w_al = (static_cast<uint64_t>(slot.width) + 63ULL) & ~63ULL;
+        const uint64_t h_al = (static_cast<uint64_t>(slot.height) + 15ULL) & ~15ULL;
+        return std::max<uint64_t>(w_al * h_al * bpp, 4096ULL);
+    };
+    // A write that bypasses the depth test makes the coarse depth kept for that surface stale.
+    auto invalidate_lrz_write = [&](uint64_t va, uint64_t bytes) {
+        if (!limits.lrz_tracker || va == 0ULL) return;
+        const uint64_t write_len = std::max<uint64_t>(bytes, 1ULL);
+        const uint64_t write_end = (UINT64_MAX - va < write_len) ? UINT64_MAX : (va + write_len);
+        for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+            auto &slot = limits.lrz_tracker->slots[si];
+            if (!slot.valid) continue;
+            const uint64_t span = lrz_slot_span_bytes(slot);
+            const uint64_t slot_end = (UINT64_MAX - slot.depth_va < span) ? UINT64_MAX : (slot.depth_va + span);
+            if (va < slot_end && slot.depth_va < write_end) {
+                slot.valid = 0u;
+            }
+        }
+    };""",
+    )
+    text = replace_once(
+        text,
+        """                if (dst_va == 0 || (dst_va & 3u) != 0 || (size_bytes & 3u) != 0 || size_bytes == 0) {
+                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                }
+                auto emit_mem_write_span = [&](uint64_t span_va, uint64_t span_bytes) -> NmEmitStatus {""",
+        """                if (dst_va == 0 || (dst_va & 3u) != 0 || (size_bytes & 3u) != 0 || size_bytes == 0) {
+                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                }
+                invalidate_lrz_write(dst_va, size_bytes);
+                auto emit_mem_write_span = [&](uint64_t span_va, uint64_t span_bytes) -> NmEmitStatus {""",
+    )
+    text = replace_once(
+        text,
+        """                const uint64_t src_va = cmd.inline_args[0];
+                const uint64_t dst_va = cmd.inline_args[1];
+                const uint64_t size_bytes = cmd.inline_args[2];
+                if (src_va == 0 || dst_va == 0 || (src_va & 3u) != 0 ||""",
+        """                const uint64_t src_va = cmd.inline_args[0];
+                const uint64_t dst_va = cmd.inline_args[1];
+                const uint64_t size_bytes = cmd.inline_args[2];
+                invalidate_lrz_write(dst_va, size_bytes);
+                if (src_va == 0 || dst_va == 0 || (src_va & 3u) != 0 ||""",
+    )
+    text = replace_once(
+        text,
+        """                const uint64_t dst_pixel_va = ubwc_flags ? (dst_va + dst_ubwc.pixel_offset) : dst_va;
+
+                st = writer.ensure_budget(60, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_BLIT);""",
+        """                const uint64_t dst_pixel_va = ubwc_flags ? (dst_va + dst_ubwc.pixel_offset) : dst_va;
+                invalidate_lrz_write(
+                    dst_va,
+                    std::max<uint64_t>(ubwc_flags ? dst_ubwc.total_bo_bytes : 0ULL,
+                                       static_cast<uint64_t>(stride) * height));
+
+                st = writer.ensure_budget(60, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_BLIT);""",
+    )
+    text = replace_once(
+        text,
+        """                const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+                if (b2t) invalidate_lrz_write(cp.tex_va, static_cast<uint64_t>(cp.tex_bytes_per_row) * cp.tex_height);""",
+        """                const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+                if (b2t) {
+                    invalidate_lrz_write(
+                        cp.tex_va,
+                        std::max<uint64_t>(cp.tex_size_bytes,
+                                           static_cast<uint64_t>(cp.tex_bytes_per_row) * cp.tex_height));
+                }""",
+    )
     return text
 
 
@@ -1130,6 +1457,76 @@ def apply_a6_compute_wait_for_me_emitter(text: str) -> str:
     return text
 
 
+def prepare_descriptors_a740(text: str) -> str:
+    # PR #201 (5f16a4a): depth pyramid mip validation (samples == 1, mips <= 15,
+    # D32F_S8 level-0 validated as D32F, 4 KiB-aligned array_pitch_bytes >= exact pyramid eff_layer).
+    return replace_once(
+        text,
+        """        const bool depth_pyramid =
+            params->array_pitch_bytes != 0u &&
+            (params->pixel_format == NM_FMT_DEPTH16_UNORM || params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+             params->pixel_format == NM_FMT_STENCIL8 || params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        if (mips > 1u && !depth_pyramid) {
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            params->gpu_va, 0u, 0u /* check_size=0 */,
+            params->width, params->height, params->stride_bytes,
+            params->pixel_format, samples, total_layers, &tiled);
+        if (tst != NM_EMIT_OK) {
+            return tst;
+        }
+        pitchalign_rel = tiled.pitchalign_rel;""",
+        """        const bool depth_pyramid =
+            params->array_pitch_bytes != 0u &&
+            samples == 1u &&
+            mips <= 15u &&
+            (params->pixel_format == NM_FMT_DEPTH16_UNORM || params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+             params->pixel_format == NM_FMT_STENCIL8 || params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        if (mips > 1u && !depth_pyramid) {
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
+        // For mipmapped combined D32F_S8, TPL1 samples the contiguous D32F mip pyramid
+        // (with TILE_ALL set below); validate level-0 geometry against D32F and enforce
+        // 4 KiB-aligned array_pitch_bytes >= exact pyramid eff_layer.
+        const uint16_t tiled_fmt =
+            (mips > 1u && params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)
+                ? static_cast<uint16_t>(NM_FMT_DEPTH32_FLOAT)
+                : params->pixel_format;
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            params->gpu_va, 0u, 0u /* check_size=0 */,
+            params->width, params->height, params->stride_bytes,
+            tiled_fmt, samples, total_layers, &tiled);
+        if (tst != NM_EMIT_OK) {
+            return tst;
+        }
+        if (mips > 1u) {
+            if ((params->array_pitch_bytes & 0xFFFu) != 0u) {
+                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+            }
+            uint64_t mip_layer = 0ULL;
+            for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+                const uint32_t lh = (params->height >> lvl) ? (params->height >> lvl) : 1u;
+                const uint32_t raw_p = (params->stride_bytes >> lvl) ? (params->stride_bytes >> lvl) : 1u;
+                const uint32_t lp =
+                    ((raw_p + tiled.pitch_align_bytes - 1u) / tiled.pitch_align_bytes) *
+                    tiled.pitch_align_bytes;
+                const uint32_t lh_al =
+                    ((lh + tiled.height_align - 1u) / tiled.height_align) *
+                    tiled.height_align;
+                mip_layer += static_cast<uint64_t>(lh_al) * static_cast<uint64_t>(lp);
+            }
+            mip_layer = (mip_layer + 4095ULL) & ~4095ULL;
+            if (mip_layer == 0ULL || mip_layer > UINT32_MAX ||
+                static_cast<uint64_t>(params->array_pitch_bytes) < mip_layer) {
+                return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+            }
+            tiled.layer_size = params->array_pitch_bytes;
+        }
+        pitchalign_rel = tiled.pitchalign_rel;""",
+    )
+
+
 def prepare(src_dir: Path, out_dir: Path) -> None:
     if src_dir.resolve() == out_dir.resolve():
         raise ValueError("Please use a separate output directory")
@@ -1144,6 +1541,7 @@ def prepare(src_dir: Path, out_dir: Path) -> None:
             encoding="utf-8",
         )
     for name, transform in (
+        ("descriptors_a740.cpp", prepare_descriptors_a740),
         ("emitter.cpp", lambda s: apply_a6_compute_wait_for_me_emitter(prepare_emitter(s))),
         ("ib_writer.cpp", lambda s: apply_a6_compute_wait_for_me_ib_writer(prepare_ib_writer(s))),
         ("sysmem_3d.cpp", prepare_sysmem_3d),
