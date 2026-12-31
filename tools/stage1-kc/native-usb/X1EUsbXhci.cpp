@@ -389,6 +389,9 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
 static uint64_t gXhciReads64 = 0;
 static uint64_t gXhciWrites64 = 0;
 static uint32_t gPortScWrLogCount = 0;
+struct PortWrLog { uint32_t off, orig, wr; };
+static PortWrLog gPortWrRing[24] = {};
+static uint32_t gPortWrRingIdx = 0;
 static IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
 static uint32_t gSmmuBank = ~0u;
 static uint32_t gSmmuPages = 0;
@@ -2143,6 +2146,8 @@ public:
         if (isUsbCmd) {
             // USBCMD: clear EU3S (bit 10)
             value &= ~(1u << 10);
+            uint32_t ridx = __atomic_fetch_add(&gPortWrRingIdx, 1u, __ATOMIC_RELAXED) % 24u;
+            gPortWrRing[ridx] = { regOff, orig, value };
         } else if (isPortSc) {
             // PORTSC: block LWS=1 && PLS=3 (U3 Suspend), keeping port active in U0
             if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
@@ -2156,6 +2161,8 @@ public:
             thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gUsbU3GuardWake)));
 #endif
             uint32_t n = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
+            uint32_t ridx = __atomic_fetch_add(&gPortWrRingIdx, 1u, __ATOMIC_RELAXED) % 24u;
+            gPortWrRing[ridx] = { regOff, orig, value };
             if (n < 40u) {
                 IOLog("[x1e-usb] regWrite32 PORTSC regOff=%#x orig=%#x -> wr=%#x\n", regOff, orig, value);
             }
@@ -2475,6 +2482,19 @@ static int x1eUsbDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
             off += (static_cast<size_t>(n) < sizeof(text) - off) ? static_cast<size_t>(n) : (sizeof(text) - off - 1u);
     };
     append("probe: %s\n", gUsbProbeSummary);
+    {
+        uint32_t total = __atomic_load_n(&gPortWrRingIdx, __ATOMIC_RELAXED);
+        uint32_t show = (total < 24u) ? total : 24u;
+        uint32_t start = total - show;
+        if (show > 0) {
+            append("wr[%u]: ", total);
+            for (uint32_t i = start; i < total; i++) {
+                const auto &w = gPortWrRing[i % 24u];
+                append("%x:%x->%x ", w.off, w.orig, w.wr);
+            }
+            append("\n");
+        }
+    }
     for (const auto &desc : kControllers) {
 #if X1E_USB4_HANDOFF
         if (desc.busNum == gExcludedBus ||
@@ -2515,6 +2535,8 @@ static int x1eUsbDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
                desc.name, csz, cmd, sts, p1, p2, pm2, li2, gctl, gsts, guctl, guctl1, guctl2, gtx, grx, phy2, pipe3, lluctl,
                (unsigned long long)dcbaap, (unsigned long long)erdp);
         uint64_t failTrbPa = 0;
+        uint64_t cmdTrbPas[16] = {};
+        uint32_t cmdTrbCnt = 0;
         bool sawSlot1 = false;
         if (erdp >= 0x880000000ULL && erdp < 0x1000000000ULL) {
             uint64_t pagePa = erdp & ~0xfffULL;
@@ -2522,12 +2544,14 @@ static int x1eUsbDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
                 if (IOMemoryMap *emap = emd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
                     const XhciTrb *trbs = reinterpret_cast<const XhciTrb *>(emap->getVirtualAddress());
                     uint32_t cur = (uint32_t)((erdp - pagePa) / 16u);
-                    uint32_t start = (cur >= 16u) ? (cur - 16u) : 0u;
+                    uint32_t start = (cur >= 24u) ? (cur - 24u) : 0u;
                     for (uint32_t k = start; k < cur && k < 256u; k++) {
                         uint32_t t = (trbs[k].control >> 10) & 0x3fu;
                         uint32_t cc = (trbs[k].status >> 24) & 0xffu;
                         uint32_t sl = (trbs[k].control >> 24) & 0xffu;
                         if (sl == 1u) sawSlot1 = true;
+                        if (t == 33u && cmdTrbCnt < 16u && trbs[k].param >= 0x880000000ULL && trbs[k].param < 0x1000000000ULL)
+                            cmdTrbPas[cmdTrbCnt++] = trbs[k].param;
                         if (t == 32u && cc != 1u && trbs[k].param >= 0x880000000ULL && trbs[k].param < 0x1000000000ULL)
                             failTrbPa = trbs[k].param;
                         if ((p2 & 1u) || cur > 3u) {
@@ -2539,6 +2563,38 @@ static int x1eUsbDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
                     emap->release();
                 }
                 emd->release();
+            }
+        }
+        for (uint32_t ci = 0; ci < cmdTrbCnt; ci++) {
+            uint64_t cp = cmdTrbPas[ci];
+            uint64_t cpage = cp & ~0xfffULL;
+            if (IOMemoryDescriptor *cmdMd = IOMemoryDescriptor::withPhysicalAddress(cpage, 4096u, kIODirectionIn)) {
+                if (IOMemoryMap *cmdMap = cmdMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
+                    const XhciTrb *ct = reinterpret_cast<const XhciTrb *>(reinterpret_cast<const uint8_t *>(cmdMap->getVirtualAddress()) + (cp - cpage));
+                    uint32_t ctype = (ct->control >> 10) & 0x3fu;
+                    uint32_t bsr = (ct->control >> 9) & 1u;
+                    uint32_t cslot = (ct->control >> 24) & 0xffu;
+                    append("  cmd@%llx ty=%u bsr=%u sl=%u p=%llx c=%x\n",
+                           (unsigned long long)cp, ctype, bsr, cslot, (unsigned long long)ct->param, ct->control);
+                    if ((ctype == 11u || ctype == 12u || ctype == 13u) &&
+                        ct->param >= 0x880000000ULL && ct->param < 0x1000000000ULL) {
+                        uint64_t ip = ct->param;
+                        uint64_t ipage = ip & ~0xfffULL;
+                        if (IOMemoryDescriptor *imd = IOMemoryDescriptor::withPhysicalAddress(ipage, 4096u, kIODirectionIn)) {
+                            if (IOMemoryMap *imap = imd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
+                                const uint32_t *icc = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(imap->getVirtualAddress()) + (ip - ipage));
+                                const uint32_t *sc = icc + (ctxSz / 4u);
+                                const uint32_t *ec = sc + (ctxSz / 4u);
+                                append("    inctx icc=[%x %x] slot=[%x %x %x %x] ep0=[%x %x %x %x %x]\n",
+                                       icc[0], icc[1], sc[0], sc[1], sc[2], sc[3], ec[0], ec[1], ec[2], ec[3], ec[4]);
+                                imap->release();
+                            }
+                            imd->release();
+                        }
+                    }
+                    cmdMap->release();
+                }
+                cmdMd->release();
             }
         }
         if (sawSlot1 && dcbaap >= 0x880000000ULL && dcbaap < 0x1000000000ULL) {
