@@ -3825,7 +3825,7 @@ static uint32_t gX1EMemlatDdrMinKhz = x1e_memlat::kDdrMinKhz;
 static uint32_t gX1EMemlatLlccMinKhz = x1e_memlat::kLlccMinKhz;
 static uint32_t gX1EMemlatQosMin = 0u;
 static uint32_t gX1EMemlatUserDdrFloorKhz = x1e_memlat::kDdrMinKhz;
-static volatile int gX1EMemlatFloorEnable = 0;
+static volatile int gX1EMemlatFloorEnable = 1;
 static bool gX1EMemlatFloorAuto = false;
 static uint64_t gX1EMemlatFloorRetryNs = 0ULL;
 static x1e_memlat::MemlatFloorController gX1EMemlatFloor = {};
@@ -9218,7 +9218,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     {
         uint32_t mlMode = 0u;
         PE_parse_boot_argn("x1e-memlat", &mlMode, sizeof(mlMode));
-        uint32_t mlFloor = 0u;
+        uint32_t mlFloor = 1u;
         PE_parse_boot_argn("x1e-memlat-floor", &mlFloor, sizeof(mlFloor));
         __atomic_store_n(&gX1EMemlatFloorEnable, (mlFloor != 0u) ? 1 : 0, __ATOMIC_RELEASE);
         if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
