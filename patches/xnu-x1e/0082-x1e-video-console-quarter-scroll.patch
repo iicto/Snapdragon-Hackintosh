@@ -1,0 +1,72 @@
+From: Surface-X2-Hackintosh contributors
+Subject: [PATCH] x1e: scroll video_console by a quarter screen at bottom edge
+
+High-resolution panels map the boot framebuffer uncached/write-combining, so
+scrolling one line at a time repaints every row pixel-by-pixel (~10 ms per
+boot log line). Scroll by v_rows / 4 in multi-user boot while preserving
+single-line scrolling in single-user mode (RB_SINGLE).
+
+Adapted from teyuu5757/Surface-X2-Hackintosh
+kernel/patches/surface-desktop/0009-the-text-console-moves-by-a-quarter-of-the-screen.patch.
+
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -857,7 +857,29 @@
+ 			gc_y = gc_scrreg_top;
+ 		}
+ 		break;
++	}
++}
++
++/*
++ * X1E: at the lower edge the text moves up by a quarter of the screen, not by a line.
++ * Every move repaints all changed characters pixel by pixel on the boot framebuffer.
++ * Preserve single-line scrolling in single-user mode (RB_SINGLE).
++ */
++static void
++gc_next_line(void)
++{
++	extern int boothowto;
++	unsigned int lines = 1;
++
++	if (gc_y < gc_scrreg_bottom - 1) {
++		gc_y++;
++		return;
++	}
++	if (gc_scrreg_top == 0 && gc_scrreg_bottom == vinfo.v_rows && vinfo.v_rows >= 16 && !(boothowto & 0x2 /* RB_SINGLE */)) {
++		lines = vinfo.v_rows / 4;
+ 	}
++	gc_scroll_up((int)lines, gc_scrreg_top, gc_scrreg_bottom);
++	gc_y = gc_scrreg_bottom - lines;
+ }
+ 
+ static void
+@@ -888,12 +910,7 @@
+ 	case 0x0b:
+ 	case 0x0c:
+ 	case '\n':              /* Line feed		 */
+-		if (gc_y >= gc_scrreg_bottom - 1) {
+-			gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+-			gc_y = gc_scrreg_bottom - 1;
+-		} else {
+-			gc_y++;
+-		}
++		gc_next_line();
+ 		break;
+ 	case '\r':              /* Carriage return	 */
+ 		gc_x = 0;
+@@ -917,12 +934,7 @@
+ 		if (ch >= ' ') {
+ 			if (gc_hanging_cursor) {
+ 				gc_x = 0;
+-				if (gc_y >= gc_scrreg_bottom - 1) {
+-					gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+-					gc_y = gc_scrreg_bottom - 1;
+-				} else {
+-					gc_y++;
+-				}
++				gc_next_line();
+ 				gc_hanging_cursor = 0;
+ 			}
+ 			gc_paint_char(gc_x, gc_y, (ch >= 0x60 && ch <= 0x7f) ? ch + gc_charset[gc_charset_select]

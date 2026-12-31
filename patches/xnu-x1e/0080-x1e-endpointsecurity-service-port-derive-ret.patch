@@ -1,0 +1,23 @@
+From: Surface-X2-Hackintosh contributors
+Subject: [PATCH] x1e: match 26C60 mpo_proc_notify_service_port_derive_t return type
+
+The MAC policy hook pointers are PAC-signed using their C function type. In
+macOS 27.3 (26C60) EndpointSecurity expects mpo_proc_notify_service_port_derive_t
+to return int rather than void. Updating the typedef aligns the PAC signature
+so endpointsecurityd and XProtect can run without panicking on first IPC.
+
+Adapted from teyuu5757/Surface-X2-Hackintosh
+kernel/patches/surface-desktop/0005-the-type-of-one-hook-of-EndpointSecurity.patch.
+
+diff --git a/security/mac_policy.h b/security/mac_policy.h
+--- a/security/mac_policy.h
++++ b/security/mac_policy.h
+@@ -3983,7 +3983,7 @@
+  *    this hook.
+  *  - Only called on macOS.
+  */
+-typedef void mpo_proc_notify_service_port_derive_t(
++typedef int mpo_proc_notify_service_port_derive_t(
+ 	kauth_cred_t cred,
+ 	struct mach_service_port_info *sp_info
+ 	);

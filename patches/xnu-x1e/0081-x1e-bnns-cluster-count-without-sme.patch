@@ -1,0 +1,27 @@
+From: Surface-X2-Hackintosh contributors
+Subject: [PATCH] x1e: report ml_get_cluster_count() for QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE
+
+Apple's BNNS (Core ML on CPU) queries cluster count via bsdthread_ctl with
+QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE. On non-SME kernels XNU returns
+ENOTSUP, causing libdispatch to abort mediaanalysisd. Return
+ml_get_cluster_count() directly so cluster-aware dispatch_apply works.
+
+Adapted from teyuu5757/Surface-X2-Hackintosh
+kernel/patches/surface-desktop/0003-work-over-groups-of-cores.patch.
+
+diff --git a/bsd/pthread/pthread_workqueue.c b/bsd/pthread/pthread_workqueue.c
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -2788,9 +2788,10 @@
+ 	}
+ 
+ #if !HAS_ARM_FEAT_SME
+-	/* No units are present */
+ 	if (flags & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) {
+-		return ENOTSUP;
++		extern unsigned int ml_get_cluster_count(void);
++		*retval = (int)ml_get_cluster_count();
++		return 0;
+ 	}
+ #endif /* !HAS_ARM_FEAT_SME */
+ 

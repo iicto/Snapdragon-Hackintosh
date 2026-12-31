@@ -77,3 +77,7 @@
 0076-x1e-strip-xnupost-and-vm-stats-rev.patch
 0077-x1e-reboot-clean-unmount-and-dext-budget.patch
 0078-x1e-batched-refmod-clear.patch
+0079-x1e-cache-no-bulk-setway-and-idle-l1-keep.patch
+0080-x1e-endpointsecurity-service-port-derive-ret.patch
+0081-x1e-bnns-cluster-count-without-sme.patch
+0082-x1e-video-console-quarter-scroll.patch

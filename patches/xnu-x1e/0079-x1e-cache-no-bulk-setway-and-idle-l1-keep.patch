@@ -1,0 +1,42 @@
+From: Surface-X2-Hackintosh contributors
+Subject: [PATCH] x1e: disable set/way bulk cache flush and skip L1 idle flush
+
+On ARM64 Oryon processors, CPUs have two/three coherent clusters. Performing
+a set/way whole-cache clean/invalidate (FlushPoC_Dcache) when a DMA range
+exceeds L2 size only reaches the calling CPU's own cluster and can miss dirty
+lines in peer clusters. Force c_bulksize_op = 0 so cache maintenance always
+operates by virtual/physical address.
+
+Additionally, WFI and PSCI standby preserve L1 cache contents coherently, so
+skipping platform_cache_idle_enter() before WFI avoids redundant L1 clean+inv.
+
+Adapted from teyuu5757/Surface-X2-Hackintosh
+kernel/patches/surface-desktop/0012-a-processor-that-waits-keeps-its-cache.patch.
+
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -512,6 +512,11 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 
++#if defined(BCM2837)
++		/* X1E multi-cluster: set/way only reaches this cluster; always maintain by VA/PA. */
++		cpuid_cache_info_p->c_bulksize_op = 0;
++#endif
++
+ 		/*
+ 		 * L2 cache is actually L3, wait for it to flush
+ 		 */
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -664,7 +664,7 @@
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(BCM2837)
+ 		platform_cache_idle_enter();
+ #endif
+ 
