@@ -14,7 +14,7 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 index 885b969..f76d440 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -3953,6 +3953,9 @@ IOPMrootDomain::systemDidNotSleep( void )
+@@ -3953,6 +3953,11 @@ IOPMrootDomain::systemDidNotSleep( void )
  	preventTransitionToUserActive(false);
  	IOService::setAdvisoryTickleEnable( true );
  	idleSleepRevertible = true;
@@ -37,7 +37,7 @@ index 885b969..f76d440 100644
  void
  IOPMrootDomain::tellChangeUp( unsigned long stateNum )
  {
-@@ -4032,23 +4039,24 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+@@ -4032,23 +4039,26 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
  			NULL, NULL, NULL);
  
  		if (getPowerState() == ON_STATE) {
@@ -99,7 +99,7 @@ index 885b969..f76d440 100644
  			if (context->messageType == kIOMessageSystemWillSleep ||
  			    context->messageType == kIOMessageSystemWillPowerOn ||
  			    context->messageType == kIOMessageSystemHasPoweredOn) {
-@@ -10006,12 +10023,36 @@ IOPMrootDomain::callPlatformFunction(
+@@ -10006,10 +10023,34 @@ IOPMrootDomain::callPlatformFunction(
  #if defined(__arm64__) && defined(BCM2837)
  	else if (functionName && functionName->isEqualTo("x1e-sleep-cancel")) {
  		switch (x1e_s2idle_cancel((const char *)param1, (const char *)param2)) {
