@@ -139,6 +139,16 @@ static void test_dwc3_sleep()
     assert(!sv.saved);
     assert(m.regs[0x20u / 4u] == 0x00000005u);
     assert(m.regs[x1e_board_pwr::kDwc3RegGctl / 4u] == ((1u << 12) | 1u));
+
+    // Verify restoreRunStop=false keeps xHCI halted (HCH=1) for AppleUSBXHCI::raiseOnePowerStateTo().
+    x1e_board_pwr::dwc3EnterSleep(bus, 2u, false, sv);
+    assert(sv.saved && sv.haltedXhci);
+    assert((m.regs[0x24u / 4u] & 1u) == 1u);
+    x1e_board_pwr::dwc3ExitSleep(bus, sv, false);
+    assert(!sv.saved && !sv.haltedXhci);
+    assert((m.regs[0x20u / 4u] & 1u) == 0u);
+    assert((m.regs[0x24u / 4u] & 1u) == 1u);
+    assert(m.regs[x1e_board_pwr::kDwc3RegGctl / 4u] == ((1u << 12) | 1u));
     printf("[PASS] test_dwc3_sleep\n");
 }
 

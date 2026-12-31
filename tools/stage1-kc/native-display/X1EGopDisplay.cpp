@@ -10480,7 +10480,10 @@ IOReturn XnuDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned i
             fWaitLatchHeld++;
         }
     }
-    if (result != kIOReturnSuccess && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
+    const bool normalLatchBusy = (result == kIOReturnBusy && timeout == 0 && fLatchPending &&
+                                  !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst));
+    if (result != kIOReturnSuccess && !normalLatchBusy &&
+        (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
         IOLog("XnuDisplay: swap_wait(%u, 0x%x, %u) = 0x%x (%llu failures): onScreen %u power %u/%u powered %u started 0x%x current %p queue %p\n",
               swapID, options, timeout, result, fWaitFailures, at<uint32_t>(this, kOnScreenSwapID), at<uint32_t>(this, kSystemPowerState),
               at<uint32_t>(this, kAPIPowerState), at<uint32_t>(this, kHardwarePowered), at<uint8_t>(this, kHardwareStarted),

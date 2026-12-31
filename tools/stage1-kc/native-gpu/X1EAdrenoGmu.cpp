@@ -1675,18 +1675,24 @@ static void gpuDcvsThread(void *, wait_result_t)
             }
         }
         if (inputActive && rtLock == 0) {
-            // Active mouse/trackpad/keyboard interaction: effMaxOpp on AC, balanced floor on battery.
-            const uint32_t inputFloor = x1e_dcvs::clampOpp(knobs.inputFloorOpp, effMinOpp, effMaxOpp);
+            // Light desktop interaction (< 15% busy): floor at OPP 6 (800 MHz) to avoid pinning
+            // 1100+ MHz and triggering Fair thermal throttling; burst immediately under real load.
+            const uint32_t rawInputFloor = (sampleBusyPct < 15u && knobs.inputFloorOpp > 6u)
+                ? 6u : knobs.inputFloorOpp;
+            const uint32_t inputFloor = x1e_dcvs::clampOpp(rawInputFloor, effMinOpp, effMaxOpp);
             if (want < inputFloor) {
                 want = inputFloor;
                 dcvsState.downCount = 0u;
             }
         } else if (animActive && !videoCadenceActive && rtLock == 0) {
-            // Sustained UI animation: 1100/1250 MHz on AC, moderate floor on battery unless GPU busy >= 45%.
+            // Sustained UI animation: 800 MHz under very light load (< 15% busy), animFloorOpp
+            // under moderate load, effMaxOpp once busy >= animBusyThr.
             const uint32_t animBusyThr = (pwrMode == 0u) ? 30u : 45u;
+            const uint32_t rawAnimFloor = (sampleBusyPct < 15u && knobs.animFloorOpp > 6u)
+                ? 6u : knobs.animFloorOpp;
             const uint32_t animFloor = (sampleBusyPct >= animBusyThr)
                 ? effMaxOpp
-                : x1e_dcvs::clampOpp(knobs.animFloorOpp, effMinOpp, effMaxOpp);
+                : x1e_dcvs::clampOpp(rawAnimFloor, effMinOpp, effMaxOpp);
             if (want < animFloor) {
                 want = animFloor;
                 dcvsState.downCount = 0u;

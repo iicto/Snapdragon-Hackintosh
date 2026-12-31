@@ -251,7 +251,7 @@ static inline void dwc3EnterSleep(const MmioBus &bus, uint32_t sleepMode, bool h
     bus.wr32(bus.ctx, kDwc3RegGctl, sv.origGctl & ~kDwc3GctlDsblClkGtng);
 }
 
-static inline void dwc3ExitSleep(const MmioBus &bus, Dwc3SleepSave &sv)
+static inline void dwc3ExitSleep(const MmioBus &bus, Dwc3SleepSave &sv, bool restoreRunStop = true)
 {
     if (!sv.saved)
         return;
@@ -259,7 +259,7 @@ static inline void dwc3ExitSleep(const MmioBus &bus, Dwc3SleepSave &sv)
     bus.wr32(bus.ctx, kDwc3RegGctl, sv.origGctl);
     bus.wr32(bus.ctx, kDwc3RegGusb3PipeCtl, sv.origPipe3);
     bus.wr32(bus.ctx, kDwc3RegGusb2PhyCfg, sv.origPhy2);
-    if (sv.haltedXhci) {
+    if (restoreRunStop && sv.haltedXhci) {
         bus.wr32(bus.ctx, sv.capLen + 0x00u, sv.origUsbCmd);
         for (uint32_t t = 0u; t < 40u; ++t) {
             if ((bus.rd32(bus.ctx, sv.capLen + 0x04u) & 1u) == 0u)

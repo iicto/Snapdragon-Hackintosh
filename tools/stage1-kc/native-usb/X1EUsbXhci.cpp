@@ -690,6 +690,7 @@ static volatile uint32_t gUsbSleepActive = 0u;
 static volatile uint64_t gUsbSleepEntries = 0ULL;
 static volatile uint64_t gUsbWakeEntries = 0ULL;
 static volatile uint32_t gUsbHaltedMask = 0u;
+static volatile uint32_t gUsbSpiMaskedMask = 0u;
 static x1e_board_pwr::Dwc3SleepSave gDwc3SleepSave[3] = {};
 
 static uint32_t x1eUsbMmioRd32(void *ctx, uint32_t off)
@@ -713,19 +714,17 @@ static void x1eUsbPreSleep()
 {
     const uint32_t mode = __atomic_load_n(&gUsbSleepMode, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gUsbSleepActive, 1u, __ATOMIC_RELEASE);
-#if X1E_USB_ROUTE_IR0
-    // route-ir0 零轮询模式：在时钟门控前先屏蔽 GICv3 Level SPI，避免停钟瞬态触发虚假电平中断
-    for (uint32_t i = 0u; i < 3u; ++i) {
-        if (__atomic_load_n(&gUsbIrqTel[i].attached, __ATOMIC_ACQUIRE) != 0u)
-            (void)armcpu_spi_set_enabled(kControllers[i].spiIntid, false);
-        __atomic_store_n(&gUsbIrqTel[i].active, 0u, __ATOMIC_RELEASE);
-    }
-#endif
     if (mode == 0u)
         return;
 
-    uint32_t haltedMask = 0u;
+    // kIOMessageSystemWillSleep runs ~450 ms BEFORE AppleUSBXHCI::lowerOnePowerStateTo().
+    // Never halt a running xHCI, gate DWC3 clocks, enable SUSPHY, or mask its SPI while
+    // USBSTS.HCH == 0, or AppleUSBXHCI times out halting (0xe00002e9) and enters a 5s reset loop.
+    uint32_t gatedMask = 0u;
+    uint32_t deferredMask = 0u;
+    uint32_t spiMasked = 0u;
     for (uint32_t i = 0u; i < 3u; ++i) {
+        gDwc3SleepSave[i] = {};
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
             kControllers[i].phys, kDwc3ProbeBytes, kIODirectionInOut);
         if (!md) continue;
@@ -736,8 +735,23 @@ static void x1eUsbPreSleep()
         volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
         uint32_t capLen = mmioRead32(base, 0x00u) & 0xFFu;
         uint32_t maxPorts = (mmioRead32(base, 0x04u) >> 24) & 0xFFu;
+        const bool validCap = (capLen >= 0x20u && capLen <= 0x100u && (capLen & 3u) == 0u);
+        const uint32_t usbSts = validCap ? mmioRead32(base, capLen + 0x04u) : 0u;
+        const bool alreadyHalted = validCap && ((usbSts & 1u) != 0u);
+        if (!alreadyHalted) {
+            deferredMask |= (1u << i);
+            map->release();
+            continue;
+        }
+#if X1E_USB_ROUTE_IR0
+        if (__atomic_load_n(&gUsbIrqTel[i].attached, __ATOMIC_ACQUIRE) != 0u) {
+            (void)armcpu_spi_set_enabled(kControllers[i].spiIntid, false);
+            spiMasked |= (1u << i);
+        }
+        __atomic_store_n(&gUsbIrqTel[i].active, 0u, __ATOMIC_RELEASE);
+#endif
         bool hasConn = false;
-        if (capLen >= 0x20u && capLen <= 0x100u && maxPorts > 0u && maxPorts <= 16u) {
+        if (maxPorts > 0u && maxPorts <= 16u) {
             for (uint32_t p = 0u; p < maxPorts; ++p) {
                 if (mmioRead32(base, capLen + 0x400u + p * 0x10u) & 1u) {
                     hasConn = true;
@@ -745,18 +759,20 @@ static void x1eUsbPreSleep()
                 }
             }
         }
-
         x1e_board_pwr::MmioBus bus = { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
-        x1e_board_pwr::dwc3EnterSleep(bus, mode, hasConn, gDwc3SleepSave[i]);
-        if (gDwc3SleepSave[i].haltedXhci)
-            haltedMask |= (1u << i);
+        // Pass mode=1 since controller is already halted; let AppleUSBXHCI own USBCMD.RS.
+        x1e_board_pwr::dwc3EnterSleep(bus, 1u, hasConn, gDwc3SleepSave[i]);
+        if (gDwc3SleepSave[i].saved)
+            gatedMask |= (1u << i);
         map->release();
     }
-    __atomic_store_n(&gUsbHaltedMask, haltedMask, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUsbSpiMaskedMask, spiMasked, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUsbHaltedMask, gatedMask, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gUsbSleepEntries, 1ULL, __ATOMIC_RELAXED);
     if (X1EPlatformShared *sh = x1ePlatformShared())
         __atomic_fetch_or(&sh->sleepQuiesceMask, 1u << 4, __ATOMIC_RELEASE);
-    IOLog("[x1e-usb] PreSleep DWC3 gate done (mode=%u halted_mask=%#x)\n", mode, haltedMask);
+    IOLog("[x1e-usb] PreSleep DWC3 gate done (mode=%u gated_mask=%#x deferred_mask=%#x spi_masked=%#x)\n",
+          mode, gatedMask, deferredMask, spiMasked);
 }
 
 static void x1eUsbPostWake()
@@ -774,20 +790,23 @@ static void x1eUsbPostWake()
 
         volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
         x1e_board_pwr::MmioBus bus = { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
-        x1e_board_pwr::dwc3ExitSleep(bus, gDwc3SleepSave[i]);
+        // Never restore USBCMD.RS=1 here: AppleUSBXHCI::raiseOnePowerStateTo() requires HCH=1.
+        x1e_board_pwr::dwc3ExitSleep(bus, gDwc3SleepSave[i], false);
         restored |= (1u << static_cast<uint32_t>(i));
         map->release();
     }
+    const uint32_t spiMasked = __atomic_exchange_n(&gUsbSpiMaskedMask, 0u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&gUsbHaltedMask, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUsbSleepActive, 0u, __ATOMIC_RELEASE);
 #if X1E_USB_ROUTE_IR0
-    // DWC3 PHY/GCTL 恢复后再恢复原生 Level SPI，并唤醒后台线程同步状态
+    // DWC3 PHY/GCTL 恢复后再对称恢复被 PreSleep 屏蔽的原生 Level SPI，并唤醒后台线程同步状态
     const bool wantIrq = __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE) != 0u;
     for (uint32_t i = 0u; i < 3u; ++i) {
         const bool att = __atomic_load_n(&gUsbIrqTel[i].attached, __ATOMIC_ACQUIRE) != 0u;
         const bool storm = __atomic_load_n(&gUsbIrqTel[i].stormFallback, __ATOMIC_ACQUIRE) != 0u;
         const bool live = __atomic_load_n(&gUsbIrqLiveMask[i], __ATOMIC_ACQUIRE) != 0u;
-        if (x1e_usb_irq::useNativeSpi(wantIrq, att, storm, false) && live) {
+        if ((spiMasked & (1u << i)) != 0u &&
+            x1e_usb_irq::useNativeSpi(wantIrq, att, storm, false) && live) {
             (void)armcpu_spi_set_enabled(kControllers[i].spiIntid, true);
             __atomic_store_n(&gUsbIrqTel[i].active, 1u, __ATOMIC_RELEASE);
         }
@@ -796,10 +815,12 @@ static void x1eUsbPostWake()
             thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(ev)));
         }
     }
+#else
+    (void)spiMasked;
 #endif
-    if (restored != 0u) {
+    if (restored != 0u || spiMasked != 0u) {
         __atomic_add_fetch(&gUsbWakeEntries, 1ULL, __ATOMIC_RELAXED);
-        IOLog("[x1e-usb] PostWake DWC3 restore done (restored_mask=%#x)\n", restored);
+        IOLog("[x1e-usb] PostWake DWC3 restore done (restored_mask=%#x spi_unmasked=%#x)\n", restored, spiMasked);
     }
 }
 

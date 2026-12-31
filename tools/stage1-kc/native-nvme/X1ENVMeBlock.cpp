@@ -264,6 +264,7 @@ private:
     IONotifier *sleep_notifier_ = nullptr;
     X1EPlatformShared *shared_ = nullptr;
     volatile uint32_t suspended_ = 0;
+    volatile uint32_t pm_suspended_ = 0; // Tracks IOPower setPowerState(kOff/kOn) separately from sleepWakeHandler.
     uint8_t *klog_page_ = nullptr;
     uint32_t klog_seq_ = 0;
     uint32_t klog_last_pos_ = 0;
@@ -1674,7 +1675,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
         return kIOPMAckImplied;
 
     if (powerStateOrdinal == x1epower::kOff) {
-        if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u)
+        if (__atomic_load_n(&pm_suspended_, __ATOMIC_ACQUIRE) != 0u)
             return kIOPMAckImplied;
         const uint64_t t0 = nvmeNowMs();
         if (log_timer_) {
@@ -1722,6 +1723,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
                 return kIOPMAckImplied;
             }
         }
+        __atomic_store_n(&pm_suspended_, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&suspended_, 1u, __ATOMIC_RELEASE);
         nvmeAspmEnterSleep();
         __atomic_add_fetch(&sleep_ok_, 1ULL, __ATOMIC_RELAXED);
@@ -1733,7 +1735,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
         return kIOPMAckImplied;
     }
 
-    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) == 0u)
+    if (__atomic_load_n(&pm_suspended_, __ATOMIC_ACQUIRE) == 0u)
         return kIOPMAckImplied;
     const uint64_t t0 = nvmeNowMs();
     nvmeAspmExitSleep();
@@ -1748,6 +1750,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
         }
     }
     IOLockUnlock(io_lock_);
+    __atomic_store_n(&pm_suspended_, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&suspended_, 0u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&wake_ok_, 1ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&last_wake_ms_, nvmeNowMs() - t0, __ATOMIC_RELEASE);
