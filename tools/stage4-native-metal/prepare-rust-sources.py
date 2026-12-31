@@ -703,6 +703,8 @@ def patch_backend_xnu_adreno_transport(text: str) -> str:
         """    pub status_page_box: Box<NativeAdrenoSharedStatus>,
     pub auto_retire_status_page: bool,
     pub fail_status_page_after_get_status: bool,
+    pub fail_next_bo_import_oom_count: u32,
+    pub bo_import_calls: u32,
 }""",
         "backend-xnu-adreno transport struct field",
     )
@@ -714,8 +716,26 @@ def patch_backend_xnu_adreno_transport(text: str) -> str:
         """            status_page_box: sp,
             auto_retire_status_page: true,
             fail_status_page_after_get_status: false,
+            fail_next_bo_import_oom_count: 0,
+            bo_import_calls: 0,
         }""",
         "backend-xnu-adreno transport Default init",
+    )
+    text = replace_once(
+        text,
+        """            method::BO_IMPORT => {
+                if input.len() != size_of::<NativeAdrenoAbiBoImport>() {""",
+        """            method::BO_IMPORT => {
+                self.bo_import_calls += 1;
+                if self.fail_next_bo_import_oom_count > 0 {
+                    self.fail_next_bo_import_oom_count -= 1;
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: method::BO_IMPORT,
+                        status: 0xe000_02bdu32 as i32, // kIOReturnNoMemory
+                    });
+                }
+                if input.len() != size_of::<NativeAdrenoAbiBoImport>() {""",
+        "backend-xnu-adreno transport BO_IMPORT transient OOM hook",
     )
     text = replace_once(
         text,
@@ -776,6 +796,31 @@ def patch_ffi_tests(text: str) -> str:
     """Keep host-mock/test `nm_v2_wait_fence` GpuFault path in parity with macOS production
     (`g.sync_registry_generation()`), and add an end-to-end FFI test exercising
     `nm_v2_batch_commit` across GPU Hang Recovery vs true poisoned faults."""
+    text = replace_once(
+        text,
+        """                let is_reclaimable_oom = matches!(
+                    e,
+                    backend_xnu_adreno::XnuAdrenoError::VaSpaceExhausted
+                        | backend_xnu_adreno::XnuAdrenoError::IoKitError {
+                            method: backend_xnu_adreno::abi::method::BO_ALLOC
+                                | backend_xnu_adreno::abi::method::BO_CPU_MAP
+                                | backend_xnu_adreno::abi::method::BO_MAP,
+                            ..
+                        }
+                );""",
+        """                let is_reclaimable_oom = matches!(
+                    e,
+                    backend_xnu_adreno::XnuAdrenoError::VaSpaceExhausted
+                        | backend_xnu_adreno::XnuAdrenoError::IoKitError {
+                            method: backend_xnu_adreno::abi::method::BO_ALLOC
+                                | backend_xnu_adreno::abi::method::BO_IMPORT
+                                | backend_xnu_adreno::abi::method::BO_CPU_MAP
+                                | backend_xnu_adreno::abi::method::BO_MAP,
+                            ..
+                        }
+                );""",
+        "native-metal-v2-ffi BO_IMPORT is_reclaimable_oom",
+    )
     text = replace_once(
         text,
         """                Err(
@@ -920,6 +965,144 @@ def patch_ffi_tests(text: str) -> str:
         nm_v2_batch_destroy(batch);
         assert_eq!(
             nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn x1e_ffi_bo_import_reclaimable_oom_drains_and_retries() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        let mut backing = vec![0u8; 65536];
+        let host_addr = ((backing.as_mut_ptr() as usize + 4095) & !4095) as u64;
+        assert!(host_addr + 4096 <= backing.as_ptr() as usize as u64 + backing.len() as u64);
+
+        // Case 1: Fail twice (initial + 0-trap retry) with NO in-flight work / pending destroys
+        // -> must fail fast without reaching deferred drain (bo_import_calls == 2).
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().fail_next_bo_import_oom_count = 2;
+            g.backend.transport_mut().bo_import_calls = 0;
+        }
+        let mut eff_access = 3u32;
+        let mut imp_res = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                4096,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                32,
+                32,
+                128,
+                host_addr,
+                3,
+                &mut eff_access,
+                &mut imp_res,
+            ),
+            NM_V2_ERR_BACKEND
+        );
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.backend.transport().bo_import_calls, 2);
+        }
+
+        // Case 2: In-flight fence + pending destroy exists and both initial + 0-trap attempts hit
+        // BO_IMPORT kIOReturnNoMemory -> is_reclaimable_oom triggers nm_v2_wait_fence drain and
+        // retries a 3rd time (NM_V2_OK, bo_import_calls == 3).
+        let mut tmp_bo = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut tmp_bo,
+            ),
+            NM_V2_OK
+        );
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_fill_buffer(
+                batch,
+                tmp_bo.token_id,
+                tmp_bo.token_generation,
+                tmp_bo.token_kind,
+                tmp_bo.token_flags,
+                0,
+                4096,
+                0x5A,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        nm_v2_batch_destroy(batch);
+
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().fail_next_bo_import_oom_count = 2;
+            g.backend.transport_mut().bo_import_calls = 0;
+        }
+        eff_access = 3u32;
+        imp_res = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                4096,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                32,
+                32,
+                128,
+                host_addr,
+                3,
+                &mut eff_access,
+                &mut imp_res,
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(imp_res.token_id, 0);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.backend.transport().bo_import_calls, 3);
+        }
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                imp_res.token_id,
+                imp_res.token_generation,
+                imp_res.token_kind,
+                imp_res.token_flags,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                tmp_bo.token_id,
+                tmp_bo.token_generation,
+                tmp_bo.token_kind,
+                tmp_bo.token_flags,
+            ),
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);
