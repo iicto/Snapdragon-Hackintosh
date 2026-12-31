@@ -40,7 +40,7 @@ Correctness fixes over upstream PR #151:
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -530,6 +530,14 @@ SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_max,
+@@ -556,6 +556,14 @@ SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_max,
      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
      0, 0, sysctl_debug_x1e_sleep_max, "I",
      "X1E80100 S2Idle auto-wake timeout seconds for testing (0=disabled)");
@@ -52,9 +52,9 @@ diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 +SYSCTL_UINT(_debug, OID_AUTO, x1e_range_tlbi_region_enable,
 +    CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_range_tlbi_region_enable, 0,
 +    "X1E chunked range TLBI enabled in flush_mmu_tlb_region_asid_async (boot-arg x1e-range-tlbi-region)");
- #endif /* defined(__arm64__) && defined(BCM2837) */
- 
- 
+ static int
+ sysctl_machdep_x1e_cpuidle SYSCTL_HANDLER_ARGS
+ {
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
