@@ -76,3 +76,4 @@
 0075-x1e-cpuidle-latency-hold-for-scm.patch
 0076-x1e-strip-xnupost-and-vm-stats-rev.patch
 0077-x1e-reboot-clean-unmount-and-dext-budget.patch
+0078-x1e-batched-refmod-clear.patch
