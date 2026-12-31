@@ -924,7 +924,6 @@ def prepare(source, output):
     text = streamline_submissions(text)
     text = wait_for_cg_surface_writes(text)
     text = guard_wait_and_post_seal_handlers(text)
-    text = upgrade_gl_bgfx_compat(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
     marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
@@ -935,7 +934,6 @@ def prepare(source, output):
         static Class const sBufCls = [NMV2Buffer class];
         static Class const sHeapCls = [NMV2Heap class];
         const Class oCls = object_getClass(obj);
-        std::atomic<uint32_t> *gpuUseCounter = nullptr;
         IOSurfaceRef srf = nullptr;
         if (oCls == sTexCls) {
             __unsafe_unretained NMV2Texture *rootT = (NMV2Texture *)obj;
@@ -947,20 +945,9 @@ def prepare(source, output):
                 if (!rootT->_parentTexture) break;
                 rootT = rootT->_parentTexture;
             }
-            gpuUseCounter = rootT->_parentBuffer ? &rootT->_parentBuffer->_gpuUses : &rootT->_gpuUses;
         } else if (oCls == sBufCls) {
             __unsafe_unretained NMV2Buffer *b = (NMV2Buffer *)obj;
             srf = b->_iosurface;
-            gpuUseCounter = &b->_gpuUses;
-        } else if (oCls == sHeapCls) {
-            gpuUseCounter = &((NMV2Heap *)obj)->_gpuUses;
-        }
-        if (gpuUseCounter && __builtin_expect(!cb->_gpuUsesBegun, 1)) {
-            if (__builtin_expect(cb->_gpuUsesInlineCount < kNMV2GpuUsesInlineCap, 1)) {
-                cb->_gpuUsesInline[cb->_gpuUsesInlineCount++] = gpuUseCounter;
-            } else {
-                cb->_gpuUsesOverflow.push_back(gpuUseCounter);
-            }
         }
         if (__builtin_expect(!cb->_x1eHasMultiPlane && srf && IOSurfaceGetPlaneCount(srf) >= 2, 0))
             cb->_x1eHasMultiPlane = YES;
@@ -1415,6 +1402,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = dynamic_threadgroup_source(text)
     text = enable_ram_lru_worker_pool_and_ws_air_fallback(text)
     text = compute_mip_writes(text)
+    text = upgrade_gl_bgfx_compat(text)
     text = promote_non_iosurface_xr10_550(text)
     text = approximate_bicubic_with_linear(text)
     text = single_flight_air_compile(text)
@@ -3084,10 +3072,14 @@ static inline BOOL nm_v2_get_format_block_info(""",
     text = replace_once(
         text,
         """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    BOOL _depthStencilWriteDisabled;
+    uint16_t _effectiveSampleMask;
     uint64_t _sdsVa;
     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
     uint32_t _sdsDwords;""",
         """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    BOOL _depthStencilWriteDisabled;
+    uint16_t _effectiveSampleMask;
     uint64_t _sdsVa;
     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
     uint32_t _sdsDwords;
@@ -3165,7 +3157,19 @@ static inline BOOL nm_v2_get_format_block_info(""",
         text,
         """        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
         bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
-        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        const uint16_t encSampleMask = nm_v2_compute_effective_sample_mask(
+            pipeDesc.sample_count ? pipeDesc.sample_count : 1u,
+            _sampleMask, _sampleCoverage, _sampleCoverageInvert);
+        const uint16_t combinedSampleMask = (uint16_t)(_pipeline->_effectiveSampleMask & encSampleMask);
+        const BOOL hasDynamicSampleMaskOverride = (combinedSampleMask != _pipeline->_effectiveSampleMask);
+        if (hasDynamicSampleMaskOverride) {
+            dynExt2 = _pipeline->_hasExt2 ? _pipeline->_ext2 : NmV2RenderPipelineExt2{};
+            dynExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_SAMPLE_MASK;
+            dynExt2.reserved0 = (uint32_t)combinedSampleMask;
+            bnd.ext2 = &dynExt2;
+        } else {
+            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        }
         bnd.vs_pvt_id = vsPvt.token_id;
         bnd.vs_pvt_gen = vsPvt.token_generation;
         bnd.vs_pvt_kind = vsPvt.token_kind;
@@ -3174,7 +3178,8 @@ static inline BOOL nm_v2_get_format_block_info(""",
         bnd.fs_pvt_gen = fsPvt.token_generation;
         bnd.fs_pvt_kind = fsPvt.token_kind;
         bnd.fs_pvt_flags = fsPvt.token_flags;
-        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+        if (!hasDynamicSampleMaskOverride &&
+            _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
             NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
             if (sdsDevSt != nil &&
                 _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
@@ -3189,7 +3194,19 @@ static inline BOOL nm_v2_get_format_block_info(""",
         }""",
         """        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
         bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
-        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        const uint16_t encSampleMask = nm_v2_compute_effective_sample_mask(
+            pipeDesc.sample_count ? pipeDesc.sample_count : 1u,
+            _sampleMask, _sampleCoverage, _sampleCoverageInvert);
+        const uint16_t combinedSampleMask = (uint16_t)(_pipeline->_effectiveSampleMask & encSampleMask);
+        const BOOL hasDynamicSampleMaskOverride = (combinedSampleMask != _pipeline->_effectiveSampleMask);
+        if (hasDynamicSampleMaskOverride) {
+            dynExt2 = _pipeline->_hasExt2 ? _pipeline->_ext2 : NmV2RenderPipelineExt2{};
+            dynExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_SAMPLE_MASK;
+            dynExt2.reserved0 = (uint32_t)combinedSampleMask;
+            bnd.ext2 = &dynExt2;
+        } else {
+            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        }
         bnd.vs_pvt_id = vsPvt.token_id;
         bnd.vs_pvt_gen = vsPvt.token_generation;
         bnd.vs_pvt_kind = vsPvt.token_kind;
@@ -3232,7 +3249,7 @@ static inline BOOL nm_v2_get_format_block_info(""",
             bnd.mrt_ext = &mrtExtOverride;
             useFp16Sds = matchesFp16Variant;
         }
-        if (!mrtFmtMismatch && _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+        if (!hasDynamicSampleMaskOverride && !mrtFmtMismatch && _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
             if (sdsDevSt != nil &&
                 _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
@@ -3332,10 +3349,9 @@ def single_flight_air_compile(text):
                             (void)airPack->store(cacheKey.bytes, blob, blobSize);
                             free(blob);
                         }
-                    } else if (cacheDir) {
-                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
-                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
                     }
+                    // Always populate the in-process RAM cache; persist to disk when cacheDir is writable.
+                    (void)nm_air_cache_store(memOrWritableDir, &cacheKey, &compiled);
                 }
                 if (ast == NM_AIR_OK) {
                     [st _scheduleDebouncedMallocRelief];
@@ -3401,10 +3417,9 @@ def single_flight_air_compile(text):
                                 (void)airPack->store(cacheKey.bytes, blob, blobSize);
                                 free(blob);
                             }
-                        } else if (cacheDir) {
-                            // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
-                            (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
                         }
+                        // Always populate the in-process RAM cache; persist to disk when cacheDir is writable.
+                        (void)nm_air_cache_store(memOrWritableDir, &cacheKey, &compiled);
                     }
                     if (leaderEntry) {
                         {
@@ -4266,9 +4281,9 @@ static inline BOOL nm_v2_is_integer_nm_format(uint16_t fmt) {
     )
     text = replace_once(
         text,
-        "    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {",
+        "    if (nm_a740_pack_texture_descriptor_ex(&p, swiz, _minLodClamp, localDesc) != NM_EMIT_OK) {",
         """    uint8_t hwSwiz[4]{};
-    nm_v2_effective_hw_swizzle(_desc.pixelFormat, _swizzle, hwSwiz);
+    nm_v2_effective_hw_swizzle(_desc.pixelFormat, swiz, hwSwiz);
     if (nm_a740_pack_texture_descriptor_ex(&p, hwSwiz, _minLodClamp, localDesc) != NM_EMIT_OK) {""",
     )
 
@@ -5310,7 +5325,14 @@ static inline BOOL nm_v2_is_integer_nm_format(uint16_t fmt) {
     )
     text = replace_once(
         text,
-        """    if (!cb || !desc) return;
+        """    if (!cb || !desc) {
+        if (cb) [cb _endActiveEncoderKind:1u];
+        return;
+    }
+    struct ParallelEncGuard {
+        NMV2CommandBuffer *cb;
+        ~ParallelEncGuard() { [cb _endActiveEncoderKind:1u]; }
+    } guard{cb};
     NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
     if (!realEnc) return;
     NSUInteger idx = 0;
@@ -5322,7 +5344,14 @@ static inline BOOL nm_v2_is_integer_nm_format(uint16_t fmt) {
         ++idx;
     }
     [realEnc endEncoding];""",
-        """    if (!cb || !desc) return;
+        """    if (!cb || !desc) {
+        if (cb) [cb _endActiveEncoderKind:1u];
+        return;
+    }
+    struct ParallelEncGuard {
+        NMV2CommandBuffer *cb;
+        ~ParallelEncGuard() { [cb _endActiveEncoderKind:1u]; }
+    } guard{cb};
     // When any deferred sub-encoder dynamically sets a resolve texture while penc has
     // MultisampleResolve/StoreAndMultisampleResolve with nil resolveTexture in desc,
     // open realEnc with MTLStoreActionUnknown for those attachments, replay all sub-encoders
@@ -5637,9 +5666,8 @@ static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo
     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);""",
         """    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     // PR #202 safety: ASTC is strictly read-only linear compressed; reject MSAA, Memoryless,
-    // RenderTarget, ShaderWrite, and UBWC on MTLHeap textures.
-    if (nm_v2_astc_usage_invalid(fmt, sampleCount, desc.storageMode, desc.usage) ||
-        (wantUbwc && nm_v2_is_astc_nm_format(fmt))) {
+    // RenderTarget, and ShaderWrite on MTLHeap textures.
+    if (nm_v2_astc_usage_invalid(fmt, sampleCount, desc.storageMode, desc.usage)) {
         return nil;
     }
     const BOOL is3D = (desc.textureType == MTLTextureType3D);
@@ -8272,8 +8300,10 @@ def harden_sysmem_policy_and_remove_vfs_polling(text):
                     ? info.size_bytes
                     : tiled.total_bo_bytes;
                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
-                                                info.token_kind, info.token_flags);
+                if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+                    nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                    info.token_kind, info.token_flags);
+                }
             }
         }"""
     text = replace_once(text, tiled_pool_zero_marker, """        } else if (info.cpu_ptr) {
@@ -8281,8 +8311,10 @@ def harden_sysmem_policy_and_remove_vfs_polling(text):
                 ? info.size_bytes
                 : tiled.total_bo_bytes;
             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
-                                            info.token_kind, info.token_flags);
+            if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags);
+            }
         }""")
 
     linear_pool_zero_marker = """    } else if (info.cpu_ptr) {
@@ -8296,8 +8328,10 @@ def harden_sysmem_policy_and_remove_vfs_polling(text):
                 ? info.size_bytes
                 : totalBytes;
             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
-                                            info.token_kind, info.token_flags);
+            if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags);
+            }
         }
     }"""
     text = replace_once(text, linear_pool_zero_marker, """    } else if (info.cpu_ptr) {
@@ -8305,8 +8339,10 @@ def harden_sysmem_policy_and_remove_vfs_polling(text):
             ? info.size_bytes
             : totalBytes;
         memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-        nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
-                                        info.token_kind, info.token_flags);
+        if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                            info.token_kind, info.token_flags);
+        }
     }""")
 
     # 3D RB Clear Draw writes cleared pixels into CCU color cache without issuing

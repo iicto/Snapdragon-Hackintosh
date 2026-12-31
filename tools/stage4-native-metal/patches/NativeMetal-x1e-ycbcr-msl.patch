@@ -716,14 +716,19 @@
      const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
      uint16_t ycbcrFmt = NM_FMT_NONE;
      if (planeCount == 2 && plane == 0) {
-@@ -37876,5 +38498,9 @@
+@@ -37876,8 +38498,11 @@
          MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
          if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
--        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
+-        // Match the physical format used by the b3a8 RGB target. Leave
+-        // allocations, views, sampling formats and depth/stencil mapping alone.
+-        const uint16_t mapped = (uint64_t)ca.pixelFormat == 550u
+-            ? (uint16_t)NM_FMT_BGR10A2_UNORM : nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++        // Match the physical format used by the b3a8 RGB target (550) and WindowServer YCbCr targets (542/523).
 +        const uint64_t rawCaFmt = (uint64_t)ca.pixelFormat;
 +        const uint16_t mapped =
-+            (rawCaFmt == 542ULL) ? NM_FMT_RGBA8_UNORM
-+          : (rawCaFmt == 523ULL) ? NM_FMT_RGBA8_UNORM_SRGB
++            (rawCaFmt == 550ULL) ? (uint16_t)NM_FMT_BGR10A2_UNORM
++          : (rawCaFmt == 542ULL) ? (uint16_t)NM_FMT_RGBA8_UNORM
++          : (rawCaFmt == 523ULL) ? (uint16_t)NM_FMT_RGBA8_UNORM_SRGB
 +          : nm_v2_map_mtl_pixel_format(rawCaFmt);
          if (mapped == NM_FMT_NONE) {
              nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",

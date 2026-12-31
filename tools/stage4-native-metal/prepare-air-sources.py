@@ -257,7 +257,7 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,""",
     const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
     if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
 
-    const std::string sub = cache_subdir_path(cache_dir, *key);""",
+    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);""",
         """    std::vector<uint8_t> file_buf;
     const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
     if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
@@ -267,7 +267,7 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,""",
         return NM_AIR_CACHE_STORED;
     }
 
-    const std::string sub = cache_subdir_path(cache_dir, *key);""",
+    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);""",
     )
     text = replace_once(
         text,

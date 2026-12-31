@@ -84,8 +84,11 @@
      uint64_t viewBytes = parentRes.size_bytes;
      uint32_t hwW = _hwDescWidth ? _hwDescWidth : (uint32_t)_desc.width;
      uint32_t hwH = _hwDescHeight ? _hwDescHeight : (uint32_t)_desc.height;
-@@ -13293,7 +13336,7 @@
-             sliceRange.location != 0 || sliceRange.length != parentSlices) {
+@@ -13293,10 +13336,10 @@
+             sliceRange.location != 0 || sliceRange.length != parentSlices ||
+             !nm_v2_ubwc_formats_compatible(parentFmt, viewFmt) ||
+             textureType == MTLTextureType1D || textureType == MTLTextureType3D ||
+             textureType == MTLTextureTypeTextureBuffer) {
              return nil;
          }
 -    } else if (_layout == NM_LAYOUT_TILED_6_3) {
@@ -93,7 +96,7 @@
          // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
          const BOOL fullSurface =
              (levelRange.location == 0 && levelRange.length == parentMips &&
-@@ -13337,28 +13380,38 @@
+@@ -13337,34 +13380,44 @@
          // #237.3 (Mesa fd6_view.cc:161-205): point A740 base VA directly to absBaseLevel,
          // set descriptor width/height/pitch to level absBaseLevel, MIPLVLS = levelRange.length - 1,
          // and MIN_LOD_CLAMP = 0.0f so sample(level(k)), read(coord, 0), and get_width(0) are exact!
@@ -140,6 +143,12 @@
 +        if (useStencilMipPlane) {
 +            overrideViewLayerSize = activeMip.layer_size_bytes;
 +        }
+     } else if (levelRange.location == 0 && sliceRange.location > 0 && _layerSizeBytes > 0u) {
+         viewOffset = (uint64_t)sliceRange.location * (uint64_t)_layerSizeBytes;
+         viewBytes = (uint64_t)sliceRange.length * (uint64_t)_layerSizeBytes;
+         if (viewOffset >= parentRes.size_bytes || viewBytes > parentRes.size_bytes - viewOffset) {
+             return nil;
+         }
      } else if (levelRange.location != 0 || sliceRange.location != 0) {
          return nil;
      }
