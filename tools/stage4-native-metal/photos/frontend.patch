@@ -1235,7 +1235,7 @@
 +}
  - (BOOL)supportsBCTextureCompression { return YES; }
  - (BOOL)isBCTextureCompressionSupported { return YES; }
- - (BOOL)supportsASTCTextureCompression { return NO; }
+ - (BOOL)supportsASTCTextureCompression { return nm_v2_astc_cap_enabled(); }
 @@ -32743,7 +33343,31 @@
          sDisableUbwc = (env != nullptr && env[0] == '1');
      });

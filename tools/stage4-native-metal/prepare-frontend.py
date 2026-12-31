@@ -365,8 +365,10 @@ static_assert(NM_A740_BINDLESS_ARGBUF_SLOT_COUNT == x1e_mip::afterTier1);""")
     if (mipLevel == 0u) {
         return [self _packA740Descriptor:outDwords];
     }
-    const uint32_t mipW = (_desc.width >> mipLevel) ? (uint32_t)(_desc.width >> mipLevel) : 1u;
-    const uint32_t mipH = (_desc.height >> mipLevel) ? (uint32_t)(_desc.height >> mipLevel) : 1u;
+    const uint32_t baseW = _hwDescWidth ? _hwDescWidth : (uint32_t)_desc.width;
+    const uint32_t baseH = _hwDescHeight ? _hwDescHeight : (uint32_t)_desc.height;
+    const uint32_t mipW = (baseW >> mipLevel) ? (baseW >> mipLevel) : 1u;
+    const uint32_t mipH = (baseH >> mipLevel) ? (baseH >> mipLevel) : 1u;
     const uint32_t hwSamples = nm_v2_tex_hw_sample_count(self);
     NmA740TextureDescParams p{};
     p.width = mipW;
@@ -463,7 +465,9 @@ static_assert(NM_A740_BINDLESS_ARGBUF_SLOT_COUNT == x1e_mip::afterTier1);""")
     anchor = "            BOOL texWritable = !_pipeline->_hasBindingReflection"
     return replace_once(text, anchor, """            const uint32_t baseSlot = _pipeline->_mipWrites.base[t];
             if (baseSlot) {
-                const uint32_t mips = tex->_hwDescMips ? tex->_hwDescMips : (uint32_t)tex->_desc.mipmapLevelCount;
+                const uint32_t mips = tex->_hwDescMips
+                    ? tex->_hwDescMips
+                    : (tex->_desc ? (uint32_t)(tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1) : 0u);
                 if (!mips || (size_t)(baseSlot + x1e_mip::levels) * NM_A740_BINDLESS_DESC_BYTES > csPoolBytes) {
                     NMV2_LOCK(_cmdBuf) {
                         _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"invalid compute mip table bounds");
@@ -1420,6 +1424,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = wave5a_volatile_coherent_skip(text)
     text = fix_gl_mipmap_and_target_arch(text)
     text = accept_library_paths_without_scheme(text)
+    text = harden_astc_frontend_guards(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -5088,6 +5093,198 @@ extern "C" int nm_v2_host_test_yflip_format_class(uint64_t mtlPixelFormat) {
 }""",
     )
     return text
+
+
+def harden_astc_frontend_guards(text):
+    """PR #202 frontend completion: advertise supportsASTCTextureCompression (with
+    X1E_DISABLE_ASTC_CAP=1 escape hatch), populate ASTC entries in nm_v2_get_format_block_info,
+    and reject invalid ASTC usages (MSAA, Memoryless, RenderTarget, ShaderWrite, UBWC 4.0,
+    MTLHeap tiled/UBWC misuse, and mipmap generation)."""
+    text = replace_once(
+        text,
+        """static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo *out) {
+    if (!out) return NO;
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    if (nm_v2_format_block_info(fmt, &bw, &bh, &bpb) == 0u || bw == 0u || bh == 0u || bpb == 0u) {
+        return NO;
+    }
+    out->blockW = bw;
+    out->blockH = bh;
+    out->bytesPerBlock = bpb;
+    out->isCompressed = (bw > 1u || bh > 1u);
+    return YES;
+}""",
+        """static inline BOOL nm_v2_astc_block_dims(uint16_t fmt, uint32_t *outBw, uint32_t *outBh) {
+    static constexpr uint8_t kDims[15][2] = {
+        {4, 4},  {5, 4},  {5, 5},  {6, 5},  {6, 6},  {0, 0}, {8, 5},  {8, 6},
+        {8, 8},  {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12},
+    };
+    const uint16_t first = (fmt >= 204u) ? 204u : 186u;
+    if (fmt < first || (uint32_t)(fmt - first) >= 15u) return NO;
+    const uint8_t bw = kDims[fmt - first][0];
+    const uint8_t bh = kDims[fmt - first][1];
+    if (bw == 0u || bh == 0u) return NO;
+    if (outBw) *outBw = bw;
+    if (outBh) *outBh = bh;
+    return YES;
+}
+
+static inline BOOL nm_v2_is_astc_nm_format(uint16_t fmt) {
+    return nm_v2_astc_block_dims(fmt, nullptr, nullptr);
+}
+
+static inline BOOL nm_v2_astc_cap_enabled_eval(const char *env) {
+    return !(env && env[0] == '1' && env[1] == '\\0');
+}
+
+static inline BOOL nm_v2_astc_cap_enabled(void) {
+    static BOOL sEnabled = YES;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sEnabled = nm_v2_astc_cap_enabled_eval(getenv("X1E_DISABLE_ASTC_CAP"));
+    });
+    return sEnabled;
+}
+
+static inline BOOL nm_v2_astc_usage_invalid(uint16_t fmt,
+                                            NSUInteger sampleCount,
+                                            MTLStorageMode storageMode,
+                                            MTLTextureUsage usage) {
+    if (!nm_v2_is_astc_nm_format(fmt)) return NO;
+    return (sampleCount > 1 ||
+            storageMode == MTLStorageModeMemoryless ||
+            (usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
+}
+
+static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo *out) {
+    if (!out) return NO;
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    if (nm_v2_astc_block_dims(fmt, &bw, &bh)) {
+        out->blockW = bw;
+        out->blockH = bh;
+        out->bytesPerBlock = 16u;
+        out->isCompressed = YES;
+        return YES;
+    }
+    if (nm_v2_format_block_info(fmt, &bw, &bh, &bpb) == 0u || bw == 0u || bh == 0u || bpb == 0u) {
+        return NO;
+    }
+    out->blockW = bw;
+    out->blockH = bh;
+    out->bytesPerBlock = bpb;
+    out->isCompressed = (bw > 1u || bh > 1u);
+    return YES;
+}""",
+    )
+    text = replace_once(
+        text,
+        """- (BOOL)supportsASTCTextureCompression { return NO; }
+- (BOOL)isASTCPixelFormatsSupported { return NO; }""",
+        """- (BOOL)supportsASTCTextureCompression { return nm_v2_astc_cap_enabled(); }
+- (BOOL)isASTCPixelFormatsSupported { return nm_v2_astc_cap_enabled(); }""",
+    )
+    text = replace_once(
+        text,
+        """        nm_v2_is_bc_format(fmt) != 0u) {
+        return NM_LAYOUT_LINEAR;
+    }""",
+        """        nm_v2_is_bc_format(fmt) != 0u ||
+        nm_v2_is_astc_nm_format(fmt)) {
+        return NM_LAYOUT_LINEAR;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    const BOOL is3D = (desc.textureType == MTLTextureType3D);
+    const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);""",
+        """    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    // PR #202 safety: ASTC is strictly read-only linear compressed; reject MSAA, Memoryless,
+    // RenderTarget, ShaderWrite, and UBWC on MTLHeap textures.
+    if (nm_v2_astc_usage_invalid(fmt, sampleCount, desc.storageMode, desc.usage) ||
+        (wantUbwc && nm_v2_is_astc_nm_format(fmt))) {
+        return nil;
+    }
+    const BOOL is3D = (desc.textureType == MTLTextureType3D);
+    const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);""",
+    )
+    text = replace_once(
+        text,
+        """    if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
+    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    const BOOL is3D = (desc.textureType == MTLTextureType3D);
+    if (is3D && mips > 1) {
+        NmV2LinearMipLayout ml3d{};""",
+        """    if (fmt == NM_FMT_NONE ||
+        nm_v2_astc_usage_invalid(fmt, sampleCount, desc.storageMode, desc.usage)) {
+        return MTLSizeAndAlign{ 0, 4096u };
+    }
+    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    const BOOL is3D = (desc.textureType == MTLTextureType3D);
+    if (is3D && mips > 1) {
+        NmV2LinearMipLayout ml3d{};""",
+    )
+    text = replace_once(
+        text,
+        """    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    const BOOL is3D = (desc.textureType == MTLTextureType3D);
+    if (is3D && mips > 1) {
+        NmV2LinearMipLayout mipLayout{};""",
+        """    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    // PR #202 safety: ASTC is strictly read-only linear compressed; never permit MSAA,
+    // Memoryless RT, RenderTarget, ShaderWrite, or UBWC 4.0.
+    if (nm_v2_astc_usage_invalid(fmt, sampleCount, desc.storageMode, desc.usage)) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "astc_unsupported_usage_or_storage", desc, fmt, 0);
+        return nil;
+    }
+    const BOOL is3D = (desc.textureType == MTLTextureType3D);
+    if (is3D && mips > 1) {
+        NmV2LinearMipLayout mipLayout{};""",
+    )
+    text = replace_once(
+        text,
+        """    const BOOL ubwcEligible =
+        !sDisableUbwc &&""",
+        """    const BOOL ubwcEligible =
+        !sDisableUbwc &&
+        !nm_v2_is_astc_nm_format(fmt) &&""",
+    )
+    text = replace_once(
+        text,
+        """    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi) || (bi.isCompressed && sampleCount > 1)) {
+        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unsupported_block_format", desc, fmt, 0);
+        return nil;
+    }""",
+        """    NMV2FormatBlockInfo bi{};
+    if (!nm_v2_get_format_block_info(fmt, &bi) || (bi.isCompressed && sampleCount > 1) ||
+        nm_v2_astc_usage_invalid(fmt, sampleCount, desc.storageMode, desc.usage)) {
+        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unsupported_block_format", desc, fmt, 0);
+        return nil;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    if (haveBi && bi.isCompressed && desc.textureType == MTLTextureTypeTextureBuffer) {
+        nm_v2_oslog_err("buf.newLinearTex -> nil (compressed texture buffer mtlFmt=%lu)",
+                        (unsigned long)desc.pixelFormat);
+        return nil;
+    }""",
+        """    if ((haveBi && bi.isCompressed && desc.textureType == MTLTextureTypeTextureBuffer) ||
+        nm_v2_astc_usage_invalid(fmt, desc.sampleCount ? desc.sampleCount : 1, desc.storageMode, desc.usage)) {
+        nm_v2_oslog_err("buf.newLinearTex -> nil (compressed/astc unsupported mtlFmt=%lu)",
+                        (unsigned long)desc.pixelFormat);
+        return nil;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    const BOOL isBc = (nm_v2_is_bc_format(tex->_nmPixelFormat) != 0u);""",
+        """    const BOOL isBc = (nm_v2_is_bc_format(tex->_nmPixelFormat) != 0u ||
+                       nm_v2_is_astc_nm_format(tex->_nmPixelFormat));""",
+    )
+    return text
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

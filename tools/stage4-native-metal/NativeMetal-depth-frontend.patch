@@ -47,7 +47,7 @@
          ? (uint16_t)NM_FMT_STENCIL8
          : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
                            : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat));
-@@ -13277,7 +13301,26 @@
+@@ -13277,7 +13301,36 @@
          return nil;
      }
  
@@ -60,14 +60,24 @@
 +        for (int c = 0; c < 4; ++c) {
 +            compSwiz[c] = nm_v2_compose_tex_swizzle(childSwiz[c], _swizzle);
 +        }
-+        MTLTextureSwizzleChannels effSwiz = MTLTextureSwizzleChannelsMake(
-+            (MTLTextureSwizzle)compSwiz[0], (MTLTextureSwizzle)compSwiz[1],
-+            (MTLTextureSwizzle)compSwiz[2], (MTLTextureSwizzle)compSwiz[3]);
-+        return [_d32s8RootTex newTextureViewWithPixelFormat:pixelFormat
-+                                                textureType:textureType
-+                                                     levels:NSMakeRange(_baseMipLevel + levelRange.location, levelRange.length)
-+                                                     slices:NSMakeRange(_baseArrayLayer + sliceRange.location, sliceRange.length)
-+                                                    swizzle:effSwiz];
++        // Never raw-cast NM_A740_SWIZ_* to MTLTextureSwizzle (enum shift +1) and never
++        // double-compose _d32s8RootTex->_swizzle. Create with default swizzle, then set exact compSwiz.
++        id<MTLTexture> rebased = [_d32s8RootTex newTextureViewWithPixelFormat:pixelFormat
++                                                                  textureType:textureType
++                                                                       levels:NSMakeRange(_baseMipLevel + levelRange.location, levelRange.length)
++                                                                       slices:NSMakeRange(_baseArrayLayer + sliceRange.location, sliceRange.length)
++                                                                      swizzle:MTLTextureSwizzleChannelsDefault];
++        if ([rebased isKindOfClass:[NMV2Texture class]]) {
++            NMV2Texture *v = (NMV2Texture *)rebased;
++            memcpy(v->_swizzle, compSwiz, sizeof(v->_swizzle));
++            v->_desc.swizzle = MTLTextureSwizzleChannelsMake(
++                nm_v2_unmap_tex_swizzle(compSwiz[0], MTLTextureSwizzleRed),
++                nm_v2_unmap_tex_swizzle(compSwiz[1], MTLTextureSwizzleGreen),
++                nm_v2_unmap_tex_swizzle(compSwiz[2], MTLTextureSwizzleBlue),
++                nm_v2_unmap_tex_swizzle(compSwiz[3], MTLTextureSwizzleAlpha));
++            v->_cachedA740DescState.store(0u, std::memory_order_release);
++        }
++        return rebased;
 +    }
      uint64_t viewOffset = 0;
 +    uint32_t overrideViewLayerSize = 0;

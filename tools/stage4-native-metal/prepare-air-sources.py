@@ -175,7 +175,9 @@ def math_intrinsics(text):
     return replace_once(text, anchor, """        // Saturating and averaging integers, without the need for a wider type.
         const bool llvm_sat = contains(op, ".sat.") && (starts_with(op, "llvm.uadd.") || starts_with(op, "llvm.usub.") ||
                                                         starts_with(op, "llvm.sadd.") || starts_with(op, "llvm.ssub."));
-        if ((llvm_sat || starts_with(op, "air.add_sat.") || starts_with(op, "air.sub_sat.")) && a0() && a1()) {
+        if ((llvm_sat || starts_with(op, "air.add_sat.") || starts_with(op, "air.sub_sat.")) &&
+            a0() && a1() && a0()->bit_size >= 8u && a0()->bit_size <= 64u &&
+            a1()->bit_size == a0()->bit_size) {
             nir_def *x = a0(), *y = a1();
             const uint32_t bs = x->bit_size;
             const bool is_signed = llvm_sat ? op[5] == 's' : contains(op, ".s.");
@@ -192,14 +194,17 @@ def math_intrinsics(text):
             }
             return true;
         }
-        if ((starts_with(op, "air.hadd.") || starts_with(op, "air.rhadd.")) && a0() && a1()) {
+        if ((starts_with(op, "air.hadd.") || starts_with(op, "air.rhadd.")) &&
+            a0() && a1() && a0()->bit_size >= 8u && a0()->bit_size <= 64u &&
+            a1()->bit_size == a0()->bit_size) {
             nir_def *x = a0(), *y = a1(), *d = nir_ixor(&b_, x, y);
             nir_def *half = contains(op, ".s.") ? nir_ishr_imm(&b_, d, 1) : nir_ushr_imm(&b_, d, 1);
             out.ssa = starts_with(op, "air.rhadd.") ? nir_isub(&b_, nir_ior(&b_, x, y), half)
                                                     : nir_iadd(&b_, nir_iand(&b_, x, y), half);
             return true;
         }
-        if (starts_with(op, "air.mul_hi.") && a0() && a1() && a0()->bit_size <= 32) {
+        if (starts_with(op, "air.mul_hi.") && a0() && a1() &&
+            a0()->bit_size >= 8u && a0()->bit_size <= 32u && a1()->bit_size == a0()->bit_size) {
             const bool is_signed = contains(op, ".s.");
             nir_def *x = a0(), *y = a1();
             const uint32_t bs = x->bit_size;
@@ -222,23 +227,38 @@ def math_intrinsics(text):
                                                      : hi(lo(a0(), a1()), lo(hi(a0(), a1()), a2()));
             return true;
         }
-        if (starts_with(op, "llvm.copysign.") && a0() && a1()) {
+        if (starts_with(op, "llvm.copysign.") && a0() && a1() &&
+            (a0()->bit_size == 16u || a0()->bit_size == 32u || a0()->bit_size == 64u) &&
+            a1()->bit_size == a0()->bit_size) {
             const uint32_t bs = a0()->bit_size;
             const int64_t top = int64_t((uint64_t(1) << (bs - 1)) - 1);
             out.ssa = nir_ior(&b_, nir_iand(&b_, a0(), nir_imm_intN_t(&b_, top, bs)),
                               nir_iand(&b_, a1(), nir_imm_intN_t(&b_, ~top, bs)));
             return true;
         }
-        // The sine is the value, the cosine goes through the pointer.
-        if (starts_with(op, "air.sincos.") && a0() && args.size() >= 2 && args[1].is_ptr) {
+        // The sine is the value, the cosine goes through the pointer (scalar & vector safe).
+        if (starts_with(op, "air.sincos.") && a0() && args.size() >= 2 && args[1].is_ptr &&
+            (a0()->bit_size == 16u || a0()->bit_size == 32u)) {
             out.ssa = nir_fsin(&b_, a0());
             AirVal cosine;
-            cosine.type_id = inst.type_id;
+            uint32_t cos_tid = inst.type_id;
+            const uint32_t ptid = args[1].ptr.pointee_tid;
+            if (ptid != 0u && cur_mod_ && ptid < cur_mod_->types.size()) {
+                uint32_t pnc = 0u, pbs = 0u;
+                bool pfp = false;
+                if (get_vec_info(ptid, pnc, pbs, pfp) &&
+                    pnc == a0()->num_components && pbs == a0()->bit_size) {
+                    cos_tid = ptid;
+                }
+            }
+            cosine.type_id = cos_tid;
             cosine.ssa = nir_fcos(&b_, a0());
-            return lower_store(args[1].ptr, cosine, a0()->bit_size / 8);
+            // Element alignment (bit_size / 8) is conservative for both packed and aligned vectors.
+            const uint32_t elem_align = std::max<uint32_t>(1u, a0()->bit_size / 8u);
+            return lower_store(args[1].ptr, cosine, elem_align);
         }
         const bool sinpi = starts_with(op, "air.sinpi."), cospi = starts_with(op, "air.cospi."), tanpi = starts_with(op, "air.tanpi.");
-        if ((sinpi || cospi || tanpi) && a0() && a0()->bit_size <= 32) {
+        if ((sinpi || cospi || tanpi) && a0() && (a0()->bit_size == 16u || a0()->bit_size == 32u)) {
             const uint32_t bs = a0()->bit_size;
             nir_def *x = bs == 32 ? a0() : nir_f2f32(&b_, a0());
             // Whole turns go first, while they are exact.
@@ -249,7 +269,7 @@ def math_intrinsics(text):
             return true;
         }
         const bool asinh = starts_with(op, "air.asinh."), acosh = starts_with(op, "air.acosh."), atanh = starts_with(op, "air.atanh.");
-        if ((asinh || acosh || atanh) && a0() && a0()->bit_size <= 32) {
+        if ((asinh || acosh || atanh) && a0() && (a0()->bit_size == 16u || a0()->bit_size == 32u)) {
             const uint32_t bs = a0()->bit_size;
             nir_def *x = bs == 32 ? a0() : nir_f2f32(&b_, a0());
             nir_def *ax = nir_fabs(&b_, x), *one = nir_imm_float(&b_, 1.0f), *x2 = nir_fmul(&b_, x, x);
@@ -261,10 +281,11 @@ def math_intrinsics(text):
                 nir_def *root = asinh ? nir_fsqrt(&b_, nir_fadd(&b_, x2, one))
                                       : nir_fsqrt(&b_, nir_fmul(&b_, nir_fsub(&b_, x, one), nir_fadd(&b_, x, one)));
                 nir_def *l = nir_flog2(&b_, nir_fadd(&b_, asinh ? ax : x, root));
-                // The square would overflow.
-                l = nir_bcsel(&b_, nir_flt(&b_, nir_imm_float(&b_, 1e9f), ax), nir_fadd(&b_, nir_flog2(&b_, ax), one), l);
+                // The square would overflow; only use fabs(x) for asinh so acosh(x < 1) stays NaN.
+                l = nir_bcsel(&b_, nir_flt(&b_, nir_imm_float(&b_, 1e9f), asinh ? ax : x), nir_fadd(&b_, nir_flog2(&b_, ax), one), l);
                 r = nir_fmul_imm(&b_, l, ln2);
                 if (asinh) r = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_float(&b_, 0.0f)), nir_fneg(&b_, r), r);
+                else r = nir_bcsel(&b_, nir_flt(&b_, x, one), nir_imm_float(&b_, __builtin_nanf("")), r);
             }
             if (!acosh) {
                 // The logarithm of a number close to one loses the digits of a small x.
