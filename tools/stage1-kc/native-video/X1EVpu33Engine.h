@@ -261,13 +261,13 @@ struct EngineState {
     volatile uint64_t lastSleepMs   = 0u;
     /* Wave 3B-1: 动态 OPP 与 8-bit NV12 零拷贝策略状态（默认均为 opt-in 关闭） */
     bool              oppBootParsed = false;
-    bool              oppDynamic    = false;
+    bool              oppDynamic    = true;
     uint32_t          currentOpp    = X1E_VPU_OPP_HIGH;
     X1EVpuOppGovernor oppGov        = { X1E_VPU_OPP_HIGH, 0u };
     uint64_t          oppSwitches   = 0u;
     uint64_t          oppRollbacks  = 0u;
     bool              zcBootParsed  = false;
-    bool              zcEnabled     = false;
+    bool              zcEnabled     = true;
     zerocopy::Slots   zcSlots       = {};
     bool              zcQuarantined = false;
     uint64_t          zcHits        = 0u;
