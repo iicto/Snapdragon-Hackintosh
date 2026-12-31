@@ -1389,7 +1389,9 @@ nw_control_transport gCtl;
 // Received frames go to en0 from the worker thread (nw_wifi_step -> evRx); en0's output queues frames for the worker
 // with nw_wifi_tx_packet (the mbuf is read once, straight into the skb, then freed on the worker).
 X1EWifiEthernetOps gEth = {};
+x1e_wifi_offload::X1EWifiOffloadOps gEthOffload = {};
 volatile bool gEthAttached = false;
+volatile bool gEthOffloadAttached = false;
 bool gEthAddressSet = false;
 uint8_t gEthInitialMac[x1e_wifi_mac::kMacLen] = {};
 bool gEthHasInitialMac = false;
