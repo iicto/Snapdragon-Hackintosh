@@ -183,6 +183,7 @@ static constexpr uint32_t kRegGmuCgcMode          = 0x23B09u;
 static constexpr uint32_t kRegGmuCgcDelay         = 0x23B0Au;
 static constexpr uint32_t kRegGmuCgcHyst          = 0x23B0Bu;
 static constexpr uint32_t kRegGmuAhbFenceStatus   = 0x23B13u;
+static constexpr uint32_t kRegGmuAhbFenceStatusClr = 0x23B14u;
 
 static const uint32_t kA740Hwcg[][2] = {
     {0x000b0,0x02222222}, {0x000b4,0x22022222}, {0x000bc,0x003cf3cf}, {0x000b8,0x00000080},
