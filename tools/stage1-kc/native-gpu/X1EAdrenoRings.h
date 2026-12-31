@@ -13,6 +13,11 @@
 #include "GpuHardware.h"
 #include <stdint.h>
 #include <string.h>
+#ifdef GPU_HOST_TEST
+#include <stdio.h>
+#else
+#include <libkern/libkern.h>
+#endif
 
 namespace x1e_turnip {
 
@@ -22,11 +27,14 @@ static constexpr uint32_t kRingCntl               = 0x020Cu;    /* 32 KiB, block
 static constexpr uint32_t kPreemptRecordBytes     = 0x418000u;  /* 4192 KiB L1 record */
 static constexpr uint32_t kPreemptRecordMagic     = 0xAE399D6Eu;
 static constexpr uint32_t kSmmuInfoMagic          = 0x241350D5u;
-static constexpr uint32_t kYieldReserveDwords     = 16u;
+static constexpr uint32_t kYieldReserveDwords     = 32u;
 
 static constexpr uint64_t kFairAheadNs            = 4000000ULL; /* 4 ms fair time slice */
 static constexpr uint32_t kPreemptNudge1Us        = 10000u;     /* 10 ms */
 static constexpr uint32_t kPreemptNudge2Us        = 50000u;     /* 50 ms */
+static constexpr uint32_t kPreemptNudgeRetryUs    = 50000u;     /* +50 ms per retry */
+static constexpr uint32_t kPreemptMaxNudges       = 8u;
+static constexpr uint32_t kPreemptWatchdogPollUs  = 20000u;     /* 20 ms poll after nudge */
 static constexpr uint32_t kPreemptSwitchTimeoutUs = 1000000u;   /* 1 s */
 
 static inline uint32_t oddParity(uint32_t x)
@@ -103,6 +111,17 @@ struct X1ERingMem {
     uint64_t           smmuInfoIova;
 };
 
+struct X1ESwitchTimeoutInfo {
+    unsigned curRing = 0u;
+    unsigned targetRing = 0u;
+    uint32_t nudges = 0u;
+    uint32_t elapsedUs = 0u;
+    uint32_t swWptr = 0u;
+    uint32_t immediateNudges = 0u;
+    uint32_t wptrNudges = 0u;
+    uint32_t yieldNudges = 0u;
+};
+
 /* Hardware MMIO / barrier callbacks injected by either X1ETurnipHw or host test Machine. */
 struct X1ERingsOps {
     void *context;
@@ -114,6 +133,7 @@ struct X1ERingsOps {
     bool (*irqEnabled)(void *ctx);
     void (*barrier)(void *ctx);
     void (*onSwitchTimeout)(void *ctx, unsigned targetRing);
+    void (*armWatchdog)(void *ctx, uint32_t delayUs);
 };
 
 class X1EAdrenoRings final : public GpuRings {
@@ -294,7 +314,7 @@ public:
                 static_cast<uint32_t>(fAddr), static_cast<uint32_t>(fAddr >> 32), nextSeq,
                 pm4Type7(0x17u, 1u), 3u,              /* CP_THREAD_CONTROL BOTH */
                 pm4Type7(0x65u, 1u), 0x100u,          /* CP_SET_MARKER IFPC on */
-                pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  /* CP_CONTEXT_SWITCH_YIELD */
+                pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  /* CP_CONTEXT_SWITCH_YIELD (after IFPC on) */
             };
             emitLocked(ring, epilogue, 34u);
         } else {
@@ -333,6 +353,7 @@ public:
     {
         bool timedOut = false;
         unsigned timedOutTarget = Desktop;
+        uint32_t watchdogDelayUs = 0u;
         {
             GpuHeld held(lock_);
             const uint64_t now = GpuNow();
@@ -349,6 +370,7 @@ public:
                 const uint32_t cntl = ops_.readSwitchCntl ? ops_.readSwitchCntl(ops_.context) : 0u;
                 if ((cntl & 1u) == 0u) {
                     const uint32_t elapsedUs = static_cast<uint32_t>(GpuAbsToNs(now - switchStart_) / 1000ULL);
+                    lastSwitchElapsedUs_ = elapsedUs;
                     switches_.add(elapsedUs);
                     current_ = targetRing_;
                     armed_ = false;
@@ -364,17 +386,44 @@ public:
                         ops_.endSwitch(ops_.context, current_);
                 } else {
                     const uint64_t elapsedUs = GpuAbsToNs(now - switchStart_) / 1000ULL;
+                    lastSwitchElapsedUs_ = static_cast<uint32_t>(elapsedUs);
                     if (elapsedUs >= kPreemptSwitchTimeoutUs) {
+                        lastTimeoutInfo_.curRing = current_;
+                        lastTimeoutInfo_.targetRing = targetRing_;
+                        lastTimeoutInfo_.nudges = nudgeCount_;
+                        lastTimeoutInfo_.elapsedUs = static_cast<uint32_t>(elapsedUs);
+                        lastTimeoutInfo_.swWptr = rings_[current_].wptr;
+                        lastTimeoutInfo_.immediateNudges = immediateNudges_;
+                        lastTimeoutInfo_.wptrNudges = wptrNudges_;
+                        lastTimeoutInfo_.yieldNudges = yieldNudges_;
                         armed_ = false;
+                        stopped_ = true;
+                        working_ = false;
                         timedOut = true;
                         timedOutTarget = targetRing_;
-                    } else if (ops_.isIdleAtWptr) {
-                        const uint32_t thresholdUs = (nudgeCount_ == 0u) ? kPreemptNudge1Us : kPreemptNudge2Us;
-                        uint32_t hwWptr = 0u;
-                        if (nudgeCount_ < 2u && elapsedUs >= thresholdUs &&
-                            ops_.isIdleAtWptr(ops_.context, &hwWptr)) {
-                            nudgeYieldLocked(hwWptr);
-                            ++nudgeCount_;
+                    } else {
+                        const uint32_t thresholdUs = (nudgeCount_ == 0u)
+                            ? kPreemptNudge1Us
+                            : (nudgeCount_ * kPreemptNudgeRetryUs);
+                        if (ops_.isIdleAtWptr && nudgeCount_ < kPreemptMaxNudges && elapsedUs >= thresholdUs) {
+                            uint32_t hwWptr = 0u;
+                            if (ops_.isIdleAtWptr(ops_.context, &hwWptr)) {
+                                nudgeYieldLocked(hwWptr);
+                                ++nudgeCount_;
+                            }
+                        }
+                        if (nudgeCount_ < kPreemptMaxNudges) {
+                            const uint32_t nextThresholdUs = (nudgeCount_ == 0u)
+                                ? kPreemptNudge1Us
+                                : (nudgeCount_ * kPreemptNudgeRetryUs);
+                            if (elapsedUs < nextThresholdUs) {
+                                const uint64_t rem = nextThresholdUs - elapsedUs;
+                                watchdogDelayUs = static_cast<uint32_t>(rem < 1000ULL ? 1000ULL : rem);
+                            } else {
+                                watchdogDelayUs = kPreemptWatchdogPollUs;
+                            }
+                        } else {
+                            watchdogDelayUs = kPreemptWatchdogPollUs;
                         }
                     }
                 }
@@ -392,6 +441,10 @@ public:
                         targetRing_ = next;
                         switchStart_ = now;
                         nudgeCount_ = 0u;
+                        lastSwitchElapsedUs_ = 0u;
+                        immediateNudges_ = 0u;
+                        wptrNudges_ = 0u;
+                        yieldNudges_ = 0u;
                         /* If hardware/model completed switch synchronously, finalize immediately. */
                         if (ops_.readSwitchCntl && (ops_.readSwitchCntl(ops_.context) & 1u) == 0u) {
                             switches_.add(0u);
@@ -406,6 +459,8 @@ public:
                             }
                             if (ops_.endSwitch)
                                 ops_.endSwitch(ops_.context, current_);
+                        } else {
+                            watchdogDelayUs = kPreemptNudge1Us;
                         }
                     }
                 }
@@ -416,6 +471,8 @@ public:
 
         if (timedOut && ops_.onSwitchTimeout)
             ops_.onSwitchTimeout(ops_.context, timedOutTarget);
+        else if (watchdogDelayUs && ops_.armWatchdog)
+            ops_.armWatchdog(ops_.context, watchdogDelayUs);
     }
 
     unsigned current() const override
@@ -479,6 +536,24 @@ public:
         return targetRing_;
     }
 
+    uint32_t nudgeCount() const
+    {
+        GpuHeld held(lock_);
+        return nudgeCount_;
+    }
+
+    uint32_t lastSwitchElapsedUs() const
+    {
+        GpuHeld held(lock_);
+        return lastSwitchElapsedUs_;
+    }
+
+    X1ESwitchTimeoutInfo lastTimeoutInfo() const
+    {
+        GpuHeld held(lock_);
+        return lastTimeoutInfo_;
+    }
+
     /* True if any of the 4 rings still has in-flight work or a preemption switch is armed. */
     bool anyBusy() const
     {
@@ -492,6 +567,36 @@ public:
                 return true;
         }
         return false;
+    }
+
+    size_t describeRings(char *out, size_t size) const
+    {
+        if (!out || !size)
+            return 0u;
+        size_t used = 0u;
+        GpuHeld held(lock_);
+        const int hdr = snprintf(out, size,
+                                 "rings: cur=%u tgt=%u armed=%d stop=%d work=%d nudge=%u",
+                                 current_, targetRing_, armed_ ? 1 : 0,
+                                 stopped_ ? 1 : 0, working_ ? 1 : 0, nudgeCount_);
+        if (hdr > 0)
+            used = (static_cast<size_t>(hdr) < size) ? static_cast<size_t>(hdr) : (size - 1u);
+        for (unsigned r = 0u; r < Count && used + 1u < size; ++r) {
+            const uint32_t rptr = mem_[r].memptrsCpu
+                ? (__atomic_load_n(&mem_[r].memptrsCpu[0], __ATOMIC_ACQUIRE) & (kRingDwords - 1u))
+                : 0u;
+            const uint32_t done = completed(r);
+            const uint32_t pend = rings_[r].lastSeq - done;
+            const int n = snprintf(out + used, size - used,
+                                   " r%u(rptr=%u wptr=%u seq=%u done=%u pend=%u)",
+                                   r, rptr, rings_[r].wptr, rings_[r].lastSeq, done, pend);
+            if (n > 0)
+                used += (static_cast<size_t>(n) < (size - used))
+                    ? static_cast<size_t>(n)
+                    : (size - used - 1u);
+        }
+        out[used] = '\0';
+        return used;
     }
 
 private:
@@ -524,19 +629,25 @@ private:
             if (ops_.writeWptr)
                 ops_.writeWptr(ops_.context, rings_[r].wptr);
             rings_[r].restoreWptr = false;
+            ++wptrNudges_;
             return;
         }
         const uint32_t rptr = __atomic_load_n(&mem_[r].memptrsCpu[0], __ATOMIC_ACQUIRE) & (kRingDwords - 1u);
         const uint32_t usedDw = (rings_[r].wptr - rptr) & (kRingDwords - 1u);
-        if ((kRingDwords - 1u) - usedDw < 8u)
+        if ((kRingDwords - 1u) - usedDw < 16u)
             return;
-        const uint32_t yieldPkt[5] = { pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u };
-        emitLocked(r, yieldPkt, 5u);
+        const uint32_t yieldPkt[9] = {
+            pm4Type7(0x17u, 1u), 3u,              /* CP_THREAD_CONTROL BOTH */
+            pm4Type7(0x65u, 1u), 0x100u,          /* CP_SET_MARKER IFPC on */
+            pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  /* CP_CONTEXT_SWITCH_YIELD */
+        };
+        emitLocked(r, yieldPkt, 9u);
         if (ops_.barrier)
             ops_.barrier(ops_.context);
         if (ops_.writeWptr)
             ops_.writeWptr(ops_.context, rings_[r].wptr);
         rings_[r].restoreWptr = false;
+        ++yieldNudges_;
     }
 
     bool busyLocked(unsigned ring) const
@@ -568,6 +679,11 @@ private:
     bool stopped_ = false;
     bool working_ = false;
     uint32_t nudgeCount_ = 0u;
+    uint32_t lastSwitchElapsedUs_ = 0u;
+    uint32_t immediateNudges_ = 0u;
+    uint32_t wptrNudges_ = 0u;
+    uint32_t yieldNudges_ = 0u;
+    X1ESwitchTimeoutInfo lastTimeoutInfo_{};
     uint64_t since_ = 0ULL;
     uint64_t switchStart_ = 0ULL;
     GpuTimes switches_{};

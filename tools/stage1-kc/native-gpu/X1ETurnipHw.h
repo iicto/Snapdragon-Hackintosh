@@ -69,6 +69,7 @@ void x1eTurnipOnIrq(uint32_t rbbmStatus);
 void x1eTurnipOnHangIrq();
 void x1eTurnipOnFault(uint64_t far);
 void x1eTurnipOnSwitchTimeout(unsigned targetRing);
+void x1eTurnipArmPreemptWatchdog(uint32_t delayUs);
 void x1eTurnipSyncClock(uint64_t gpuTicks, uint64_t cpuAbs);
 
 /* Power / recovery / telemetry queries for X1EAdrenoCp & X1EAdrenoService. */

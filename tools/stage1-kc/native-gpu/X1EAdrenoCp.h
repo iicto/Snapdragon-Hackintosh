@@ -200,6 +200,7 @@ IOReturn x1eGpuTurnipPowerAcquire(bool *outWokeFromSlumber, uint64_t *outGpuTick
 void     x1eGpuTurnipPowerRelease();
 bool     x1eGpuTurnipPowerAwake();
 bool     x1eGpuTurnipIrqEnabled();
+size_t   x1eGpuTurnipDescribeHwRegs(char *out, size_t size);
 bool     x1eGpuTurnipRecoverHw(const char *reason, uint64_t *outGpuTicks, uint64_t *outCpuAbs, uint32_t *outRing0Wptr);
 
 #endif // X1E_ADRENO_CP_H

@@ -38,6 +38,7 @@ struct TurnipHwState {
     GpuCall                 *tickCall = nullptr;
     GpuCall                 *recoveryCall = nullptr;
     GpuCall                 *faultCall = nullptr;
+    GpuCall                 *preemptWatchdogCall = nullptr;
 
     uint64_t                 ttbr0Root = 0ULL;
     uint64_t                 ttbr0WithAsid = 0ULL;
@@ -54,6 +55,8 @@ struct TurnipHwState {
     volatile uint64_t        faultCount = 0ULL;
     volatile uint64_t        pendingFaultFar = 0ULL;
     volatile uint32_t        faultPending = 0u;
+    volatile uint64_t        preemptWatchdogDeadline = 0ULL;
+    volatile uint64_t        preemptWatchdogFires = 0ULL;
 };
 
 static TurnipHwState gTurnip;
@@ -169,9 +172,28 @@ static void tickThreadCall(void *, void *)
 {
     if (!__atomic_load_n(&gTurnip.deviceStarted, __ATOMIC_ACQUIRE) || gTurnip.device.lost())
         return;
+    if (gTurnip.rings.armed())
+        x1eTurnipArmPreemptWatchdog(1000u);
     gTurnip.device.tick();
     if (!gTurnip.device.lost() && gTurnip.tickCall)
         GpuCallEnterDelayed(gTurnip.tickCall, GpuDeadlineAfterNs(kTickIntervalNs));
+}
+
+static void preemptWatchdogThreadCall(void *, void *)
+{
+    __atomic_store_n(&gTurnip.preemptWatchdogDeadline, 0ULL, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gTurnip.preemptWatchdogFires, 1ULL, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&gTurnip.deviceStarted, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE) ||
+        gTurnip.device.lost())
+        return;
+    if (!gTurnip.rings.armed())
+        return;
+    if (!x1eGpuTurnipPowerAwake())
+        return;
+    gTurnip.rings.look();
+    if (!gTurnip.rings.armed() && gTurnip.retiredCall)
+        GpuCallEnter(gTurnip.retiredCall);
 }
 
 /*
@@ -186,6 +208,7 @@ static void recoveryThreadCall(void *, void *)
     }
 
     const bool blame = (__atomic_exchange_n(&gTurnip.recoveryBlame, 0u, __ATOMIC_ACQ_REL) != 0u);
+    __atomic_store_n(&gTurnip.preemptWatchdogDeadline, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&gTurnip.recovering, true, __ATOMIC_RELEASE);
     const uint64_t recNum = __atomic_add_fetch(&gTurnip.recoveryCount, 1ULL, __ATOMIC_RELAXED);
     IOLog("[x1e-turnip] Recovery #%llu starting (blame=%u)\n",
@@ -343,7 +366,9 @@ bool x1eTurnipInitHardware(const x1e_turnip::X1ERingMem mem[4],
     gTurnip.tickCall     = GpuCallAllocate(tickThreadCall, &gTurnip);
     gTurnip.recoveryCall = GpuCallAllocate(recoveryThreadCall, &gTurnip);
     gTurnip.faultCall    = GpuCallAllocate(faultThreadCall, &gTurnip);
-    if (!gTurnip.retiredCall || !gTurnip.tickCall || !gTurnip.recoveryCall || !gTurnip.faultCall) {
+    gTurnip.preemptWatchdogCall = GpuCallAllocate(preemptWatchdogThreadCall, &gTurnip);
+    if (!gTurnip.retiredCall || !gTurnip.tickCall || !gTurnip.recoveryCall ||
+        !gTurnip.faultCall || !gTurnip.preemptWatchdogCall) {
         IOLog("[x1e-turnip] Failed to allocate background thread_calls\n");
         return false;
     }
@@ -362,6 +387,7 @@ bool x1eTurnipInitHardware(const x1e_turnip::X1ERingMem mem[4],
 
 void x1eTurnipResetRingsOnWake(uint32_t ring0Wptr)
 {
+    __atomic_store_n(&gTurnip.preemptWatchdogDeadline, 0ULL, __ATOMIC_RELEASE);
     if (gTurnip.hwReady)
         gTurnip.rings.reset(gTurnip.preemptReady, gTurnip.ttbr0WithAsid, gTurnip.asid, ring0Wptr);
 }
@@ -460,8 +486,36 @@ void x1eTurnipOnFault(uint64_t far)
 
 void x1eTurnipOnSwitchTimeout(unsigned targetRing)
 {
-    IOLog("[x1e-turnip] Preemption switch timeout targeting ring %u -> scheduling recovery\n", targetRing);
+    const auto snap = gTurnip.rings.lastTimeoutInfo();
+    const uint64_t wdFires = __atomic_load_n(&gTurnip.preemptWatchdogFires, __ATOMIC_RELAXED);
+    IOLog("[x1e-turnip] Preemption switch timeout cur=%u -> target=%u nudges=%u(imm=%u,wptr=%u,yield=%u) elapsed=%uus swWptr=%u wdFires=%llu -> scheduling recovery\n",
+          snap.curRing, snap.targetRing ? snap.targetRing : targetRing,
+          snap.nudges, snap.immediateNudges, snap.wptrNudges, snap.yieldNudges,
+          snap.elapsedUs, snap.swWptr,
+          static_cast<unsigned long long>(wdFires));
     scheduleRecovery(true);
+}
+
+void x1eTurnipArmPreemptWatchdog(uint32_t delayUs)
+{
+    if (!__atomic_load_n(&gTurnip.deviceStarted, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE) ||
+        gTurnip.device.lost() ||
+        !gTurnip.preemptWatchdogCall ||
+        !x1eGpuTurnipPowerAwake())
+        return;
+    if (delayUs < 1000u)
+        delayUs = 1000u;
+    if (delayUs > 200000u)
+        delayUs = 200000u;
+    const uint64_t now = GpuNow();
+    const uint64_t targetDeadline = GpuDeadlineAfterNs(static_cast<uint64_t>(delayUs) * 1000ULL);
+    const uint64_t cur = __atomic_load_n(&gTurnip.preemptWatchdogDeadline, __ATOMIC_ACQUIRE);
+    /* Keep an earlier pending deadline so frequent look() calls cannot starve the watchdog. */
+    if (cur != 0ULL && cur <= targetDeadline && cur > now)
+        return;
+    __atomic_store_n(&gTurnip.preemptWatchdogDeadline, targetDeadline, __ATOMIC_RELEASE);
+    GpuCallEnterDelayed(gTurnip.preemptWatchdogCall, targetDeadline);
 }
 
 void x1eTurnipSyncClock(uint64_t gpuTicks, uint64_t cpuAbs)
@@ -502,5 +556,21 @@ size_t x1eTurnipDescribe(char *out, size_t size)
 {
     if (!out || !size || !__atomic_load_n(&gTurnip.deviceStarted, __ATOMIC_ACQUIRE))
         return 0;
-    return gTurnip.device.describe(out, size);
+    size_t used = gTurnip.rings.describeRings(out, size);
+    if (used >= size)
+        used = size - 1u;
+    if (used + 2u < size) {
+        if (used && out[used - 1u] != '\n')
+            out[used++] = '\n';
+        const size_t n = x1eGpuTurnipDescribeHwRegs(out + used, size - used);
+        used += (n < (size - used)) ? n : (size - used - 1u);
+    }
+    if (used + 2u < size) {
+        if (used && out[used - 1u] != '\n')
+            out[used++] = '\n';
+        const size_t n = gTurnip.device.describe(out + used, size - used);
+        used += (n < (size - used)) ? n : (size - used - 1u);
+    }
+    out[used] = '\0';
+    return used;
 }
