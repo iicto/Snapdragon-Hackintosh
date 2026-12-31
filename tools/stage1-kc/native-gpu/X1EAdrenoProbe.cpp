@@ -12,7 +12,6 @@
 //   2 : also bring up GPLL0 vote + GPU_CC_PLL1 (440 MHz) + HUB (200 MHz) + GMU (220 MHz)
 //       + GMU branch clocks -> read-only probe GMU core / RSCC / CX_MISC status registers
 
-#include "X1EAdrenoCp.h"
 #include "X1EAdrenoGmu.h"
 #include "../native-display/X1EPowerContract.h"
 
@@ -538,7 +537,6 @@ bool X1EAdrenoProbe::start(IOService *provider)
 
 void X1EAdrenoProbe::stop(IOService *provider)
 {
-    x1eGpuShutdownReleaseQueue();
     PMstop();
     IOService::stop(provider);
 }
