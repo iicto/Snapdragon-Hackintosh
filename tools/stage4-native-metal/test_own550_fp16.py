@@ -51,6 +51,8 @@ static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo
 @interface NMV2RenderPipelineState : NMV2Object {
 @public
     NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    BOOL _depthStencilWriteDisabled;
+    uint16_t _effectiveSampleMask;
     uint64_t _sdsVa;
     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
     uint32_t _sdsDwords;
@@ -96,7 +98,19 @@ static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo
     if (_pipelineStateDirty) {
         bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
         bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
-        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        const uint16_t encSampleMask = nm_v2_compute_effective_sample_mask(
+            pipeDesc.sample_count ? pipeDesc.sample_count : 1u,
+            _sampleMask, _sampleCoverage, _sampleCoverageInvert);
+        const uint16_t combinedSampleMask = (uint16_t)(_pipeline->_effectiveSampleMask & encSampleMask);
+        const BOOL hasDynamicSampleMaskOverride = (combinedSampleMask != _pipeline->_effectiveSampleMask);
+        if (hasDynamicSampleMaskOverride) {
+            dynExt2 = _pipeline->_hasExt2 ? _pipeline->_ext2 : NmV2RenderPipelineExt2{};
+            dynExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_SAMPLE_MASK;
+            dynExt2.reserved0 = (uint32_t)combinedSampleMask;
+            bnd.ext2 = &dynExt2;
+        } else {
+            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        }
         bnd.vs_pvt_id = vsPvt.token_id;
         bnd.vs_pvt_gen = vsPvt.token_generation;
         bnd.vs_pvt_kind = vsPvt.token_kind;
@@ -105,7 +119,8 @@ static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo
         bnd.fs_pvt_gen = fsPvt.token_generation;
         bnd.fs_pvt_kind = fsPvt.token_kind;
         bnd.fs_pvt_flags = fsPvt.token_flags;
-        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+        if (!hasDynamicSampleMaskOverride &&
+            _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
             NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
             if (sdsDevSt != nil &&
                 _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {

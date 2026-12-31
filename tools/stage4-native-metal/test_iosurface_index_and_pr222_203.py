@@ -1154,6 +1154,7 @@ def main() -> None:
         )
         for hdr in (
             "X1EAirDigest.hpp",
+            "X1EPerfHelpers.hpp",
             "X1EMetalPackCache.hpp",
             "X1EAirCompilerPool.hpp",
             "X1ENpuOffload.hpp",
@@ -1163,6 +1164,7 @@ def main() -> None:
             "X1EThreadgroup.hpp",
             "X1EMipWrite.hpp",
             "X1EFreeWakeup.hpp",
+            "X1EW4bComputeAndRog.hpp",
         ):
             shutil.copy2(ROOT / hdr, fe_dir / hdr)
 

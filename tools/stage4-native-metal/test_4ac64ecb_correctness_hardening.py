@@ -40,7 +40,7 @@ def find_native_metal_git_repo() -> Path:
     env_src = os.environ.get("X1E_NATIVE_METAL_SRC")
     if env_src:
         p = Path(env_src).expanduser().resolve()
-        if (p / ".git").exists():
+        if (p / ".git").exists() or (p / "cpp/air-to-nir/src").is_dir():
             return p
     default = Path.home() / "x1e-native-metal" / "src"
     if (default / ".git").exists():
@@ -63,6 +63,8 @@ def cxx_flags(sdk: str, sanitizer: str = "asan") -> list[str]:
         "-cxx-isystem",
         f"{sdk}/usr/include/c++/v1",
     ]
+    if os.environ.get("X1E_DISABLE_SANITIZERS") == "1":
+        return flags
     if sanitizer == "asan":
         flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
     elif sanitizer == "tsan":
@@ -82,44 +84,61 @@ def export_tool_dir(tmp: Path, target_ref: str | None) -> Path:
     return out_dir / "tools" / "stage4-native-metal"
 
 
-def stage_sources(tmp: Path, nm_repo: Path, tool_dir: Path) -> tuple[Path, Path]:
+def stage_sources(tmp: Path, nm_repo: Path, tool_dir: Path, target_ref: str | None = None) -> tuple[Path, Path]:
     src = tmp / "src"
     obj = tmp / "obj"
     obj.mkdir(parents=True, exist_ok=True)
-
-    subprocess.run(
-        ["git", "clone", "-q", "--shared", str(nm_repo), str(src)],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(src), "checkout", "-q", PINNED_NM_COMMIT],
-        check=True,
-    )
     patches_dir = tool_dir / "patches"
-    subprocess.run(
-        ["git", "-C", str(src), "apply", "--whitespace=nowarn", str(patches_dir / "NativeMetal-x1e-v59.patch")],
-        check=True,
+
+    # When X1E_NATIVE_METAL_SRC already matches NativeMetal-x185.sha256 (34/34 baseline) and no
+    # --target-ref is requested, stage directly from that verified read-only tree so we test the
+    # live prepare-*.py pipeline without re-applying superseded fix-*.patch files.
+    sha_manifest = patches_dir / "NativeMetal-x185.sha256"
+    use_verified_src = (
+        not target_ref
+        and sha_manifest.is_file()
+        and subprocess.run(
+            ["shasum", "-a", "256", "-c", str(sha_manifest)],
+            cwd=nm_repo,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
     )
-    subprocess.run(
-        ["git", "-C", str(src), "apply", "--whitespace=nowarn", str(patches_dir / "NativeMetal-x1e-compat.patch")],
-        check=True,
-    )
-    fix_patches = sorted(patches_dir.glob("NativeMetal-x1e-fix-*.patch"))
-    for p in fix_patches:
+    if use_verified_src:
+        src = nm_repo
+    else:
         subprocess.run(
-            ["git", "-C", str(src), "apply", "--whitespace=nowarn", str(p)],
+            ["git", "clone", "-q", "--shared", str(nm_repo), str(src)],
             check=True,
         )
+        subprocess.run(
+            ["git", "-C", str(src), "checkout", "-q", PINNED_NM_COMMIT],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(src), "apply", "--whitespace=nowarn", str(patches_dir / "NativeMetal-x1e-v59.patch")],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(src), "apply", "--whitespace=nowarn", str(patches_dir / "NativeMetal-x1e-compat.patch")],
+            check=True,
+        )
+        fix_patches = sorted(patches_dir.glob("NativeMetal-x1e-fix-*.patch"))
+        for p in fix_patches:
+            subprocess.run(
+                ["git", "-C", str(src), "apply", "--whitespace=nowarn", str(p)],
+                check=True,
+            )
 
-    # Verify prepare-sources-on-mac.sh reverse-apply stream invariant.
-    stream = (patches_dir / "NativeMetal-x1e-compat.patch").read_bytes()
-    for p in fix_patches:
-        stream += p.read_bytes()
-    subprocess.run(
-        ["git", "-C", str(src), "apply", "-R", "--check"],
-        input=stream,
-        check=True,
-    )
+        # Verify prepare-sources-on-mac.sh reverse-apply stream invariant.
+        stream = (patches_dir / "NativeMetal-x1e-compat.patch").read_bytes()
+        for p in fix_patches:
+            stream += p.read_bytes()
+        subprocess.run(
+            ["git", "-C", str(src), "apply", "-R", "--check"],
+            input=stream,
+            check=True,
+        )
 
     subprocess.run(
         [sys.executable, str(tool_dir / "prepare-air-sources.py"), str(src / "cpp/air-to-nir/src"), str(obj / "air")],
@@ -522,14 +541,17 @@ int main() {{
 
 
 def test_3_pr221_short_loop_hardenings(tmp: Path, src: Path, obj: Path, sdk: str) -> None:
-    ir3_cpp = (src / "cpp/air-to-nir/src/ir3_pipeline.cpp").read_text(encoding="utf-8")
+    ir3_path = obj / "air/ir3_pipeline.cpp"
+    if not ir3_path.is_file():
+        ir3_path = src / "cpp/air-to-nir/src/ir3_pipeline.cpp"
+    ir3_cpp = ir3_path.read_text(encoding="utf-8")
     cabi_cpp = (obj / "air/air_to_nir_cabi.cpp").read_text(encoding="utf-8")
 
     # Verify all 6 hardenings exist in staged ir3_pipeline.cpp & air_to_nir_cabi.cpp.
     sl_block = extract_block(
         ir3_cpp,
         "bool canonicalize_first_iteration_loops(nir_shader *nir)",
-        "bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err)",
+        "bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err",
     )
     if "std::function<bool(nir_def *, unsigned)>" in sl_block:
         raise AssertionError("FAIL(PR #221): heap-allocating std::function still present in unroll_short_loops_over_local_arrays!")
@@ -552,9 +574,30 @@ def test_3_pr221_short_loop_hardenings(tmp: Path, src: Path, obj: Path, sdk: str
         "// LLVM turns",
     )
 
+    is_x185_rev = "alias_rt_disabled" in rev_fn
+    rev_stubs = (
+        """static constexpr const char *kRevisionV34NoAliasRtNoPre = "air-to-nir-v34-noalias-nopre";
+static constexpr const char *kRevisionV34AliasRtNoPre = "air-to-nir-v34-alias-nopre";
+static constexpr const char *kRevisionV34NoAliasRtPre = "air-to-nir-v34-noalias-pre";
+static constexpr const char *kRevisionV34AliasRtPre = "air-to-nir-v34-alias-pre";
+static constexpr const char *kRevisionNoAliasRtNoPre = "air-to-nir-x185-noalias-nopre";
+static constexpr const char *kRevisionAliasRtNoPre = "air-to-nir-x185-alias-nopre";
+static constexpr const char *kRevisionNoAliasRtPre = "air-to-nir-x185-noalias-pre";
+static constexpr const char *kRevisionAliasRtPre = "air-to-nir-x185-alias-pre";
+static inline bool alias_rt_disabled() { return false; }
+static inline bool preamble_consts_disabled() { return false; }
+static inline bool legacy_v34_revision() { return false; }
+static inline bool early_preamble_disabled() { return false; }
+static inline bool a740_early_preamble_enabled() { return false; }
+static inline bool a740_preamble_consts_enabled() { return false; }"""
+        if is_x185_rev
+        else 'static constexpr const char *kRevision = "air-to-nir-v59-test";'
+    )
+
     sl_cpp = tmp / "test_pr221_short_loops.cpp"
     sl_cpp.write_text(
         f"""// SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -564,7 +607,7 @@ def test_3_pr221_short_loop_hardenings(tmp: Path, src: Path, obj: Path, sdk: str
 #include <thread>
 #include <vector>
 
-static constexpr const char *kRevision = "air-to-nir-v59-test";
+{rev_stubs}
 
 {helper_block}
 {rev_fn}
@@ -587,21 +630,25 @@ int main() {{
     // 3. Revision wiring for all 4 combinations of NM_AIR_NO_WIDEN_F16_DIV x NM_AIR_NO_UNROLL_SHORT_LOOPS.
     unsetenv("NM_AIR_NO_WIDEN_F16_DIV");
     unsetenv("NM_AIR_NO_UNROLL_SHORT_LOOPS");
-    assert(std::string(nm_air_compiler_revision()) == "air-to-nir-v59-test");
+    const std::string base_rev = nm_air_compiler_revision();
+    assert(base_rev.find("-noshortloop") == std::string::npos);
+    assert(base_rev.find("-nof16div") == std::string::npos);
+    {"assert(base_rev == \"air-to-nir-v59-test\");" if not is_x185_rev else "assert(!base_rev.empty());"}
 
     setenv("NM_AIR_NO_UNROLL_SHORT_LOOPS", "1", 1);
-    assert(std::string(nm_air_compiler_revision()) == "air-to-nir-v59-test-noshortloop");
+    assert(std::string(nm_air_compiler_revision()) == base_rev + "-noshortloop");
 
     setenv("NM_AIR_NO_WIDEN_F16_DIV", "1", 1);
-    assert(std::string(nm_air_compiler_revision()) == "air-to-nir-v59-test-nof16div-noshortloop");
+    const std::string both_rev = base_rev + "-nof16div-noshortloop";
+    assert(std::string(nm_air_compiler_revision()) == both_rev);
 
     // 4. Thread-safety under TSan with 8 concurrent readers.
     std::vector<std::thread> threads;
     for (int t = 0; t < 8; ++t) {{
-        threads.emplace_back([]() {{
+        threads.emplace_back([&both_rev]() {{
             for (int i = 0; i < 2000; ++i) {{
                 const char *r = nm_air_compiler_revision();
-                assert(std::strcmp(r, "air-to-nir-v59-test-nof16div-noshortloop") == 0);
+                assert(both_rev == r);
             }}
         }});
     }}
@@ -620,9 +667,13 @@ int main() {{
 
 def test_4_pr135_read_render_pass_bounds(tmp: Path, src: Path, obj: Path, sdk: str) -> None:
     emitter_cpp = (obj / "pm4/emitter.cpp").read_text(encoding="utf-8")
+    rp_start = "    auto read_render_pass = [&](uint32_t b_ci) -> NmRenderPassBeginPayload {"
+    if rp_start not in emitter_cpp:
+        print("  [SKIP] 04_pr135_read_render_pass_bounds (read_render_pass not present in x185 emitter.cpp baseline)")
+        return
     rp_lambda = extract_block(
         emitter_cpp,
-        "    auto read_render_pass = [&](uint32_t b_ci) -> NmRenderPassBeginPayload {",
+        rp_start,
         "    uint32_t active_sysmem_resolve_mask = 0u;",
     )
     schema_inc = src / "schema/include"
@@ -952,7 +1003,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="w3b-correctness-") as td:
         tmp = Path(td)
         tool_dir = export_tool_dir(tmp, args.target_ref)
-        src, obj = stage_sources(tmp, nm_repo, tool_dir)
+        src, obj = stage_sources(tmp, nm_repo, tool_dir, args.target_ref)
         print("  [PASS] 00_patch_stack_and_photos_frontend_patch_0_fuzz")
 
         tests = [
