@@ -153,6 +153,8 @@ struct x1e_bt_h4 {
     bool trace_data;
     bool peer_asleep;
     bool random_addr_set;
+    bool random_addr_confirmed;
+    uint16_t pending_random_addr_count;
     bool suppress_next_2005_cc;
     uint8_t fallback_rand_addr[6];
     uint8_t deferred_tx_cmd[64];

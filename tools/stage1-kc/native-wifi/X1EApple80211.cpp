@@ -26,6 +26,7 @@
 #include <IOKit/IOLocks.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -44,6 +45,7 @@ extern "C" {
 #include "WifiScanPolicy.h"
 #include "WifiScanThrottle.h"
 #include "WifiScanCacheNotify.h"
+#include "WifiScanReader.h"
 #include "X1EApple80211Power.h"
 #include "X1EWifiEthernet.h"
 #include "X1EWifiIoctlPolicy.h"
@@ -185,7 +187,48 @@ constexpr uint32_t kChanBand6Ghz = 0x2000u;
 bool gAssocModern;
 bool gJoinPending;
 bool gDriverAvailablePosted;
-unsigned gScanCursor, gScanning, gResultsShown;
+unsigned gScanning, gResultsShown;
+IOLock *gScanReaderLock;
+x1e_wifi::ScanReaderTable gScanReaders;
+
+static inline uint64_t current_scan_reader_id()
+{
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(current_thread()));
+}
+
+static void scan_readers_reset_current()
+{
+    const uint64_t id = current_scan_reader_id();
+    if (gScanReaderLock) {
+        IOLockLock(gScanReaderLock);
+        gScanReaders.resetReader(id);
+        IOLockUnlock(gScanReaderLock);
+    } else {
+        gScanReaders.resetReader(id);
+    }
+}
+
+static void scan_readers_clear_all()
+{
+    if (gScanReaderLock) {
+        IOLockLock(gScanReaderLock);
+        gScanReaders.clearAll();
+        IOLockUnlock(gScanReaderLock);
+    } else {
+        gScanReaders.clearAll();
+    }
+}
+
+static void scan_readers_sweep()
+{
+    if (gScanReaderLock) {
+        IOLockLock(gScanReaderLock);
+        gScanReaders.sweepStale();
+        IOLockUnlock(gScanReaderLock);
+    } else {
+        gScanReaders.sweepStale();
+    }
+}
 // An unrelated background scan can populate the cache without the known
 // network. Track the initial multi-network attempt, not the BSS count.
 static unsigned gJoinCoverageDone;
@@ -472,7 +515,7 @@ void cancel_scan_cache_updated()
 void cached_scan_done(thread_call_param_t, thread_call_param_t)
 {
     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
-    gScanCursor = 0;
+    scan_readers_sweep();
     post_event(kEvScanDone, nullptr, 0);
     schedule_scan_cache_updated();
 }
@@ -856,7 +899,7 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     // A cached scan must return the held results immediately even when the cache is
     // empty; falling through to an all-channel on-air scan stalls early-boot auto-join.
     if (scanType == kScanTypeCached) {
-        gScanCursor = 0;
+        scan_readers_reset_current();
         gResultsShown = 24;
         return 0;
     }
@@ -878,7 +921,7 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
         if (++answered <= 8 || answered % 64 == 0)
             log("a80211: scan %u answered from the held networks (awdl=%#x)\n", answered, awdlCoex);
         gScanning = 1;
-        gScanCursor = 0;
+        scan_readers_reset_current();
         gResultsShown = 24;
         uint64_t at;
         clock_interval_to_deadline(throttledByAwdl ? 500u : 2000u, kMillisecondScale, &at);
@@ -917,7 +960,7 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     }
     const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
     gScanning = 1;
-    gScanCursor = 0;
+    scan_readers_reset_current();
     static unsigned airScans;
     gResultsShown = link == ShengWifiLinkNone && airScans++ < 3 ? 0 : 24;   // the ring buffer is small
     const int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr,
@@ -1084,8 +1127,10 @@ int apple80211(bool set, apple80211req &rq)
                 gLinkSuppressed = false;
                 x1e_wifi_rddm_user_reset();
             }
-            if (!on)
+            if (!on) {
                 __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
+                scan_readers_clear_all();
+            }
             gPower = on;
             nw_wifi_power(on);
             x1e_wifi_awdl_radio_power(on ? 1 : 0);
@@ -1099,7 +1144,10 @@ int apple80211(bool set, apple80211req &rq)
             log("a80211: leave request %d\n", type);
             leave();
             return 0;
-        case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: case kAbortScan:
+        case kScanCacheClear:
+            scan_readers_clear_all();
+            return 0;
+        case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: case kAbortScan:
             return 0;
         case kAfterJoin450: {
             // 4.33b: airportd sends 450 (56 bytes, ioctl) ~4 s after every association and gives up the join when it is
@@ -1265,21 +1313,44 @@ int apple80211(bool set, apple80211req &rq)
     case kScanResult: {
         nw_bss_info b;
         const int count = nw_wifi_bss_count();
+        const uint64_t readerId = current_scan_reader_id();
+        uint32_t cur = 0u;
+        if (gScanReaderLock) {
+            IOLockLock(gScanReaderLock);
+            cur = gScanReaders.acquire(readerId)->cursor;
+            IOLockUnlock(gScanReaderLock);
+        } else {
+            cur = gScanReaders.acquire(readerId)->cursor;
+        }
+        const uint32_t startCur = cur;
         do {
-            if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) {
-                gScanCursor = 0;
+            if (cur >= static_cast<uint32_t>(count) || nw_wifi_bss_get(static_cast<int>(cur), &b)) {
+                scan_readers_reset_current();
                 return EIO;   // past the last record
             }
-            gScanCursor++;
+            cur++;
         } while (sheng_wifi_held_stale(b.age_ms));
         const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
         fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
+        const int err = copy_out(rq, &out.res, sizeof out.res);
+        if (err) {
+            if (startCur == 0u)
+                scan_readers_reset_current();
+            return err;
+        }
+        if (gScanReaderLock) {
+            IOLockLock(gScanReaderLock);
+            gScanReaders.acquire(readerId)->cursor = cur;
+            IOLockUnlock(gScanReaderLock);
+        } else {
+            gScanReaders.acquire(readerId)->cursor = cur;
+        }
         if (gResultsShown < 24) {
             ++gResultsShown;
-            log("a80211: scan result %u: %u MHz %d dBm \"%.*s\"\n", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len,
+            log("a80211: scan result %u: %u MHz %d dBm \"%.*s\"\n", cur, b.freq_mhz, b.signal_dbm, b.ssid_len,
                 reinterpret_cast<const char *>(b.ssid));
         }
-        return copy_out(rq, &out.res, sizeof out.res);
+        return 0;
     }
     case kCurrentNetwork: {
         if (st.state < NW_STA_ASSOC) return ENOENT;
@@ -1398,6 +1469,7 @@ extern "C" void x1e_a80211_init(void)
     x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
     gScanCacheLock = IOSimpleLockAlloc();
     gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
+    gScanReaderLock = IOLockAlloc();
     gConnStateLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
     PE_parse_boot_argn("x1e-wifi-aj", &gMode, sizeof gMode);
@@ -1451,7 +1523,7 @@ extern "C" void x1e_a80211_board_join_started(bool keyed)
 extern "C" void x1e_a80211_scan_done(void)
 {
     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
-    gScanCursor = 0;
+    scan_readers_sweep();
     post_event(kEvScanDone, nullptr, 0);
     schedule_scan_cache_updated();
 }

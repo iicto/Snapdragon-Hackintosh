@@ -212,6 +212,48 @@ int main(void)
     init();
     x1e_bt_h4_set_madv_enabled(&h4, false);
     CHECK(host(0xFD48u, cp, 7u) == 0x01u && x1e_bt_h4_poll(&h4) == 0u);
+
+    // PR #1086: 0x2005 (LE Set Random Address) 必须以控制器 CC/CS 真实结果为准
+    {
+        init();
+        const uint8_t rand_cmd[10] = {1u, 0x05u, 0x20u, 6u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0xD5u};
+        const uint8_t cc_rej[7]    = {4u, 0x0Eu, 4u, 1u, 0x05u, 0x20u, 0x0Cu};
+        const uint8_t cc_ok[7]     = {4u, 0x0Eu, 4u, 1u, 0x05u, 0x20u, 0x00u};
+        const uint8_t cs_rej[7]    = {4u, 0x0Fu, 4u, 0x0Cu, 1u, 0x05u, 0x20u};
+
+        // 1) 单个 0x2005 被控制器拒绝：random_addr_set 必须回落为 false
+        m.mute = true;
+        x1e_bt_h4_feed_tx(&h4, rand_cmd, sizeof(rand_cmd)); m.qh = m.qt;
+        CHECK(h4.random_addr_set && !h4.random_addr_confirmed && h4.pending_random_addr_count == 1u);
+        x1e_bt_h4_feed_rx(&h4, cc_rej, sizeof(cc_rej));
+        CHECK(!h4.random_addr_set && !h4.random_addr_confirmed && h4.pending_random_addr_count == 0u);
+
+        // 2) 连续下发 2 个 0x2005，分别收到 CC 拒绝与 CS 错误后清零
+        x1e_bt_h4_feed_tx(&h4, rand_cmd, sizeof(rand_cmd)); m.qh = m.qt;
+        x1e_bt_h4_feed_tx(&h4, rand_cmd, sizeof(rand_cmd)); m.qh = m.qt;
+        CHECK(h4.pending_random_addr_count == 2u && h4.random_addr_set);
+        x1e_bt_h4_feed_rx(&h4, cc_rej, sizeof(cc_rej));
+        CHECK(h4.pending_random_addr_count == 1u && h4.random_addr_set);
+        x1e_bt_h4_feed_rx(&h4, cs_rej, sizeof(cs_rej));
+        CHECK(h4.pending_random_addr_count == 0u && !h4.random_addr_set);
+
+        // 3) 确认成功后再次轮换地址被拒，应保留先前已确认的随机地址
+        x1e_bt_h4_feed_tx(&h4, rand_cmd, sizeof(rand_cmd)); m.qh = m.qt;
+        x1e_bt_h4_feed_rx(&h4, cc_ok, sizeof(cc_ok));
+        CHECK(h4.random_addr_confirmed && h4.random_addr_set && h4.pending_random_addr_count == 0u);
+        x1e_bt_h4_feed_tx(&h4, rand_cmd, sizeof(rand_cmd)); m.qh = m.qt;
+        x1e_bt_h4_feed_rx(&h4, cc_rej, sizeof(cc_rej));
+        CHECK(h4.random_addr_confirmed && h4.random_addr_set);
+
+        // 4) HCI_RESET 后清零，迟到的旧 CC 成功回包不得复活已确认状态
+        x1e_bt_h4_feed_tx(&h4, rand_cmd, sizeof(rand_cmd)); m.qh = m.qt;
+        const uint8_t reset_cmd[4] = {1u, 0x03u, 0x0Cu, 0u};
+        x1e_bt_h4_feed_tx(&h4, reset_cmd, sizeof(reset_cmd)); m.qh = m.qt;
+        CHECK(!h4.random_addr_confirmed && !h4.random_addr_set && h4.pending_random_addr_count == 0u);
+        x1e_bt_h4_feed_rx(&h4, cc_ok, sizeof(cc_ok));
+        CHECK(!h4.random_addr_confirmed && !h4.random_addr_set && h4.pending_random_addr_count == 0u);
+    }
+
     printf("PASS: test_bt_h4_madv (%d checks)\n", g_checks);
     return 0;
 }

@@ -94,6 +94,16 @@ static inline void put_le16(uint8_t *p, uint16_t v)
     p[1] = (uint8_t)(v >> 8);
 }
 
+static void on_host_random_addr_complete(struct x1e_bt_h4 *h4, uint8_t status)
+{
+    if (!h4 || h4->pending_random_addr_count == 0u)
+        return;
+    h4->pending_random_addr_count--;
+    if (status == 0x00u)
+        h4->random_addr_confirmed = true;
+    h4->random_addr_set = h4->random_addr_confirmed || (h4->pending_random_addr_count > 0u);
+}
+
 static void h4_trace(struct x1e_bt_h4 *h4, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void h4_trace(struct x1e_bt_h4 *h4, const char *fmt, ...)
 {
@@ -642,6 +652,7 @@ static void madv_step_done(struct x1e_bt_h4 *h4, uint8_t status)
             madv_fail(h4, status);
             return;
         }
+        h4->random_addr_confirmed = true;
         h4->random_addr_set = true;
         madv_send_params(h4);
         return;
@@ -1244,6 +1255,8 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
 
         if (opcode == HCI_OP_RESET) {
             h4->random_addr_set = false;
+            h4->random_addr_confirmed = false;
+            h4->pending_random_addr_count = 0u;
             h4->suppress_next_2005_cc = false;
             h4->deferred_tx_len = 0u;
             h4->scan_active = false;
@@ -1255,7 +1268,10 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4->coex_hold_tx_len = 0u;
             madv_reset(h4);
             sco_reset_link(&h4->sco);
-        } else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
+        } else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR && plen == 6u) {
+            // 借鉴 onepluspad-2pro-macos PR #1086：允许流水线后续命令先放行，但必须等待控制器 CC/CS 确认
+            if (h4->pending_random_addr_count < UINT16_MAX)
+                h4->pending_random_addr_count++;
             h4->random_addr_set = true;
         } else if (opcode == HCI_OP_LE_SET_ADV_ENABLE && plen == 1u) {
             h4->madv_host_adv = frame[4] != 0u;
@@ -1437,7 +1453,9 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
         if (evt == 0x0Eu && plen >= 4u && get_le16(frame + 4) == HCI_OP_LE_SET_RANDOM_ADDR &&
             h4->suppress_next_2005_cc) {
             h4->suppress_next_2005_cc = false;
-            h4->random_addr_set = (frame[6] == 0x00u);
+            if (frame[6] == 0x00u)
+                h4->random_addr_confirmed = true;
+            h4->random_addr_set = h4->random_addr_confirmed || (h4->pending_random_addr_count > 0u);
             const size_t def_len = h4->deferred_tx_len;
             h4_trace(h4, "RX EVT 0x0e (CC op=0x2005 st=0x%02x) SUPPRESSED -> FLUSH DEFERRED len=%zu\n",
                      frame[6], def_len);
@@ -1462,6 +1480,12 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             if (h4->coex_reconfig_pending)
                 coex_try_start_reconfig(h4);
             return;
+        }
+        // 主机下发的 0x2005（LE Set Random Address）由控制器 CC/CS 真实结果确认后再锁定 random_addr_set
+        if (evt == 0x0Eu && plen >= 4u && get_le16(frame + 4) == HCI_OP_LE_SET_RANDOM_ADDR) {
+            on_host_random_addr_complete(h4, frame[6]);
+        } else if (evt == 0x0Fu && plen >= 4u && get_le16(frame + 5) == HCI_OP_LE_SET_RANDOM_ADDR && frame[3] != 0x00u) {
+            on_host_random_addr_complete(h4, frame[3]);
         }
         if (evt == 0x3Eu)
             madv_note_le_event(h4, frame, plen);
@@ -1649,6 +1673,8 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->rx_fault = false;
     // Preserve peer_asleep and coex_enabled/coex_2g_active across TTY reopen.
     h4->random_addr_set = false;
+    h4->random_addr_confirmed = false;
+    h4->pending_random_addr_count = 0u;
     h4->suppress_next_2005_cc = false;
     h4->deferred_tx_len = 0u;
     h4->scan_active = false;

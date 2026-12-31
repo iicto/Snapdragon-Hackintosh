@@ -85,3 +85,4 @@
 0084-x1e-dev-trim-perf.patch
 0085-x1e-iodtnvram-controller-reload.patch
 0086-x1e-wifi-tcp-advisory.patch
+0087-x1e-batched-refmod-clear.patch

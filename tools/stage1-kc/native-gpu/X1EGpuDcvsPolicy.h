@@ -134,9 +134,18 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
     const uint64_t busyNs = (s.busyNs > s.dtNs) ? s.dtNs : s.busyNs;
     const bool active = (busyNs * 100ULL >= s.dtNs) || s.ringBusy || (s.swapDelta > 0ULL);
 
+    // 借鉴 onepluspad-2pro-macos c457af4：无显示帧超过 70 ms 的纯计算/Metal 负载由 CPU 同步等待，
+    // 将目标负载收紧至 45%（BusyAlone）以迅速拉高频率缩短 CPU 等待，恢复屏幕刷新后立即切回原 targetPct 省电。
+    static constexpr uint64_t kAloneNs      = 70000000ULL;
+    static constexpr uint32_t kBusyAlonePct = 45u;
+    const bool noDisplayRecent = !swapActive && (s.swapDelta == 0ULL) &&
+        (!st.hasLastSwap || (s.nowNs >= st.lastSwapNs && (s.nowNs - st.lastSwapNs) >= kAloneNs));
+    const uint32_t effTargetPct = (active && noDisplayRecent && !s.thermalPressure && targetPct > kBusyAlonePct)
+        ? kBusyAlonePct : targetPct;
+
     const uint32_t curMHz = mhzTable[cur];
     const uint64_t needMHz = (busyNs * static_cast<uint64_t>(curMHz) * 100ULL) /
-                             (s.dtNs * static_cast<uint64_t>(targetPct));
+                             (s.dtNs * static_cast<uint64_t>(effTargetPct));
     st.runNs = (busyNs * 100ULL >= s.dtNs * 95ULL) ? (st.runNs + s.dtNs) : 0ULL;
 
     uint32_t want = cur;
@@ -309,8 +318,11 @@ struct X1EVideoCadenceTracker {
                     if (slowStreak < kEnterStreak)
                         slowStreak++;
                 } else {
-                    slowStreak = 0u;
-                    active = false;
+                    // 借鉴 onepluspad-2pro-macos 3b47a26/c457af4：看视频时偶发一帧字幕或状态栏 UI 重绘
+                    // 仅对 slowStreak 扣减 2 而非直接归零，避免视频低频被反复打断飙频；连续快速动画会在 4 帧内退出。
+                    slowStreak = (slowStreak > 2u) ? (slowStreak - 2u) : 0u;
+                    if (slowStreak == 0u)
+                        active = false;
                 }
             }
             lastSwapNs = nowNs;

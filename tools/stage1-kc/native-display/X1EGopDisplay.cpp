@@ -10242,15 +10242,13 @@ void XnuDisplay::vblTick(uint64_t hwTs)
 }
 
 // AppleParavirtDisplay::clean_queue_gated: whether a queued swap is ready to be programmed.
+// 借鉴 onepluspad-2pro-macos b8dd03f：不调用 dropObsolete/NoOp/Dummy，因为它们仅与上次已完成 swap 比较，
+// 容易在最多 16 个在途 swap 排布时误丢“隐藏光标”帧导致双光标残留；仅清理已 abort 的 swap（对齐 IOMobileFramebufferAP）。
 bool XnuDisplay::clean_queue_gated()
 {
     if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) || !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         return false;
-    if (dropObsoleteSwaps_gated())
-        return false;
-    dropNoOpSwaps_gated();
     dropAbortedSwaps_gated(false);
-    dropDummySwaps_gated();
     return at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
 }
 
