@@ -282,15 +282,16 @@ static inline uint32_t levelForPermille(const uint32_t *oppKhz, uint32_t count,
 }
 
 // Yoga Slim 7x IT8987 EC 6-channel board skin/chassis thermal loop (0x29..0x2e).
+// 适度放宽日常轻载门槛（ec0 54/50 C、max 58/54 C），避免风扇 0 RPM、SoC 仅 ~57-62 C 时提前触发 thr=1 压制流畅度。
 struct BoardThermalConfig {
-    uint8_t stage1Ec0Enter   = 48u;
-    uint8_t stage1Ec0Release = 44u;
-    uint8_t stage1MaxEnter   = 52u;
-    uint8_t stage1MaxRelease = 48u;
-    uint8_t stage2Ec0Enter   = 56u;
-    uint8_t stage2Ec0Release = 52u;
-    uint8_t stage2MaxEnter   = 60u;
-    uint8_t stage2MaxRelease = 56u;
+    uint8_t stage1Ec0Enter   = 54u;
+    uint8_t stage1Ec0Release = 50u;
+    uint8_t stage1MaxEnter   = 58u;
+    uint8_t stage1MaxRelease = 54u;
+    uint8_t stage2Ec0Enter   = 62u;
+    uint8_t stage2Ec0Release = 58u;
+    uint8_t stage2MaxEnter   = 66u;
+    uint8_t stage2MaxRelease = 62u;
 };
 
 struct BoardThermalState {

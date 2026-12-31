@@ -187,6 +187,7 @@ struct Engine {
     int lastErr = 0;
     uint64_t playNext = 0;
     struct { unsigned count = 0; } playback;
+    struct { void reset(bool) {} } dspCore;
     Control *ctl = &control;
     void *outRing = nullptr;
 } gEng;
@@ -261,7 +262,7 @@ struct SwrMaster {
 struct Eng {
     bool speakersActive = false, ampsReady = true;
     uint32_t paUnknown = 0, primed = 0, phaseAt = 0;
-    uint32_t paGainWooferReg = 0x0Cu, paGainTweeterReg = 0x0Eu;
+    uint32_t paGainWooferReg = 0x0Eu, paGainTweeterReg = 0x0Eu;
     uint32_t ampState[4] = {}, ampDiag[4] = {};
     uint8_t ampSupply[4] = {};
     uint32_t diagValid = 0xFu, irq0 = 0, irq1 = 0, sta1 = 0, fsmAt = 0;
@@ -297,7 +298,7 @@ int main() {
     resetEng(kTweeter, kWoofer, 2, 1);
     assert(enableSpeakersHardware() && gEng.speakersActive && gEng.paStarted == 1);
     assert(gEng.swr0.writtenGain[1] == ((0x0Eu << 1) | 1u));
-    assert(gEng.swr0.writtenGain[2] == ((0x0Cu << 1) | 1u));
+    assert(gEng.swr0.writtenGain[2] == ((0x0Eu << 1) | 1u));
     // 2. 反序设备但写入错误 offset(1,2) 必须拒绝启动
     resetEng(kTweeter, kWoofer, 1, 2);
     assert(!enableSpeakersHardware() && !gEng.speakersActive);
@@ -349,6 +350,7 @@ struct Engine {
     int lastErr = 0, stage = 70;
     uint64_t playNext = 0;
     struct { unsigned count = 0; } playback;
+    struct { void reset(bool) {} } dspCore;
     struct { uintptr_t va = 1; } lpiMap;
     uint32_t ampState[4]{}, ampDiag[4]{};
     SpeakerRecovery recovery;
@@ -518,7 +520,7 @@ struct Engine {
     bool speakersActive = false, ampsReady = true;
     unsigned paUnknown = 0, primed = 0, phaseAt = 0, irq0 = 0, irq1 = 0, sta1 = 0, fsmAt = 0;
     unsigned paStartMask = 0, paAckPending = 7, paStarted = 0;
-    uint32_t paGainWooferReg = 0x0Cu, paGainTweeterReg = 0x0Eu;
+    uint32_t paGainWooferReg = 0x0Eu, paGainTweeterReg = 0x0Eu;
     uint32_t diagValid = 0xf, ampState[4]{}, ampDiag[4]{};
     uint8_t ampSupply[4]{};
     Map wsa0Map, wsa2Map;
@@ -553,7 +555,7 @@ int main() {
         for (SwrMaster *bus : { &gEng.swr0, &gEng.swr2 })
             for (unsigned dev = 1; dev <= 2; ++dev) {
                 auto &at = bus->at[dev];
-                const uint8_t wantGain = dev == 2 ? ((0x0Cu << 1) | 1u) : ((0x0Eu << 1) | 1u);
+                const uint8_t wantGain = dev == 2 ? ((0x0Eu << 1) | 1u) : ((0x0Eu << 1) | 1u);
                 assert(bus->reg[dev][0x3091] == want[supply] && bus->reg[dev][0x34b1] == wantGain);
                 assert(bus->reg[dev][0x3430] == 1 && bus->cleared[dev]);
                 for (uint16_t reg : { 0x3091, 0x3585, 0x3586, 0x348b, 0x34b1 }) assert(at[reg] && at[reg] < at[0x3430]);

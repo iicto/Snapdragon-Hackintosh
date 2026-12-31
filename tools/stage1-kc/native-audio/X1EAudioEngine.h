@@ -25,6 +25,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include "X1EAudioDspCore.h"
 #include "X1EAudioPeriods.h"
 #include "X1ESoundWireDout.h"
 #include "X1ESpeakerRecovery.h"
@@ -330,9 +331,10 @@ struct EngineState {
     volatile uint32_t ctrlReq = 0; // bit0=play tone, bit1=mic probe, bit2=mute/stop, bit3=sample amps
     volatile uint32_t stepReq = 0; // >=10: staged bring-up command
     volatile uint32_t halOut4Ch = 0; // 1=用户态 HAL 已握手开启 4 通道直传 [LW, LT, RW, RT]
-    volatile uint32_t paGainReg = 0x0Cu;        // 兼容字段：跟踪低音 WSA8845 DRE_CTL_1 增益码
-    volatile uint32_t paGainWooferReg = 0x0Cu;  // 低音(unique_id&0xF==0) 反相增益码：默认 0x0C=+3.0 dB，安全区间 0x08(+9dB)..0x18(-15dB)
-    volatile uint32_t paGainTweeterReg = 0x0Eu; // 高音(unique_id&0xF==1) 反相增益码：默认 0x0E= 0.0 dB，安全区间 0x0C(+3dB)..0x18(-15dB)
+    volatile uint32_t paGainReg = 0x0Eu;        // 兼容字段：跟踪低音 WSA8845 DRE_CTL_1 增益码（默认 0x0E=0.0 dB 防削波）
+    volatile uint32_t paGainWooferReg = 0x0Eu;  // 低音(unique_id&0xF==0) 反相增益码：默认 0x0E=0.0 dB（配合 Low-Shelf + 软限幅），安全区间 0x08(+9dB)..0x18(-15dB)
+    volatile uint32_t paGainTweeterReg = 0x0Eu; // 高音(unique_id&0xF==1) 反相增益码：默认 0x0E=0.0 dB，安全区间 0x0C(+3dB)..0x18(-15dB)
+    X1EAudioDspCore dspCore = {};               // 2ch 兼容回退路径低频 Low-Shelf EQ + C1 软限幅（out4Ch=1 时自动旁路）
     volatile uint32_t paGainDirty = 0;          // 1=待音频工作线程刷新 4 颗功放增益寄存器
     volatile uint32_t chMask  = 0xFu; // 4-bit speaker mask: b0=L-W, b1=L-T, b2=R-W, b3=R-T
     // M3+: 系统睡眠停放、LDO 与 ADSP PRM 13路投票释放状态
@@ -1367,7 +1369,7 @@ static bool enableSpeakersHardware()
             for (uint16_t reg = 0x3585u; reg <= 0x3586u; ++reg)
                 if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, reg, 0xFFu) || !swr.writeReg(dev, reg, 0x00u)) return false;
             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x348Bu, 0x01u, 0x01u)) return false; // PDM_WD_CTL: enable watchdog after PDM is live
-            // DRE_CTL_1: 受控独立静态 PA 增益（默认低音 0x0C=+3.0dB, 高音 0x0E=0.0dB）+ CSR_GAIN_EN
+            // DRE_CTL_1: 受控独立静态 PA 增益（默认低音 0x0E=0.0dB, 高音 0x0E=0.0dB）+ CSR_GAIN_EN
             if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, 0x34B1u, static_cast<uint8_t>((gainCode << 1) | 0x01u))) return false;
             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3430u, 0x01u, 0x01u)) return false; // PA_FSM_EN: global PA enable (last!)
         }
@@ -1459,7 +1461,7 @@ static inline int32_t getWooferPaDeciDb()
 
 static inline bool setWooferPaDeciDb(int32_t deciDb)
 {
-    uint32_t code = 0x0Cu;
+    uint32_t code = 0x0Eu;
     if (!wsaDeciDbToGainCode(deciDb, 0x08u, 0x18u, code)) return false;
     __atomic_store_n(&gEng.paGainWooferReg, code, __ATOMIC_RELEASE);
     __atomic_store_n(&gEng.paGainReg, code, __ATOMIC_RELEASE);
@@ -1711,25 +1713,27 @@ static bool submitPlayPeriod(uint64_t n)
             dst[4u * i + 3u] = (mask & 8u) ? s : 0; // WSA2 Ch2: Right Tweeter
         }
     } else if (gEng.outRing && out4Ch) {
-        // 新版 HAL 已完成 4 通道独立分频与 DSP，透明搬运 [LW, LT, RW, RT] 并保留 chMask 门控
+        // 新版 HAL 已完成 4 通道独立分频与 DSP：仅做 5ms 启停淡入防爆音 + 极端值 ±32112 保护，绝不叠加 EQ/软压缩
         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
             const uint32_t ridx = (at + i) % kRingFrames;
-            dst[4u * i + 0u] = (mask & 1u) ? gEng.outRing[ridx * kDspOutCh + 0u] : 0;
-            dst[4u * i + 1u] = (mask & 2u) ? gEng.outRing[ridx * kDspOutCh + 1u] : 0;
-            dst[4u * i + 2u] = (mask & 4u) ? gEng.outRing[ridx * kDspOutCh + 2u] : 0;
-            dst[4u * i + 3u] = (mask & 8u) ? gEng.outRing[ridx * kDspOutCh + 3u] : 0;
+            dst[4u * i + 0u] = gEng.outRing[ridx * kDspOutCh + 0u];
+            dst[4u * i + 1u] = gEng.outRing[ridx * kDspOutCh + 1u];
+            dst[4u * i + 2u] = gEng.outRing[ridx * kDspOutCh + 2u];
+            dst[4u * i + 3u] = gEng.outRing[ridx * kDspOutCh + 3u];
         }
+        gEng.dspCore.processPeriod4ChFadeAndGuard(dst, kPeriodFrames, mask);
     } else if (gEng.outRing) {
-        // 兼容旧版 2ch HAL：立体声 [L, R] -> 4ch 扬声器 DMA [L, L, R, R]（chMask 门控）
+        // 兼容旧版 2ch HAL：立体声 [L, R] -> 4ch 扬声器 DMA [L, L, R, R] + 定点 Low-Shelf EQ（低音）+ 软限幅（chMask 门控）
         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
             const uint32_t ridx = (at + i) % kRingFrames;
             const int16_t l = gEng.outRing[ridx * kOutCh + 0u];
             const int16_t r = gEng.outRing[ridx * kOutCh + 1u];
-            dst[4u * i + 0u] = (mask & 1u) ? l : 0;
-            dst[4u * i + 1u] = (mask & 2u) ? l : 0;
-            dst[4u * i + 2u] = (mask & 4u) ? r : 0;
-            dst[4u * i + 3u] = (mask & 8u) ? r : 0;
+            dst[4u * i + 0u] = l;
+            dst[4u * i + 1u] = l;
+            dst[4u * i + 2u] = r;
+            dst[4u * i + 3u] = r;
         }
+        gEng.dspCore.processPeriod4ChStereoFallback(dst, kPeriodFrames, mask);
     } else {
         memset(dst, 0, kDspOutPeriodBytes);
     }
@@ -1818,6 +1822,7 @@ static void startOutputPath()
     }
     const uint64_t first = (framesNow() + kPeriodFrames - 1u) / kPeriodFrames;
     if (first > gEng.playNext) gEng.playNext = first;
+    gEng.dspCore.reset(true);
     gEng.badPlaybackPeriod = false;
     gEng.spkRunning = 1u;
     fillPeriods();
@@ -1953,7 +1958,8 @@ static void handleCaptureAnswer(const X1EArAnswer &a)
     int32_t peak = 0;
     uint32_t nz = 0;
     for (uint32_t i = 0; i < frames * kInCh; ++i) {
-        int32_t v = src[i] < 0 ? -src[i] : src[i];
+        const int32_t s = src[i];
+        const int32_t v = (s < 0) ? -s : s;
         sum += (uint32_t)v;
         if (v > peak) peak = v;
         if (v) nz++;

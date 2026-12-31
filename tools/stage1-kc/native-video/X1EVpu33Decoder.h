@@ -126,6 +126,7 @@ struct DecSession {
     /* 在途输入 token（用于单帧损坏未带 FBD 时的安全归因） */
     uint64_t bsTokens[kDecNumBs]{};
     uint64_t inflightTokens[kDecMaxN]{};
+    uint32_t unanswered = 0;            /* 已报损坏但尚未返回 FBD 的在途输入帧计数（decAnswerLost） */
     uint32_t inflightCount = 0;
 
     /* 就绪输出帧环 */
@@ -417,6 +418,32 @@ static void decPushOut(DecSession &s, const DecFrameEvent &ev)
     s.outCount++;
 }
 
+/*
+ * 损坏帧可能只触发 info 错误通知而无对应 FBD。在 decode_order 模式下，
+ * 当前出图 timestamp（until；0 表示 drain 结束）之前的在途输入帧均已无图可出，
+ * 必须向调用方补发 dropped 事件，防止多帧并发时永久等待。
+ * 移植自 Surface-X2-Hackintosh drivers/video/patches/0006。
+ */
+static void decAnswerLost(DecSession &s, uint64_t until)
+{
+    bool there = (until == 0ULL);
+    for (uint32_t i = 0; i < s.inflightCount; ++i) {
+        if (s.inflightTokens[i] == until) {
+            there = true;
+            break;
+        }
+    }
+    while (there && s.inflightCount > 0u && s.inflightTokens[0] != until) {
+        DecFrameEvent ev{};
+        ev.token   = s.inflightTokens[0];
+        ev.rawIdx  = 0xFFFFFFFFu;
+        ev.dropped = true;
+        decTrackInflightRemove(s, ev.token);
+        decPushOut(s, ev);
+    }
+    if (there) s.unanswered = 0u;
+}
+
 static void decSetFault(DecSession &s, int32_t code, const char *why)
 {
     if (s.stage == DecStage::Faulted) return;
@@ -460,6 +487,9 @@ static void decHandleBufferLocked(DecSession &s, uint32_t port, const X1EHfiBuff
               s.sid, (unsigned long long)v.timestamp, v.flags, v.index);
         s.pscLastPaused = true;
         return;
+    }
+    if ((s.unanswered || s.cfg.decodeOrder) && v.timestamp != 0ULL) {
+        decAnswerLost(s, v.timestamp);
     }
     const bool dropFrame = noShow || s.curFrameError || (v.data_size == 0u);
 
@@ -633,6 +663,8 @@ static void decProcessMsgLocked(DecSession &s, const uint8_t *raw, uint32_t byte
         ev.dropped = true;
         ev.status  = 0;
         decPushOut(s, ev);
+    } else if (s.curFrameError && !s.curHasFbd && s.inflightCount > 1u) {
+        ++s.unanswered;
     }
 }
 
@@ -913,8 +945,12 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     }
     if (!gVpu.msgScratch) return -12;
 
+    /* DecSlot[0]=480 MiB, DecSlot[1]=864 MiB: route >1080p streams (e.g. 4K 10-bit P010 ~585 MiB) to slot 1 first */
+    const bool preferLarge = (cfg.codedW > 1920u || cfg.codedH > 1088u);
+    const uint32_t firstSlot = preferLarge ? 1u : 0u;
     uint32_t slot = kMaxDecSessions;
-    for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
+    for (uint32_t k = 0; k < kMaxDecSessions; ++k) {
+        const uint32_t i = (firstSlot + k) % kMaxDecSessions;
         if (!gDecSess[i]) {
             gDecSess[i] = static_cast<DecSession *>(IOMalloc(sizeof(DecSession)));
             if (!gDecSess[i]) return -12;
@@ -1129,6 +1165,7 @@ static int decDrainLocked(uint32_t slot, bool keepAlive)
         dumpHfiDiagLocked("dec-drain");
         return -110;
     }
+    decAnswerLost(s, 0ULL); /* 补发 drain 末尾仍无图返回的损坏帧 dropped 事件 */
     if (keepAlive) {
         s.pausedAfterDrain = true;
         s.draining = false;

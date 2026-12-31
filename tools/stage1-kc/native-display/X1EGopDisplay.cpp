@@ -6206,7 +6206,7 @@ static int x1eAudioWooferPaDbSysctl(struct sysctl_oid *oidp, void *arg1, int arg
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_woofer_pa_db, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAudioWooferPaDbSysctl, "I",
-            "X1E WSA8845 woofer PA gain in 0.1 dB (-150..90, default 30=+3.0dB)");
+            "X1E WSA8845 woofer PA gain in 0.1 dB (-150..90, default 0=0.0dB)");
 
 static int x1eAudioTweeterPaDbSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {

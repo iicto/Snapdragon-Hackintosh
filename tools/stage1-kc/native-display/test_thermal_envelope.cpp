@@ -68,15 +68,19 @@ int main()
     b.update(cool);
     assert(b.valid && b.stage == 0u && b.cpuCeilingPermille() == 1000u && b.gpuMaxOppCap() == 13);
 
-    const uint8_t warm[6] = { 49, 50, 48, 45, 44, 43 };
+    const uint8_t lightWarm[6] = { 51, 52, 50, 46, 45, 44 };
+    b.update(lightWarm);
+    assert(b.stage == 0u && b.cpuCeilingPermille() == 1000u && b.gpuMaxOppCap() == 13);
+
+    const uint8_t warm[6] = { 55, 56, 53, 49, 48, 47 };
     b.update(warm);
     assert(b.stage == 1u && b.cpuCeilingPermille() == 880u && b.gpuMaxOppCap() == 9);
-    // Inside hysteresis band (46 C >= 44 C release) -> stays stage 1
-    const uint8_t warmHold[6] = { 46, 47, 45, 44, 43, 42 };
+    // Inside hysteresis band (52 C >= 50 C release) -> stays stage 1
+    const uint8_t warmHold[6] = { 52, 53, 50, 48, 46, 45 };
     b.update(warmHold);
     assert(b.stage == 1u);
 
-    const uint8_t hot[6] = { 57, 61, 55, 50, 49, 48 };
+    const uint8_t hot[6] = { 63, 67, 60, 54, 52, 50 };
     b.update(hot);
     assert(b.stage == 2u && b.cpuCeilingPermille() == 700u && b.gpuMaxOppCap() == 6);
 
