@@ -163,7 +163,7 @@ test_repo_0049_and_0052_contract(const char *repo_root)
     int n1 = snprintf(p49_path, sizeof(p49_path),
                       "%s/patches/xnu-x1e/0052-x1e-arm64-el0-timebase-fasttrap.patch", repo_root);
     int n2 = snprintf(p52_path, sizeof(p52_path),
-                      "%s/patches/xnu-x1e/0084-x1e-sleh-irq-null-guard.patch", repo_root);
+                      "%s/patches/xnu-x1e/0079-x1e-sleh-irq-null-guard.patch", repo_root);
     assert(n1 > 0 && (size_t)n1 < sizeof(p49_path));
     assert(n2 > 0 && (size_t)n2 < sizeof(p52_path));
 

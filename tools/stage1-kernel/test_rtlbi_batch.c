@@ -589,7 +589,7 @@ test_repo_0050_contract(const char *repo_root)
 {
     char p50_path[1024];
     int n = snprintf(p50_path, sizeof(p50_path),
-                     "%s/patches/xnu-x1e/0078-x1e-batched-refmod-clear.patch", repo_root);
+                     "%s/patches/xnu-x1e/0087-x1e-batched-refmod-clear.patch", repo_root);
     assert(n > 0 && (size_t)n < sizeof(p50_path));
 
     char *p50 = read_entire_file(p50_path);
